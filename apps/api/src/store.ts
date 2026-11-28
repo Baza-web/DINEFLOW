@@ -15,12 +15,21 @@ export interface MenuItem { id: string; tenantId: string; name: string; station:
 export interface OrderLine { itemId: string; name: string; unitPriceMinor: number; qty: number; station: string }
 export interface Order {
   id: string; tenantId: string; number: number; outletId: string; type: string; idempotencyKey: string;
-  lines: OrderLine[]; totalMinor: number; status: string; history: { status: string; by: string; at: number }[];
+  lines: OrderLine[]; totalMinor: number; status: string; consumed?: boolean; costMinor?: number; history: { status: string; by: string; at: number }[];
 }
 export interface Ticket { id: string; tenantId: string; orderId: string; station: string; lines: OrderLine[]; status: string }
 export interface Payment { id: string; tenantId: string; orderId: string; method: string; amountMinor: number; status: 'pending' | 'captured'; idempotencyKey: string }
 
+export interface Ingredient { id: string; tenantId: string; name: string; unit: 'g' | 'ml' | 'each'; reorderLevel: number }
+export interface StockBalance { tenantId: string; outletId: string; ingredientId: string; qty: number; valueMinor: number; lastUnitCostMinor: number }
+export interface Movement { id: string; tenantId: string; outletId: string; ingredientId: string; type: 'receipt' | 'consumption' | 'adjustment'; reason?: string; qty: number; valueMinor: number; ref?: string; by: string; at: number; idempotencyKey?: string }
+export interface Recipe { itemId: string; version: number; lines: { ingredientId: string; qty: number }[]; at: number }
+
 export class Store {
+  ingredients = new Map<string, Ingredient>();
+  balances = new Map<string, StockBalance>();
+  movements: Movement[] = [];
+  recipes = new Map<string, Recipe[]>();
   menuItems = new Map<string, MenuItem>();
   orders = new Map<string, Order>();
   tickets = new Map<string, Ticket>();

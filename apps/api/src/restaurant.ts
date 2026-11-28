@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { consumeOrder } from './inventory.ts';
 import type { Order, OrderLine, Payment, Store, Ticket, User } from './store.ts';
 
 export interface Deps {
@@ -132,6 +133,7 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
       if (!next || !ORDER_TRANSITIONS[o.status]?.includes(next)) { send(res, 409, { error: 'invalid_transition' }); return true; }
       if (next === 'completed' && paidMinor(store, o.id) < o.totalMinor) { send(res, 409, { error: 'order_not_fully_paid' }); return true; }
       o.status = next;
+      if (next === 'preparing') consumeOrder(store, o, c.user.id);
       o.history.push({ status: next, by: c.user.id, at: Date.now() });
       store.log({ tenantId: c.tenantId, userId: c.user.id, action: `order.${next}`, entity: 'order', entityId: o.id });
       send(res, 200, orderView(o));
@@ -196,7 +198,7 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     t.status = next!;
     const siblings = store.scoped(store.tickets, c.tenantId).filter(x => x.orderId === order.id);
     const advance = (to: string) => { order.status = to; order.history.push({ status: to, by: c.user.id, at: Date.now() }); };
-    if (order.status === 'new' && next === 'preparing') advance('preparing');
+    if (order.status === 'new' && next === 'preparing') { advance('preparing'); consumeOrder(store, order, c.user.id); }
     if (order.status === 'preparing' && siblings.every(x => x.status === 'ready')) advance('ready');
     store.log({ tenantId: c.tenantId, userId: c.user.id, action: `ticket.${next}`, entity: 'ticket', entityId: t.id });
     send(res, 200, { ticket: t, orderStatus: order.status });

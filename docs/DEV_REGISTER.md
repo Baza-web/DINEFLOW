@@ -22,5 +22,9 @@ Statuses: Not Started · In Development · Implemented · Tested · Partially Im
 | 4 | Modifiers, combos, taxes, discounts, refunds, split bill, tables, offline POS, receipts, cashier shifts | – | – | – | Not Started |
 | 4 | Web app (Vite/React): login, POS & orders, kitchen display, menu, organisation | Implemented | – | Manually verified in browser (login → order); no automated UI tests | Partially Implemented |
 | 4 | Deployable API entry, CORS, login rate limit, Dockerfile, render.yaml | Implemented | – | Tested (rate limit, login) | Requires Configuration (see docs/DEPLOYMENT.md) |
+| 5–6 | Ingredients, stock receipts (weighted-average cost), adjustments with reasons, append-only movements | Implemented (in-memory) | Not yet in migration | Tested | Partially Implemented |
+| 5–6 | Recipes (versioned), auto-deduction at kitchen start (once), order cost snapshot, food-cost report, low/negative stock flags | Implemented (in-memory) | Not yet in migration | Tested | Partially Implemented |
+| 5–6 | Inventory web screen | Implemented | – | Build verified only | Partially Implemented |
+| 5 | Suppliers, purchase orders, goods-receipt matching, transfers, stock counts, batches/expiry, FIFO | – | – | – | Not Started |
 | 1 | CI/CD, monitoring, design system | – | – | – | Not Started |
-| 5–15 | All other modules | – | – | – | Not Started |
+| 7–15 | All other modules | – | – | – | Not Started |

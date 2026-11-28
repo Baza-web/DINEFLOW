@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { hashPassword, signToken, verifyPassword, verifyToken } from './auth.ts';
+import { inventoryRoutes } from './inventory.ts';
 import { restaurantRoutes } from './restaurant.ts';
 import type { Store, User } from './store.ts';
 
@@ -14,6 +15,8 @@ export const OWNER_PERMISSIONS = [
   'pos.order.view', 'pos.order.create', 'pos.order.status',
   'pos.payment.create', 'pos.payment.verify',
   'kds.ticket.view', 'kds.ticket.update',
+  'inv.ingredient.view', 'inv.ingredient.create', 'inv.stock.view', 'inv.stock.receive', 'inv.stock.adjust',
+  'inv.recipe.set', 'report.food_cost.view',
 ];
 
 type Ctx = { user: User; tenantId: string };
@@ -291,7 +294,9 @@ export function createApp(store: Store, secret: string, opts: AppOptions = {}): 
         return send(res, 200, { id: target.id, active: false });
       }
 
-      if (await restaurantRoutes({ store, authorize, send, readJson, str }, req, res, url.pathname)) return;
+      const deps = { store, authorize, send, readJson, str };
+      if (await restaurantRoutes(deps, req, res, url.pathname)) return;
+      if (await inventoryRoutes(deps, req, res, url)) return;
 
       send(res, 404, { error: 'not_found' });
     } catch {

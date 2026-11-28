@@ -1,0 +1,170 @@
+import type { Deps } from './restaurant.ts';
+import type { Movement, Order, Store } from './store.ts';
+
+const MODULE = 'inventory';
+const UNITS = new Set(['g', 'ml', 'each']);
+const REASONS = new Set(['waste', 'damage', 'count_correction', 'staff_meal']);
+const posInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
+const minor = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const key = (outletId: string, ingredientId: string) => `${outletId}|${ingredientId}`;
+
+function balance(store: Store, tenantId: string, outletId: string, ingredientId: string) {
+  const k = key(outletId, ingredientId);
+  let b = store.balances.get(k);
+  if (!b) { b = { tenantId, outletId, ingredientId, qty: 0, valueMinor: 0, lastUnitCostMinor: 0 }; store.balances.set(k, b); }
+  return b;
+}
+
+// Movements are append-only; corrections are new movements.
+function record(store: Store, m: Omit<Movement, 'id' | 'at'>) {
+  const entry = Object.freeze({ ...m, id: store.id('mv'), at: Date.now() });
+  store.movements.push(entry);
+  return entry;
+}
+
+export const currentRecipe = (store: Store, itemId: string) => store.recipes.get(itemId)?.at(-1);
+
+// Deducts recipe ingredients for a kitchen-started order and snapshots its cost. Idempotent.
+export function consumeOrder(store: Store, order: Order, userId: string) {
+  if (order.consumed) return;
+  order.consumed = true;
+  let total = 0;
+  for (const line of order.lines) {
+    const recipe = currentRecipe(store, line.itemId);
+    if (!recipe) continue;
+    for (const r of recipe.lines) {
+      const use = r.qty * line.qty;
+      const b = balance(store, order.tenantId, order.outletId, r.ingredientId);
+      const unit = b.qty > 0 ? b.valueMinor / b.qty : b.lastUnitCostMinor;
+      const cost = Math.round(unit * use);
+      b.qty -= use; // may go negative: sales are never blocked, the shortfall is reported
+      b.valueMinor = b.qty > 0 ? Math.max(0, b.valueMinor - cost) : 0;
+      total += cost;
+      record(store, { tenantId: order.tenantId, outletId: order.outletId, ingredientId: r.ingredientId, type: 'consumption', qty: -use, valueMinor: -cost, ref: order.id, by: userId });
+    }
+  }
+  order.costMinor = total;
+}
+
+export async function inventoryRoutes(d: Deps, req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, url: URL): Promise<boolean> {
+  const { store, authorize, send, readJson, str } = d;
+  const route = `${req.method} ${url.pathname}`;
+  const deny = (c: { status: number; error: string }) => { send(res, c.status, { error: c.error }); return true; };
+  const bad = (error = 'invalid_input') => { send(res, 400, { error }); return true; };
+
+  if (route === 'GET /ingredients') {
+    const c = authorize(req, MODULE, 'inv.ingredient.view');
+    if ('error' in c) return deny(c);
+    send(res, 200, store.scoped(store.ingredients, c.tenantId));
+    return true;
+  }
+
+  if (route === 'POST /ingredients') {
+    const c = authorize(req, MODULE, 'inv.ingredient.create');
+    if ('error' in c) return deny(c);
+    const b = await readJson(req);
+    const name = str(b.name);
+    const unit = str(b.unit);
+    if (!name || !unit || !UNITS.has(unit) || (b.reorderLevel !== undefined && !minor(b.reorderLevel))) return bad();
+    const ing = { id: store.id('ing'), tenantId: c.tenantId, name, unit: unit as 'g' | 'ml' | 'each', reorderLevel: (b.reorderLevel as number | undefined) ?? 0 };
+    store.ingredients.set(ing.id, ing);
+    store.log({ tenantId: c.tenantId, userId: c.user.id, action: 'ingredient.create', entity: 'ingredient', entityId: ing.id });
+    send(res, 201, ing);
+    return true;
+  }
+
+  const outletOf = (tenantId: string, v: unknown) => store.outletFor(tenantId, String(v));
+
+  if (route === 'POST /stock/receipts' || route === 'POST /stock/adjustments') {
+    const isReceipt = route.endsWith('receipts');
+    const c = authorize(req, MODULE, isReceipt ? 'inv.stock.receive' : 'inv.stock.adjust');
+    if ('error' in c) return deny(c);
+    const b = await readJson(req);
+    const idem = str(b.idempotencyKey);
+    if (!idem) return bad();
+    const dup = store.movements.find(m => m.tenantId === c.tenantId && m.idempotencyKey === idem);
+    if (dup) { send(res, 200, dup); return true; }
+    const outlet = outletOf(c.tenantId, b.outletId);
+    const ing = store.scopedGet(store.ingredients, c.tenantId, String(b.ingredientId));
+    if (!outlet || !ing) return bad();
+    const bal = balance(store, c.tenantId, outlet.id, ing.id);
+
+    if (isReceipt) {
+      if (!posInt(b.qty) || !minor(b.totalCostMinor)) return bad();
+      bal.qty += b.qty;
+      bal.valueMinor += b.totalCostMinor;
+      bal.lastUnitCostMinor = Math.round(b.totalCostMinor / b.qty);
+      const m = record(store, { tenantId: c.tenantId, outletId: outlet.id, ingredientId: ing.id, type: 'receipt', qty: b.qty, valueMinor: b.totalCostMinor, by: c.user.id, idempotencyKey: idem });
+      store.log({ tenantId: c.tenantId, userId: c.user.id, action: 'stock.receipt', entity: 'ingredient', entityId: ing.id });
+      send(res, 201, m);
+      return true;
+    }
+
+    const reason = str(b.reason);
+    if (!reason || !REASONS.has(reason) || typeof b.qtyDelta !== 'number' || !Number.isSafeInteger(b.qtyDelta) || b.qtyDelta === 0) return bad();
+    const unit = bal.qty > 0 ? bal.valueMinor / bal.qty : bal.lastUnitCostMinor;
+    const value = Math.round(unit * b.qtyDelta);
+    bal.qty += b.qtyDelta;
+    bal.valueMinor = bal.qty > 0 ? Math.max(0, bal.valueMinor + value) : 0;
+    const m = record(store, { tenantId: c.tenantId, outletId: outlet.id, ingredientId: ing.id, type: 'adjustment', reason, qty: b.qtyDelta, valueMinor: value, by: c.user.id, idempotencyKey: idem });
+    store.log({ tenantId: c.tenantId, userId: c.user.id, action: 'stock.adjustment', entity: 'ingredient', entityId: ing.id });
+    send(res, 201, m);
+    return true;
+  }
+
+  if (route === 'GET /stock') {
+    const c = authorize(req, MODULE, 'inv.stock.view');
+    if ('error' in c) return deny(c);
+    const outletId = url.searchParams.get('outletId');
+    const rows = [...store.balances.values()].filter(b => b.tenantId === c.tenantId && (!outletId || b.outletId === outletId)).map(b => {
+      const ing = store.ingredients.get(b.ingredientId)!;
+      return { ...b, name: ing.name, unit: ing.unit, reorderLevel: ing.reorderLevel, low: b.qty <= ing.reorderLevel, negative: b.qty < 0 };
+    });
+    send(res, 200, rows);
+    return true;
+  }
+
+  if (route === 'GET /stock/movements') {
+    const c = authorize(req, MODULE, 'inv.stock.view');
+    if ('error' in c) return deny(c);
+    send(res, 200, store.movements.filter(m => m.tenantId === c.tenantId));
+    return true;
+  }
+
+  const rec = url.pathname.match(/^\/menu\/items\/([\w-]+)\/recipe$/);
+  if (rec && (req.method === 'POST' || req.method === 'GET')) {
+    const c = authorize(req, MODULE, req.method === 'POST' ? 'inv.recipe.set' : 'inv.ingredient.view');
+    if ('error' in c) return deny(c);
+    const item = store.scopedGet(store.menuItems, c.tenantId, rec[1]);
+    if (!item) { send(res, 404, { error: 'not_found' }); return true; }
+    if (req.method === 'GET') { send(res, 200, store.recipes.get(item.id) ?? []); return true; }
+    const b = await readJson(req);
+    const lines = Array.isArray(b.lines) ? (b.lines as { ingredientId?: unknown; qty?: unknown }[]) : undefined;
+    if (!lines || lines.length === 0 || lines.some(l => !posInt(l?.qty) || !store.scopedGet(store.ingredients, c.tenantId, String(l?.ingredientId)))) return bad();
+    const versions = store.recipes.get(item.id) ?? [];
+    const recipe = { itemId: item.id, version: versions.length + 1, lines: lines.map(l => ({ ingredientId: String(l.ingredientId), qty: l.qty as number })), at: Date.now() };
+    store.recipes.set(item.id, [...versions, recipe]); // earlier versions are kept
+    store.log({ tenantId: c.tenantId, userId: c.user.id, action: 'recipe.set', entity: 'menu_item', entityId: item.id });
+    send(res, 201, recipe);
+    return true;
+  }
+
+  if (route === 'GET /reports/food-cost') {
+    const c = authorize(req, MODULE, 'report.food_cost.view');
+    if ('error' in c) return deny(c);
+    const orders = store.scoped(store.orders, c.tenantId).filter(o => o.consumed && o.status !== 'cancelled');
+    const revenue = orders.reduce((s, o) => s + o.totalMinor, 0);
+    const cost = orders.reduce((s, o) => s + (o.costMinor ?? 0), 0);
+    const missingRecipes = [...new Set(orders.flatMap(o => o.lines).filter(l => !currentRecipe(store, l.itemId)).map(l => l.name))];
+    send(res, 200, {
+      basis: 'actual consumption snapshots of orders started in the kitchen, at weighted-average cost',
+      orders: orders.length, revenueMinor: revenue, costMinor: cost,
+      grossProfitMinor: revenue - cost,
+      foodCostBp: revenue ? Math.round((cost * 10000) / revenue) : null,
+      itemsWithoutRecipe: missingRecipes,
+    });
+    return true;
+  }
+
+  return false;
+}
