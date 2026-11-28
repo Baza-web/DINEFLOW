@@ -15,5 +15,10 @@ Statuses: Not Started · In Development · Implemented · Tested · Partially Im
 | 3 | Companies, brands, outlets with tenant-checked hierarchy | Implemented | Migration written | Tested | Partially Implemented |
 | 3 | Roles/users, anti-privilege-escalation, immediate deactivation | Implemented | Migration written | Tested | Partially Implemented |
 | 3 | MFA, regions, departments, employees/HR profiles, approval engine | – | – | – | Not Started |
+| 4 | Menu items, price history (integer minor units) | Implemented (in-memory) | Not yet in migration | Tested | Partially Implemented |
+| 4 | Orders: idempotent create, price snapshots, status machine, history | Implemented (in-memory) | Not yet in migration | Tested | Partially Implemented |
+| 4 | KDS tickets per station, order status driven by kitchen | Implemented (in-memory) | Not yet in migration | Tested | Partially Implemented |
+| 4 | Payments: cash captured, others pending until verified; no overpay | Implemented (in-memory) | Not yet in migration | Tested | Partially Implemented (real gateway verification: G3) |
+| 4 | Modifiers, combos, taxes, discounts, refunds, split bill, tables, offline POS, receipts, cashier shifts | – | – | – | Not Started |
 | 1 | CI/CD, monitoring, design system | – | – | – | Not Started |
-| 4–15 | All other modules | – | – | – | Not Started |
+| 5–15 | All other modules | – | – | – | Not Started |

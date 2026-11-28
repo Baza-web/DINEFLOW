@@ -11,7 +11,21 @@ export interface Plan { code: string; modules: string[]; limits: Record<string, 
 export interface Subscription { tenantId: string; planCode: string; status: string }
 export interface AuditEntry { tenantId: string | null; userId: string | null; action: string; entity?: string; entityId?: string; at: number }
 
+export interface MenuItem { id: string; tenantId: string; name: string; station: string; available: boolean; prices: { priceMinor: number; at: number }[] }
+export interface OrderLine { itemId: string; name: string; unitPriceMinor: number; qty: number; station: string }
+export interface Order {
+  id: string; tenantId: string; number: number; outletId: string; type: string; idempotencyKey: string;
+  lines: OrderLine[]; totalMinor: number; status: string; history: { status: string; by: string; at: number }[];
+}
+export interface Ticket { id: string; tenantId: string; orderId: string; station: string; lines: OrderLine[]; status: string }
+export interface Payment { id: string; tenantId: string; orderId: string; method: string; amountMinor: number; status: 'pending' | 'captured'; idempotencyKey: string }
+
 export class Store {
+  menuItems = new Map<string, MenuItem>();
+  orders = new Map<string, Order>();
+  tickets = new Map<string, Ticket>();
+  payments = new Map<string, Payment>();
+  orderSeq = new Map<string, number>();
   users = new Map<string, User>();
   roles = new Map<string, Role>();
   tenants = new Map<string, Tenant>();

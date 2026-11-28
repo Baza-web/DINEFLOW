@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { hashPassword, signToken, verifyPassword, verifyToken } from './auth.ts';
+import { restaurantRoutes } from './restaurant.ts';
 import type { Store, User } from './store.ts';
 
 const ACTIVE_STATUSES = new Set(['trial', 'active', 'grace']);
@@ -9,6 +10,10 @@ export const OWNER_PERMISSIONS = [
   'org.company.view', 'org.company.create', 'org.brand.view', 'org.brand.create',
   'org.outlet.view', 'org.outlet.create', 'iam.role.view', 'iam.role.create',
   'iam.user.view', 'iam.user.create', 'iam.user.deactivate',
+  'menu.item.view', 'menu.item.create', 'menu.item.price',
+  'pos.order.view', 'pos.order.create', 'pos.order.status',
+  'pos.payment.create', 'pos.payment.verify',
+  'kds.ticket.view', 'kds.ticket.update',
 ];
 
 type Ctx = { user: User; tenantId: string };
@@ -261,6 +266,8 @@ export function createApp(store: Store, secret: string): Server {
         store.log({ tenantId: ctx.tenantId, userId: ctx.user.id, action: 'user.deactivate', entity: 'user', entityId: target.id });
         return send(res, 200, { id: target.id, active: false });
       }
+
+      if (await restaurantRoutes({ store, authorize, send, readJson, str }, req, res, url.pathname)) return;
 
       send(res, 404, { error: 'not_found' });
     } catch {
