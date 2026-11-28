@@ -22,7 +22,7 @@ export interface Payment { id: string; tenantId: string; orderId: string; method
 
 export interface Ingredient { id: string; tenantId: string; name: string; unit: 'g' | 'ml' | 'each'; reorderLevel: number }
 export interface StockBalance { tenantId: string; outletId: string; ingredientId: string; qty: number; valueMinor: number; lastUnitCostMinor: number }
-export interface Movement { id: string; tenantId: string; outletId: string; ingredientId: string; type: 'receipt' | 'consumption' | 'adjustment'; reason?: string; qty: number; valueMinor: number; ref?: string; by: string; at: number; idempotencyKey?: string }
+export interface Movement { id: string; tenantId: string; outletId: string; ingredientId: string; type: 'receipt' | 'consumption' | 'adjustment' | 'transfer_out' | 'transfer_in'; reason?: string; qty: number; valueMinor: number; ref?: string; by: string; at: number; idempotencyKey?: string }
 export interface Recipe { itemId: string; version: number; lines: { ingredientId: string; qty: number }[]; at: number }
 
 export interface Supplier { id: string; tenantId: string; name: string; contact?: string; active: boolean }

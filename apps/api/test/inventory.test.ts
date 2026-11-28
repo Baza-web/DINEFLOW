@@ -146,3 +146,32 @@ test('inventory is tenant-isolated and gated by the plan', async () => {
   const c = await setup('i7c', 'nopos-inv');
   assert.equal((await api(c.owner, 'GET', '/ingredients')).status, 402);
 });
+
+test('transfers move quantity and value between outlets, block overdraw, and are idempotent', async () => {
+  const t = await setup('i8');
+  const o2 = (await api(t.owner, 'POST', '/outlets', { name: 'Kandy' })).body;
+  await receipt(t, t.beef, 1000, 50000, 'a');
+  const tr = (body: object) => api(t.owner, 'POST', '/stock/transfers', { fromOutletId: t.outlet.id, toOutletId: o2.id, ingredientId: t.beef.id, ...body });
+  assert.equal((await tr({ idempotencyKey: 't1', qty: 400 })).status, 201);
+  assert.equal((await tr({ idempotencyKey: 't1', qty: 400 })).status, 200);
+  assert.equal((await tr({ idempotencyKey: 't2', qty: 601 })).body.error, 'insufficient_stock');
+  assert.equal((await api(t.owner, 'POST', '/stock/transfers', { idempotencyKey: 't3', fromOutletId: t.outlet.id, toOutletId: t.outlet.id, ingredientId: t.beef.id, qty: 1 })).status, 400);
+  const rows = await stock(t);
+  const src = rows.find(r => r.outletId === t.outlet.id), dst = rows.find(r => r.outletId === o2.id);
+  assert.deepEqual([src.qty, src.valueMinor, dst.qty, dst.valueMinor], [600, 30000, 400, 20000]);
+});
+
+test('stock counts post the variance as a count correction; transfers cannot cross tenants', async () => {
+  const t = await setup('i9');
+  const other = await setup('i9b');
+  await receipt(t, t.beef, 1000, 50000, 'a');
+  const count = (n: number, key: string) => api(t.owner, 'POST', '/stock/counts', { idempotencyKey: key, outletId: t.outlet.id, ingredientId: t.beef.id, countedQty: n });
+  const r = await count(900, 'c1');
+  assert.equal(r.body.varianceQty, -100);
+  assert.equal(r.body.varianceValueMinor, -5000);
+  assert.equal((await count(900, 'c1')).status, 200);
+  assert.equal((await count(900, 'c2')).body.varianceQty, 0);
+  assert.equal((await count(-1, 'c3')).status, 400);
+  assert.equal((await stock(t))[0].qty, 900);
+  assert.equal((await api(t.owner, 'POST', '/stock/transfers', { idempotencyKey: 'x', fromOutletId: t.outlet.id, toOutletId: other.outlet.id, ingredientId: t.beef.id, qty: 1 })).status, 400);
+});

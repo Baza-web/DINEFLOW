@@ -16,7 +16,7 @@ export const OWNER_PERMISSIONS = [
   'pos.order.view', 'pos.order.create', 'pos.order.status',
   'pos.payment.create', 'pos.payment.verify',
   'kds.ticket.view', 'kds.ticket.update',
-  'inv.ingredient.view', 'inv.ingredient.create', 'inv.stock.view', 'inv.stock.receive', 'inv.stock.adjust',
+  'inv.ingredient.view', 'inv.ingredient.create', 'inv.stock.view', 'inv.stock.receive', 'inv.stock.adjust', 'inv.stock.transfer', 'inv.stock.count',
   'inv.recipe.set', 'report.food_cost.view',
   'proc.supplier.view', 'proc.supplier.manage', 'proc.po.view', 'proc.po.create', 'proc.po.approve', 'proc.po.receive', 'proc.po.cancel',
 ];

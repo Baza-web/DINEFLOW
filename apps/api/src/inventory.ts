@@ -8,7 +8,7 @@ const posInt = (v: unknown): v is number => typeof v === 'number' && Number.isSa
 const minor = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 const key = (outletId: string, ingredientId: string) => `${outletId}|${ingredientId}`;
 
-function balance(store: Store, tenantId: string, outletId: string, ingredientId: string) {
+export function balance(store: Store, tenantId: string, outletId: string, ingredientId: string) {
   const k = key(outletId, ingredientId);
   let b = store.balances.get(k);
   if (!b) { b = { tenantId, outletId, ingredientId, qty: 0, valueMinor: 0, lastUnitCostMinor: 0 }; store.balances.set(k, b); }
@@ -16,7 +16,7 @@ function balance(store: Store, tenantId: string, outletId: string, ingredientId:
 }
 
 // Movements are append-only; corrections are new movements.
-function record(store: Store, m: Omit<Movement, 'id' | 'at'>) {
+export function record(store: Store, m: Omit<Movement, 'id' | 'at'>) {
   const entry = Object.freeze({ ...m, id: store.id('mv'), at: Date.now() });
   store.movements.push(entry);
   return entry;
@@ -117,6 +117,58 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
     const m = record(store, { tenantId: c.tenantId, outletId: outlet.id, ingredientId: ing.id, type: 'adjustment', reason, qty: b.qtyDelta, valueMinor: value, by: c.user.id, idempotencyKey: idem });
     store.log({ tenantId: c.tenantId, userId: c.user.id, action: 'stock.adjustment', entity: 'ingredient', entityId: ing.id });
     send(res, 201, m);
+    return true;
+  }
+
+  if (route === 'POST /stock/transfers') {
+    const c = authorize(req, MODULE, 'inv.stock.transfer');
+    if ('error' in c) return deny(c);
+    const b = await readJson(req);
+    const idem = str(b.idempotencyKey);
+    if (!idem) return bad();
+    const dup = store.movements.find(m => m.tenantId === c.tenantId && m.idempotencyKey === `${idem}:out`);
+    if (dup) { send(res, 200, dup); return true; }
+    const from = outletOf(c.tenantId, b.fromOutletId);
+    const to = outletOf(c.tenantId, b.toOutletId);
+    const ing = store.scopedGet(store.ingredients, c.tenantId, String(b.ingredientId));
+    if (!from || !to || !ing || from.id === to.id || !posInt(b.qty)) return bad();
+    const src = balance(store, c.tenantId, from.id, ing.id);
+    if (src.qty < b.qty) return bad('insufficient_stock');
+    const value = Math.round((src.valueMinor * b.qty) / src.qty);
+    src.qty -= b.qty;
+    src.valueMinor -= value;
+    const dst = balance(store, c.tenantId, to.id, ing.id);
+    dst.qty += b.qty;
+    dst.valueMinor += value;
+    dst.lastUnitCostMinor = Math.round(value / b.qty);
+    const out = record(store, { tenantId: c.tenantId, outletId: from.id, ingredientId: ing.id, type: 'transfer_out', qty: -b.qty, valueMinor: -value, ref: to.id, by: c.user.id, idempotencyKey: `${idem}:out` });
+    record(store, { tenantId: c.tenantId, outletId: to.id, ingredientId: ing.id, type: 'transfer_in', qty: b.qty, valueMinor: value, ref: from.id, by: c.user.id, idempotencyKey: `${idem}:in` });
+    store.log({ tenantId: c.tenantId, userId: c.user.id, action: 'stock.transfer', entity: 'ingredient', entityId: ing.id });
+    send(res, 201, out);
+    return true;
+  }
+
+  if (route === 'POST /stock/counts') {
+    const c = authorize(req, MODULE, 'inv.stock.count');
+    if ('error' in c) return deny(c);
+    const b = await readJson(req);
+    const idem = str(b.idempotencyKey);
+    if (!idem) return bad();
+    const dup = store.movements.find(m => m.tenantId === c.tenantId && m.idempotencyKey === idem);
+    if (dup) { send(res, 200, { varianceQty: dup.qty, movement: dup }); return true; }
+    const outlet = outletOf(c.tenantId, b.outletId);
+    const ing = store.scopedGet(store.ingredients, c.tenantId, String(b.ingredientId));
+    if (!outlet || !ing || !minor(b.countedQty)) return bad();
+    const bal = balance(store, c.tenantId, outlet.id, ing.id);
+    const variance = b.countedQty - bal.qty;
+    if (variance === 0) { send(res, 200, { varianceQty: 0, varianceValueMinor: 0 }); return true; }
+    const unit = bal.qty > 0 ? bal.valueMinor / bal.qty : bal.lastUnitCostMinor;
+    const value = Math.round(unit * variance);
+    bal.qty = b.countedQty;
+    bal.valueMinor = bal.qty > 0 ? Math.max(0, bal.valueMinor + value) : 0;
+    const m = record(store, { tenantId: c.tenantId, outletId: outlet.id, ingredientId: ing.id, type: 'adjustment', reason: 'count_correction', qty: variance, valueMinor: value, by: c.user.id, idempotencyKey: idem });
+    store.log({ tenantId: c.tenantId, userId: c.user.id, action: 'stock.count', entity: 'ingredient', entityId: ing.id });
+    send(res, 201, { varianceQty: variance, varianceValueMinor: value, movement: m });
     return true;
   }
 
