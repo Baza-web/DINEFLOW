@@ -1,4 +1,7 @@
-# Deployment – dineflow.baza-boutique.com
+# Deployment
+
+- Frontend: `https://dineflow.baza-boutique.com`
+- Backend API: `https://erpdineflow.baza-boutique.com` (hostnames are case-insensitive)
 
 Frontend: Vercel (`apps/web`). API: Render (Docker, `render.yaml`). Both need your accounts; nothing here has been deployed yet.
 
@@ -9,12 +12,12 @@ The API currently keeps data **in memory**. Every restart/redeploy loses all ten
 1. Render → New → Blueprint → select this repo (`render.yaml`).
 2. Set the prompted env vars: `PLATFORM_ADMIN_EMAIL`, `PLATFORM_ADMIN_PASSWORD`, `DEMO_OWNER_PASSWORD` (use strong unique values). `JWT_SECRET` is generated.
 3. Set `DEMO_SEED=false` for any non-demo environment.
-4. Add custom domain `api.baza-boutique.com` in Render, then create the CNAME it shows at your DNS provider.
-5. Check `https://api.baza-boutique.com/health` returns `{"ok":true}`.
+4. Add custom domain `erpdineflow.baza-boutique.com` in Render, then create the CNAME it shows at your DNS provider.
+5. Check `https://erpdineflow.baza-boutique.com/health` returns `{"ok":true}`.
 
 ## 2. Frontend on Vercel
 1. Vercel → New Project → import this repo, **Root Directory** `apps/web`.
-2. Environment variable: `VITE_API_URL=https://api.baza-boutique.com`.
+2. Environment variable: `VITE_API_URL=https://erpdineflow.baza-boutique.com`.
 3. Domains → add `dineflow.baza-boutique.com`; create the DNS record Vercel shows (usually `CNAME dineflow → cname.vercel-dns.com`).
 4. `CORS_ORIGIN` on the API must equal `https://dineflow.baza-boutique.com` exactly.
 
