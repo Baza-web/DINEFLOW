@@ -3,7 +3,10 @@
 
 export interface User { id: string; tenantId: string | null; email: string; passwordHash: string; active: boolean; roleIds: string[] }
 export interface Role { id: string; tenantId: string | null; name: string; permissions: string[] }
-export interface Outlet { id: string; tenantId: string; name: string }
+export interface Tenant { id: string; name: string; country: string; currency: string; timezone: string; status: string }
+export interface Company { id: string; tenantId: string; name: string; country: string; currency: string }
+export interface Brand { id: string; tenantId: string; companyId: string; name: string }
+export interface Outlet { id: string; tenantId: string; companyId?: string; brandId?: string; name: string }
 export interface Plan { code: string; modules: string[]; limits: Record<string, number> }
 export interface Subscription { tenantId: string; planCode: string; status: string }
 export interface AuditEntry { tenantId: string | null; userId: string | null; action: string; entity?: string; entityId?: string; at: number }
@@ -11,6 +14,9 @@ export interface AuditEntry { tenantId: string | null; userId: string | null; ac
 export class Store {
   users = new Map<string, User>();
   roles = new Map<string, Role>();
+  tenants = new Map<string, Tenant>();
+  companies = new Map<string, Company>();
+  brands = new Map<string, Brand>();
   outlets = new Map<string, Outlet>();
   plans = new Map<string, Plan>();
   subscriptions = new Map<string, Subscription>();
@@ -25,6 +31,19 @@ export class Store {
 
   outletsFor(tenantId: string): Outlet[] {
     return [...this.outlets.values()].filter(o => o.tenantId === tenantId);
+  }
+
+  scoped<T extends { tenantId: string }>(m: Map<string, T>, tenantId: string): T[] {
+    return [...m.values()].filter(x => x.tenantId === tenantId);
+  }
+
+  scopedGet<T extends { tenantId: string }>(m: Map<string, T>, tenantId: string, id: string): T | undefined {
+    const x = m.get(id);
+    return x && x.tenantId === tenantId ? x : undefined;
+  }
+
+  usersFor(tenantId: string): User[] {
+    return [...this.users.values()].filter(u => u.tenantId === tenantId);
   }
 
   outletFor(tenantId: string, id: string): Outlet | undefined {
