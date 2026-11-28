@@ -46,6 +46,23 @@ export class Store {
   private audit: AuditEntry[] = [];
   private seq = 0;
 
+  snapshot(): string {
+    const maps = Object.fromEntries(Object.entries(this).filter(([, v]) => v instanceof Map).map(([k, v]) => [k, [...(v as Map<unknown, unknown>)]]));
+    return JSON.stringify({ v: 1, maps, movements: this.movements, audit: this.audit, seq: this.seq });
+  }
+
+  restore(json: string) {
+    const d = JSON.parse(json);
+    if (d.v !== 1) throw new Error('unsupported snapshot version');
+    for (const [k, entries] of Object.entries(d.maps as Record<string, [unknown, unknown][]>)) {
+      const m = (this as any)[k];
+      if (m instanceof Map) { m.clear(); for (const [a, b] of entries) m.set(a, b); }
+    }
+    this.movements = d.movements.map((m: Movement) => Object.freeze(m));
+    this.audit = d.audit.map((a: AuditEntry) => Object.freeze(a));
+    this.seq = d.seq;
+  }
+
   id(prefix: string): string { return `${prefix}_${++this.seq}`; }
 
   userByEmail(tenantId: string | null, email: string) {

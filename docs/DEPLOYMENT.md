@@ -30,3 +30,7 @@ The API currently keeps data **in memory**. Every restart/redeploy loses all ten
 JWT_SECRET=<32+ chars> PLATFORM_ADMIN_EMAIL=a@b.c PLATFORM_ADMIN_PASSWORD=... DEMO_SEED=true DEMO_OWNER_PASSWORD=... CORS_ORIGIN=http://127.0.0.1:5173 node apps/api/src/server.ts
 cd apps/web && npm install && VITE_API_URL=http://localhost:8080 npm run dev
 ```
+
+## Persistence (interim)
+
+Set `DATA_FILE` (render.yaml uses `/data/dineflow.json` on a persistent disk; disks need a paid Render instance). State is snapshotted after each write and on shutdown, and restored on boot. This is a single-instance stop-gap: no concurrent instances, and a hard crash can lose up to ~0.5s of writes. Postgres (Gap G6) remains the production target.

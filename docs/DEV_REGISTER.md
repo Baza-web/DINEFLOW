@@ -26,5 +26,6 @@ Statuses: Not Started · In Development · Implemented · Tested · Partially Im
 | 5–6 | Recipes (versioned), auto-deduction at kitchen start (once), order cost snapshot, food-cost report, low/negative stock flags | Implemented (in-memory) | Not yet in migration | Tested | Partially Implemented |
 | 5–6 | Inventory web screen | Implemented | – | Build verified only | Partially Implemented |
 | 5 | Suppliers, purchase orders, goods-receipt matching, transfers, stock counts, batches/expiry, FIFO | – | – | – | Not Started |
+| 1 | Durable state: atomic JSON snapshot/restore (`DATA_FILE`) | Implemented (interim) | – | Tested + restart verified | Partially Implemented (Postgres still required) |
 | 1 | CI/CD, monitoring, design system | – | – | – | Not Started |
 | 7–15 | All other modules | – | – | – | Not Started |

@@ -3,6 +3,10 @@ services:
     name: dineflow-api
     runtime: docker
     healthCheckPath: /health
+    disk:
+      name: dineflow-data
+      mountPath: /data
+      sizeGB: 1
     envVars:
       - key: JWT_SECRET
         generateValue: true
@@ -16,3 +20,5 @@ services:
         value: "true"
       - key: DEMO_OWNER_PASSWORD
         sync: false
+      - key: DATA_FILE
+        value: /data/dineflow.json
