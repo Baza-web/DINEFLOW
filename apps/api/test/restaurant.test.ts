@@ -17,7 +17,7 @@ before(async () => {
   store.roles.set(role, { id: role, tenantId: null, name: 'Platform Admin', permissions: ['platform.tenant.manage'] });
   const id = store.id('user');
   store.users.set(id, { id, tenantId: null, email: 'root@dineflow', passwordHash: hashPassword('platform-pass'), active: true, roleIds: [role] });
-  server = createApp(store, 'secret');
+  server = createApp(store, 'secret', { loginLimit: 1000 });
   await new Promise<void>(r => server.listen(0, r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });

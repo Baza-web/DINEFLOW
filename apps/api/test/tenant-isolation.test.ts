@@ -37,7 +37,7 @@ before(async () => {
   tenantB = seedTenant('b', 'enterprise');
   tenantStarter = seedTenant('s', 'starter');
   tenantExpired = seedTenant('x', 'enterprise', 'expired');
-  server = createApp(store, SECRET);
+  server = createApp(store, SECRET, { loginLimit: 1000 });
   await new Promise<void>(r => server.listen(0, r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });

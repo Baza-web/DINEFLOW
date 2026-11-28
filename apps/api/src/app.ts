@@ -19,7 +19,18 @@ export const OWNER_PERMISSIONS = [
 type Ctx = { user: User; tenantId: string };
 type Denied = { status: number; error: string };
 
-export function createApp(store: Store, secret: string): Server {
+export interface AppOptions { corsOrigin?: string; loginLimit?: number }
+
+export function createApp(store: Store, secret: string, opts: AppOptions = {}): Server {
+  const attempts = new Map<string, { count: number; resetAt: number }>();
+  const loginLimit = opts.loginLimit ?? 10;
+  const tooManyAttempts = (key: string) => {
+    const now = Date.now();
+    const a = attempts.get(key);
+    if (!a || a.resetAt < now) { attempts.set(key, { count: 1, resetAt: now + 60_000 }); return false; }
+    return ++a.count > loginLimit;
+  };
+
   const send = (res: ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, { 'content-type': 'application/json' });
     res.end(JSON.stringify(body));
@@ -74,6 +85,13 @@ export function createApp(store: Store, secret: string): Server {
   };
 
   return createServer(async (req, res) => {
+    if (opts.corsOrigin) {
+      res.setHeader('access-control-allow-origin', opts.corsOrigin);
+      res.setHeader('access-control-allow-headers', 'authorization, content-type');
+      res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+      res.setHeader('vary', 'origin');
+      if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+    }
     try {
       const url = new URL(req.url ?? '/', 'http://x');
       const route = `${req.method} ${url.pathname}`;
@@ -83,14 +101,20 @@ export function createApp(store: Store, secret: string): Server {
 
       if (route === 'POST /auth/login') {
         const { tenantId, email, password } = await readJson(req);
-        const scope = tenantId === 'platform' ? null : str(tenantId);
+        if (tooManyAttempts(`${req.socket.remoteAddress}|${String(email).toLowerCase()}`)) return send(res, 429, { error: 'too_many_attempts' });
+        // Accept a tenant id, or an exact, unique tenant name (for the login form).
+        let scope: string | null | undefined = tenantId === 'platform' ? null : str(tenantId);
+        if (scope && !store.tenants.has(scope)) {
+          const byName = [...store.tenants.values()].filter(t => t.name.toLowerCase() === scope!.toLowerCase());
+          if (byName.length === 1) scope = byName[0].id;
+        }
         const user = scope !== undefined && str(email) ? store.userByEmail(scope, email as string) : undefined;
         if (!user || !user.active || typeof password !== 'string' || !verifyPassword(password, user.passwordHash)) {
           return send(res, 401, { error: 'invalid_credentials' });
         }
         store.log({ tenantId: user.tenantId, userId: user.id, action: 'auth.login' });
         const token = signToken({ sub: user.id, tid: user.tenantId, exp: Math.floor(Date.now() / 1000) + 900 }, secret);
-        return send(res, 200, { token });
+        return send(res, 200, { token, tenantId: user.tenantId, currency: user.tenantId ? store.tenants.get(user.tenantId)?.currency : undefined, permissions: [...store.permissionsOf(user)] });
       }
 
       // ---------- Platform administration ----------

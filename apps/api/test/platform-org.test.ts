@@ -17,7 +17,7 @@ before(async () => {
   store.roles.set(role, { id: role, tenantId: null, name: 'Platform Admin', permissions: ['platform.tenant.manage'] });
   const id = store.id('user');
   store.users.set(id, { id, tenantId: null, email: 'root@dineflow', passwordHash: hashPassword('platform-pass'), active: true, roleIds: [role] });
-  server = createApp(store, 'secret');
+  server = createApp(store, 'secret', { loginLimit: 30 });
   await new Promise<void>(r => server.listen(0, r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
@@ -104,4 +104,15 @@ test('roles/users: no privilege escalation, cross-tenant role rejected, deactiva
 
   const listed = (await api(t.owner, 'GET', '/users')).body;
   assert.ok(listed.length >= 2 && listed.every((u: any) => !('passwordHash' in u)));
+});
+
+test('login accepts a unique tenant name, returns permissions, and is rate limited', async () => {
+  const t = await onboard('Login Co');
+  const r = await api(null, 'POST', '/auth/login', { tenantId: 'login co', email: 'owner@Login Co', password: 'owner-pass-1' });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.tenantId, t.tenantId);
+  assert.ok(r.body.permissions.includes('org.outlet.view'));
+  let last = 0;
+  for (let i = 0; i < 35; i++) last = (await api(null, 'POST', '/auth/login', { tenantId: t.tenantId, email: 'brute@force', password: 'x' })).status;
+  assert.equal(last, 429);
 });

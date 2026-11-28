@@ -39,7 +39,7 @@ export class Store {
 
   id(prefix: string): string { return `${prefix}_${++this.seq}`; }
 
-  userByEmail(tenantId: string, email: string) {
+  userByEmail(tenantId: string | null, email: string) {
     return [...this.users.values()].find(u => u.tenantId === tenantId && u.email === email);
   }
 

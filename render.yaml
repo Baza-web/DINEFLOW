@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: dineflow-api
+    runtime: docker
+    healthCheckPath: /health
+    envVars:
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PLATFORM_ADMIN_EMAIL
+        sync: false
+      - key: PLATFORM_ADMIN_PASSWORD
+        sync: false
+      - key: CORS_ORIGIN
+        value: https://dineflow.baza-boutique.com
+      - key: DEMO_SEED
+        value: "true"
+      - key: DEMO_OWNER_PASSWORD
+        sync: false
