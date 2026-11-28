@@ -29,5 +29,7 @@ Statuses: Not Started · In Development · Implemented · Tested · Partially Im
 | 5 | Inter-outlet stock transfers (value-preserving, no overdraw) and stock counts with variance posting | Implemented (in-memory/snapshot) | Not yet in migration | Tested | Partially Implemented |
 | 5 | Supplier invoices and 3-way match, supplier payments, batches/expiry, FIFO, procurement web screen | – | – | – | Not Started |
 | 1 | Durable state: atomic JSON snapshot/restore (`DATA_FILE`) | Implemented (interim) | – | Tested + restart verified | Partially Implemented (Postgres still required) |
+| 9 | Double-entry ledger: default chart of accounts, balanced immutable journals, reversal, trial balance; auto-posting of payments (cash/clearing → sales), goods receipts (inventory → GRNI) and cost of goods | Implemented (in-memory/snapshot) | Not yet in migration | Tested | Partially Implemented |
+| 9 | Tax/VAT, accounts payable and supplier invoices, bank reconciliation, fiscal periods and close, P&L/balance sheet, multi-currency, refunds, tenant-defined posting rules | – | – | – | Not Started |
 | 1 | CI/CD, monitoring, design system | – | – | – | Not Started |
 | 7–15 | All other modules | – | – | – | Not Started |

@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { autoPost } from './finance.ts';
 import { postReceipt } from './inventory.ts';
 import type { Deps } from './restaurant.ts';
 import type { PurchaseOrder } from './store.ts';
@@ -101,6 +102,8 @@ export async function procurementRoutes(d: Deps, req: IncomingMessage, res: Serv
         postReceipt(store, { tenantId: c.tenantId, outletId: po.outletId, ingredientId, qty, totalCostMinor: qty * line.unitCostMinor, by: c.user.id, ref: po.id, idempotencyKey: `${po.id}:${key}:${ingredientId}` });
       }
       po.receiptKeys.push(key);
+      const value = [...got].reduce((sum, [id, q]) => sum + q * po.lines.find(x => x.ingredientId === id)!.unitCostMinor, 0);
+      autoPost(store, c.tenantId, `Goods received for PO #${po.number}`, 'goods_receipt', `grn:${po.id}:${key}`, c.user.id, [['1200', 'dr', value], ['2100', 'cr', value]]);
       po.status = po.lines.every(l => l.receivedQty === l.qty) ? 'received' : 'partial';
     }
     store.log({ tenantId: c.tenantId, userId: c.user.id, action: `po.${action}`, entity: 'purchase_order', entityId: po.id });

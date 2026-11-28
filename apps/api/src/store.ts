@@ -29,7 +29,14 @@ export interface Supplier { id: string; tenantId: string; name: string; contact?
 export interface PoLine { ingredientId: string; qty: number; unitCostMinor: number; receivedQty: number }
 export interface PurchaseOrder { id: string; tenantId: string; number: number; supplierId: string; outletId: string; status: 'draft' | 'approved' | 'partial' | 'received' | 'cancelled'; lines: PoLine[]; createdBy: string; approvedBy?: string; receiptKeys: string[] }
 
+export type AccountType = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';
+export interface Account { id: string; tenantId: string; code: string; name: string; type: AccountType }
+export interface JournalLine { accountId: string; debitMinor: number; creditMinor: number }
+export interface JournalEntry { id: string; tenantId: string; number: number; memo: string; lines: JournalLine[]; source: string; sourceKey?: string; reverses?: string; reversedBy?: string; by: string; at: number }
+
 export class Store {
+  accounts = new Map<string, Account>();
+  journal = new Map<string, JournalEntry>();
   suppliers = new Map<string, Supplier>();
   purchaseOrders = new Map<string, PurchaseOrder>();
   ingredients = new Map<string, Ingredient>();
@@ -66,6 +73,7 @@ export class Store {
     }
     this.movements = d.movements.map((m: Movement) => Object.freeze(m));
     this.audit = d.audit.map((a: AuditEntry) => Object.freeze(a));
+    for (const [k, j] of this.journal) this.journal.set(k, Object.freeze(j));
     this.seq = d.seq;
   }
 

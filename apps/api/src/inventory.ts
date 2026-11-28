@@ -1,3 +1,4 @@
+import { autoPost } from './finance.ts';
 import type { Deps } from './restaurant.ts';
 import type { Movement, Order, Store } from './store.ts';
 
@@ -52,6 +53,7 @@ export function consumeOrder(store: Store, order: Order, userId: string) {
     }
   }
   order.costMinor = total;
+  autoPost(store, order.tenantId, `Cost of goods for order ${order.id}`, 'consumption', `cogs:${order.id}`, userId, [['5000', 'dr', total], ['1200', 'cr', total]]);
 }
 
 export async function inventoryRoutes(d: Deps, req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, url: URL): Promise<boolean> {

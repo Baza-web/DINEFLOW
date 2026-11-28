@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { autoPost } from './finance.ts';
 import { consumeOrder } from './inventory.ts';
 import type { Order, OrderLine, Payment, Store, Ticket, User } from './store.ts';
 
@@ -26,6 +27,9 @@ export function paidMinor(store: Store, orderId: string): number {
 }
 
 // Returns true when the request was handled.
+const postSale = (store: Store, p: Payment, by: string) =>
+  autoPost(store, p.tenantId, `Sale payment (${p.method})`, 'payment', `payment:${p.id}`, by, [[p.method === 'cash' ? '1000' : '1010', 'dr', p.amountMinor], ['4000', 'cr', p.amountMinor]]);
+
 export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {
   const { store, authorize, send, readJson, str } = d;
   const route = `${req.method} ${pathname}`;
@@ -157,6 +161,7 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
       // Only cash is captured at once; anything else stays pending until a verified confirmation.
       const payment: Payment = { id: store.id('pay'), tenantId: c.tenantId, orderId: o.id, method, amountMinor: b.amountMinor, status: method === 'cash' ? 'captured' : 'pending', idempotencyKey: key };
       store.payments.set(payment.id, payment);
+      if (payment.status === 'captured') postSale(store, payment, c.user.id);
       store.log({ tenantId: c.tenantId, userId: c.user.id, action: 'payment.create', entity: 'payment', entityId: payment.id });
       send(res, 201, payment);
       return true;
@@ -169,7 +174,9 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     if ('error' in c) return deny(c);
     const p = store.scopedGet(store.payments, c.tenantId, verify[1]);
     if (!p) { send(res, 404, { error: 'not_found' }); return true; }
+    const wasPending = p.status === 'pending';
     p.status = 'captured'; // stand-in for a verified gateway callback (Gap G3)
+    if (wasPending) postSale(store, p, c.user.id);
     store.log({ tenantId: c.tenantId, userId: c.user.id, action: 'payment.verify', entity: 'payment', entityId: p.id });
     send(res, 200, p);
     return true;

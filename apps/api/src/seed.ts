@@ -4,9 +4,9 @@ import type { Store } from './store.ts';
 
 export function seedPlatform(store: Store, email: string, password: string) {
   // Default plans are placeholders; pricing is an Owner decision and lives outside this code.
-  store.plans.set('starter', { code: 'starter', modules: ['organisation', 'pos', 'inventory', 'procurement'], limits: { companies: 1, brands: 1, outlets: 1, users: 10 } });
-  store.plans.set('growth', { code: 'growth', modules: ['organisation', 'pos', 'inventory', 'procurement'], limits: { companies: 3, brands: 5, outlets: 10, users: 50 } });
-  store.plans.set('enterprise', { code: 'enterprise', modules: ['organisation', 'pos', 'inventory', 'procurement'], limits: {} });
+  store.plans.set('starter', { code: 'starter', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: { companies: 1, brands: 1, outlets: 1, users: 10 } });
+  store.plans.set('growth', { code: 'growth', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: { companies: 3, brands: 5, outlets: 10, users: 50 } });
+  store.plans.set('enterprise', { code: 'enterprise', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: {} });
   const role = store.id('role');
   store.roles.set(role, { id: role, tenantId: null, name: 'Platform Super Admin', permissions: ['platform.tenant.manage'] });
   const id = store.id('user');
