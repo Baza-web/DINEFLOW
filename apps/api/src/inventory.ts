@@ -22,6 +22,14 @@ function record(store: Store, m: Omit<Movement, 'id' | 'at'>) {
   return entry;
 }
 
+export function postReceipt(store: Store, r: { tenantId: string; outletId: string; ingredientId: string; qty: number; totalCostMinor: number; by: string; ref?: string; idempotencyKey?: string }) {
+  const bal = balance(store, r.tenantId, r.outletId, r.ingredientId);
+  bal.qty += r.qty;
+  bal.valueMinor += r.totalCostMinor;
+  bal.lastUnitCostMinor = Math.round(r.totalCostMinor / r.qty);
+  return record(store, { tenantId: r.tenantId, outletId: r.outletId, ingredientId: r.ingredientId, type: 'receipt', qty: r.qty, valueMinor: r.totalCostMinor, ref: r.ref, by: r.by, idempotencyKey: r.idempotencyKey });
+}
+
 export const currentRecipe = (store: Store, itemId: string) => store.recipes.get(itemId)?.at(-1);
 
 // Deducts recipe ingredients for a kitchen-started order and snapshots its cost. Idempotent.

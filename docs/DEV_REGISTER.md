@@ -25,7 +25,8 @@ Statuses: Not Started · In Development · Implemented · Tested · Partially Im
 | 5–6 | Ingredients, stock receipts (weighted-average cost), adjustments with reasons, append-only movements | Implemented (in-memory) | Not yet in migration | Tested | Partially Implemented |
 | 5–6 | Recipes (versioned), auto-deduction at kitchen start (once), order cost snapshot, food-cost report, low/negative stock flags | Implemented (in-memory) | Not yet in migration | Tested | Partially Implemented |
 | 5–6 | Inventory web screen | Implemented | – | Build verified only | Partially Implemented |
-| 5 | Suppliers, purchase orders, goods-receipt matching, transfers, stock counts, batches/expiry, FIFO | – | – | – | Not Started |
+| 5 | Suppliers, purchase orders (draft→approved→partial→received/cancelled), approval with segregation of duties, partial goods receipts at PO cost, over-receipt blocked | Implemented (in-memory/snapshot) | Not yet in migration | Tested | Partially Implemented |
+| 5 | Supplier invoices and 3-way match, supplier payments, transfers, stock counts, batches/expiry, FIFO, procurement web screen | – | – | – | Not Started |
 | 1 | Durable state: atomic JSON snapshot/restore (`DATA_FILE`) | Implemented (interim) | – | Tested + restart verified | Partially Implemented (Postgres still required) |
 | 1 | CI/CD, monitoring, design system | – | – | – | Not Started |
 | 7–15 | All other modules | – | – | – | Not Started |

@@ -25,7 +25,13 @@ export interface StockBalance { tenantId: string; outletId: string; ingredientId
 export interface Movement { id: string; tenantId: string; outletId: string; ingredientId: string; type: 'receipt' | 'consumption' | 'adjustment'; reason?: string; qty: number; valueMinor: number; ref?: string; by: string; at: number; idempotencyKey?: string }
 export interface Recipe { itemId: string; version: number; lines: { ingredientId: string; qty: number }[]; at: number }
 
+export interface Supplier { id: string; tenantId: string; name: string; contact?: string; active: boolean }
+export interface PoLine { ingredientId: string; qty: number; unitCostMinor: number; receivedQty: number }
+export interface PurchaseOrder { id: string; tenantId: string; number: number; supplierId: string; outletId: string; status: 'draft' | 'approved' | 'partial' | 'received' | 'cancelled'; lines: PoLine[]; createdBy: string; approvedBy?: string; receiptKeys: string[] }
+
 export class Store {
+  suppliers = new Map<string, Supplier>();
+  purchaseOrders = new Map<string, PurchaseOrder>();
   ingredients = new Map<string, Ingredient>();
   balances = new Map<string, StockBalance>();
   movements: Movement[] = [];
