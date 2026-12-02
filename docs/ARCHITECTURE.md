@@ -55,8 +55,14 @@ Unit + integration tests per module, mandatory cross-tenant and permission tests
 | G3 | Payment gateways (SaaS billing, POS) | Needs provider accounts/credentials |
 | G4 | WhatsApp/SMS/email, delivery platforms, AI providers | Needs credentials; untested until supplied |
 | G5 | Country tax/payroll/legal rules | Needs professional validation per country |
-| G6 | PostgreSQL not available in this dev sandbox; RLS migration unexecuted | Run migration in CI/staging |
+| G6 | ~~PostgreSQL not available~~ — resolved for local/CI: migration 0001 applies cleanly against real Postgres 16, RLS (including forced RLS) verified with cross-tenant insert/select proving isolation and fail-closed-with-no-context behaviour. Still open: a real staging/production Postgres instance (needs G2 hosting decision), and migrations for the business tables currently only living in the in-memory store (menu/orders/KDS/inventory/procurement/finance) | CI now enforced (`.github/workflows/ci.yml`); staging/prod DB pending G2 |
 | G7 | Pricing of plans | Owner decision (data-driven, not hardcoded) |
 
 ## 12. Development Control Centre
 See `DEV_REGISTER.md`.
+
+## 13. Phase 0 milestone — real Postgres + CI (this session)
+- Started a local PostgreSQL 16 instance; applied `db/migrations/0001_foundation.sql` against it with no errors.
+- Proved row-level security with real cross-tenant data: tenant A can only see its own `companies` row, tenant B only its own, and a query with no `app.tenant_id` set returns zero rows (fails closed) — on `companies` **and** on `tenants` itself, since `tenants` also carries forced RLS keyed on its own `id`.
+- Added `.github/workflows/ci.yml`: spins up a Postgres 16 service container, applies every file in `db/migrations/`, asserts (and fails the build if not true) that every tenant-scoped table still has RLS *and* forced RLS enabled, then runs the existing Node test suite.
+- Deliberately did **not** touch the in-memory stores in `finance.ts`/`inventory.ts`/`procurement.ts`/`restaurant.ts` or rewrite the framework — that depends on the G1 decision (NestJS+Prisma vs. staying dependency-free with raw `pg`) and touches every already-tested module, so it's scoped as its own milestone.

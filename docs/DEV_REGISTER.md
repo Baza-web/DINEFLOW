@@ -31,5 +31,6 @@ Statuses: Not Started · In Development · Implemented · Tested · Partially Im
 | 1 | Durable state: atomic JSON snapshot/restore (`DATA_FILE`) | Implemented (interim) | – | Tested + restart verified | Partially Implemented (Postgres still required) |
 | 9 | Double-entry ledger: default chart of accounts, balanced immutable journals, reversal, trial balance; auto-posting of payments (cash/clearing → sales), goods receipts (inventory → GRNI) and cost of goods | Implemented (in-memory/snapshot) | Not yet in migration | Tested | Partially Implemented |
 | 9 | Tax/VAT, accounts payable and supplier invoices, bank reconciliation, fiscal periods and close, P&L/balance sheet, multi-currency, refunds, tenant-defined posting rules | – | – | – | Not Started |
-| 1 | CI/CD, monitoring, design system | – | – | – | Not Started |
+| 1 | CI/CD: GitHub Actions runs migrations + forced-RLS assertion + test suite against a real Postgres service container on every push | Implemented | Migration proven against real Postgres 16 (local) | Tested (37/37 passing in CI config, dry-run verified locally) | Implemented |
+| 1 | Monitoring, design system | – | – | – | Not Started |
 | 7–15 | All other modules | – | – | – | Not Started |

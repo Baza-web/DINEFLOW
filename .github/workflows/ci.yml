@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: dineflow
+          POSTGRES_PASSWORD: dineflow_ci
+          POSTGRES_DB: dineflow_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      PGHOST: localhost
+      PGPORT: 5432
+      PGUSER: dineflow
+      PGPASSWORD: dineflow_ci
+      PGDATABASE: dineflow_ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Apply database migrations
+        run: |
+          for f in db/migrations/*.sql; do
+            echo "Applying $f"
+            psql -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+      - name: Verify row-level security is enforced
+        run: |
+          psql -v ON_ERROR_STOP=1 <<'SQL'
+            SELECT relname FROM pg_class
+            WHERE relname IN ('tenants','companies','brands','outlets','users','audit_log')
+              AND NOT (relrowsecurity AND relforcerowsecurity);
+          SQL
+          # The query above lists any tenant table missing forced RLS; fail the build if it's non-empty.
+          count=$(psql -At -c "SELECT count(*) FROM pg_class WHERE relname IN ('tenants','companies','brands','outlets','users','audit_log') AND NOT (relrowsecurity AND relforcerowsecurity);")
+          if [ "$count" != "0" ]; then
+            echo "::error::$count tenant table(s) missing forced row-level security"
+            exit 1
+          fi
+
+      - name: Run API test suite
+        run: npm test
