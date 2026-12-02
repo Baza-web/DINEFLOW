@@ -30,7 +30,7 @@ function Login({ onDone }: { onDone: () => void }) {
       <input id="e" type="email" value={email} onChange={e => setEmail(e.target.value)} autoComplete="username" required />
       <label htmlFor="p">Password</label>
       <input id="p" type="password" value={password} onChange={e => setPassword(e.target.value)} autoComplete="current-password" required />
-      <div className="actions"><button disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button></div>
+      <div className="actions"><button disabled={busy} style={{ width: '100%' }}>{busy ? 'Signing in…' : 'Sign in'}</button></div>
       {error && <div className="err" role="alert">{error}</div>}
     </form>
   );
@@ -137,7 +137,7 @@ function Kitchen() {
   };
   return (
     <div>
-      <div className="top"><h2>Kitchen display</h2>
+      <div className="toolbar">
         <select value={station} onChange={e => setStation(e.target.value)} aria-label="Station" style={{ width: 200 }}>
           <option value="">All stations</option><option value="kitchen">Kitchen</option><option value="grill">Grill</option><option value="bar">Bar</option>
         </select>
@@ -337,20 +337,40 @@ export default function App() {
   const [, force] = useState(0);
   const [tab, setTab] = useState<Tab>('pos');
   const session = getSession();
-  if (!session) return <div className="shell"><Login onDone={() => force(n => n + 1)} /></div>;
-  if (!session.tenantId) return <div className="shell"><div className="card login"><h1>Platform admin</h1><p className="muted">Tenant management UI is not built yet. Use the API.</p><button onClick={() => { setSession(null); force(n => n + 1); }}>Sign out</button></div></div>;
+  if (!session) return <div className="login-screen"><Login onDone={() => force(n => n + 1)} /></div>;
+  if (!session.tenantId) return (
+    <div className="login-screen">
+      <div className="card login">
+        <h1>Platform admin</h1>
+        <p className="muted">Tenant management UI is not built yet. Use the API.</p>
+        <div className="actions"><button className="ghost" style={{ width: '100%' }} onClick={() => { setSession(null); force(n => n + 1); }}>Sign out</button></div>
+      </div>
+    </div>
+  );
 
   const tabs: [Tab, string, boolean][] = [['pos', 'POS & Orders', can('pos.order.view')], ['kitchen', 'Kitchen', can('kds.ticket.view')], ['menu', 'Menu', can('menu.item.view')], ['inventory', 'Inventory', can('inv.stock.view')], ['org', 'Organisation', can('org.outlet.view')]];
+  const activeLabel = tabs.find(t => t[0] === tab)?.[1] ?? '';
+
   return (
-    <div className="shell">
-      <div className="top">
-        <div className="brand">DINE<span>FLOW</span> OS</div>
-        <button className="ghost" onClick={() => { setSession(null); force(n => n + 1); }}>Sign out</button>
-      </div>
-      <nav className="tabs" aria-label="Main">
-        {tabs.filter(t => t[2]).map(([id, label]) => <button key={id} className={tab === id ? 'on' : ''} onClick={() => setTab(id)}>{label}</button>)}
-      </nav>
-      {tab === 'pos' && <Pos />}{tab === 'kitchen' && <Kitchen />}{tab === 'menu' && <MenuAdmin />}{tab === 'inventory' && <Inventory />}{tab === 'org' && <Org />}
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="sidebar-brand">
+          <div className="brand">DINE<span>FLOW</span> OS</div>
+          <div className="brand-tag">Restaurant operations</div>
+        </div>
+        <nav aria-label="Main">
+          {tabs.filter(t => t[2]).map(([id, label]) => (
+            <button key={id} className={`nav-item${tab === id ? ' on' : ''}`} onClick={() => setTab(id)}>{label}</button>
+          ))}
+        </nav>
+        <div className="sidebar-foot">
+          <button className="ghost" onClick={() => { setSession(null); force(n => n + 1); }}>Sign out</button>
+        </div>
+      </aside>
+      <main className="main">
+        <div className="page-head"><h1>{activeLabel}</h1></div>
+        {tab === 'pos' && <Pos />}{tab === 'kitchen' && <Kitchen />}{tab === 'menu' && <MenuAdmin />}{tab === 'inventory' && <Inventory />}{tab === 'org' && <Org />}
+      </main>
     </div>
   );
 }
