@@ -2,3 +2,7 @@ node_modules/
 .env
 *.log
 dist/
+
+# Business/strategy research scratch output (deep-research skill), not application code.
+research_notes/
+reports/
