@@ -1,5 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type pg from 'pg';
 import type { Deps } from './restaurant.ts';
+import * as F from './foundation.ts';
 import type { Account, AccountType, JournalEntry, JournalLine, Store } from './store.ts';
 
 const MODULE = 'finance';
@@ -47,10 +49,11 @@ export function postJournal(store: Store, e: { tenantId: string; memo: string; l
   return entry;
 }
 
-// Automatic postings only run for tenants whose plan includes finance.
-export function autoPost(store: Store, tenantId: string, memo: string, source: string, sourceKey: string, by: string, lines: [string, 'dr' | 'cr', number][]) {
-  const plan = store.plans.get(store.subscriptions.get(tenantId)?.planCode ?? '');
-  if (!plan?.modules.includes(MODULE) || lines.every(l => l[2] === 0)) return;
+// Automatic postings only run for tenants whose plan includes finance. Plan/subscription
+// data moved to Postgres (foundation.ts) - the in-memory store never had it refreshed, so
+// this must query real Postgres rather than the dead store.plans/store.subscriptions maps.
+export async function autoPost(pool: pg.Pool, store: Store, tenantId: string, memo: string, source: string, sourceKey: string, by: string, lines: [string, 'dr' | 'cr', number][]) {
+  if (!(await F.planIncludesModule(pool, tenantId, MODULE)) || lines.every(l => l[2] === 0)) return;
   ensureAccounts(store, tenantId);
   const jl = lines.filter(l => l[2] > 0).map(([code, side, amt]) => ({ accountId: accountByCode(store, tenantId, code)!.id, debitMinor: side === 'dr' ? amt : 0, creditMinor: side === 'cr' ? amt : 0 }));
   postJournal(store, { tenantId, memo, lines: jl, source, sourceKey, by });
@@ -63,14 +66,14 @@ export async function financeRoutes(d: Deps, req: IncomingMessage, res: ServerRe
   const bad = (error = 'invalid_input') => { send(res, 400, { error }); return true; };
 
   if (route === 'GET /accounts') {
-    const c = authorize(req, MODULE, 'fin.account.view');
+    const c = await authorize(req, MODULE, 'fin.account.view');
     if ('error' in c) return deny(c);
     ensureAccounts(store, c.tenantId);
     send(res, 200, store.scoped(store.accounts, c.tenantId));
     return true;
   }
   if (route === 'POST /accounts') {
-    const c = authorize(req, MODULE, 'fin.account.manage');
+    const c = await authorize(req, MODULE, 'fin.account.manage');
     if ('error' in c) return deny(c);
     ensureAccounts(store, c.tenantId);
     const b = await readJson(req);
@@ -84,13 +87,13 @@ export async function financeRoutes(d: Deps, req: IncomingMessage, res: ServerRe
     return true;
   }
   if (route === 'GET /journal') {
-    const c = authorize(req, MODULE, 'fin.journal.view');
+    const c = await authorize(req, MODULE, 'fin.journal.view');
     if ('error' in c) return deny(c);
     send(res, 200, store.scoped(store.journal, c.tenantId));
     return true;
   }
   if (route === 'POST /journal') {
-    const c = authorize(req, MODULE, 'fin.journal.post');
+    const c = await authorize(req, MODULE, 'fin.journal.post');
     if ('error' in c) return deny(c);
     ensureAccounts(store, c.tenantId);
     const b = await readJson(req);
@@ -106,7 +109,7 @@ export async function financeRoutes(d: Deps, req: IncomingMessage, res: ServerRe
   }
   const rev = /^POST \/journal\/([^/]+)\/reverse$/.exec(route);
   if (rev) {
-    const c = authorize(req, MODULE, 'fin.journal.reverse');
+    const c = await authorize(req, MODULE, 'fin.journal.reverse');
     if ('error' in c) return deny(c);
     const orig = store.scopedGet(store.journal, c.tenantId, rev[1]!);
     if (!orig) { send(res, 404, { error: 'not_found' }); return true; }
@@ -120,7 +123,7 @@ export async function financeRoutes(d: Deps, req: IncomingMessage, res: ServerRe
     return true;
   }
   if (route === 'GET /reports/trial-balance') {
-    const c = authorize(req, MODULE, 'fin.report.view');
+    const c = await authorize(req, MODULE, 'fin.report.view');
     if ('error' in c) return deny(c);
     ensureAccounts(store, c.tenantId);
     const totals = new Map<string, { dr: number; cr: number }>();

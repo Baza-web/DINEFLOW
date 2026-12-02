@@ -38,6 +38,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Fast, dedicated gate against the service container's own database - catches a
+      # migration or RLS regression in seconds, before the slower per-file test run below
+      # (which applies these same migrations again, once per test file, against its own
+      # disposable database - see scripts/test-with-db.mjs). Deliberately redundant.
       - name: Apply database migrations
         run: |
           for f in db/migrations/*.sql; do
@@ -59,5 +63,10 @@ jobs:
             exit 1
           fi
 
+      # npm test (scripts/test-with-db.mjs) creates one throwaway database PER test file,
+      # applies all migrations to each, and drops it afterward - this needs PGUSER to have
+      # CREATEDB. The official postgres image's bootstrap user (POSTGRES_USER above) is
+      # created as a superuser by initdb, so this already works here with no extra grant;
+      # local dev needs one explicit grant - see docs/DEPLOYMENT.md.
       - name: Run API test suite
         run: npm test

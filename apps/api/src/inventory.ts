@@ -1,5 +1,7 @@
+import type pg from 'pg';
 import { autoPost } from './finance.ts';
 import type { Deps } from './restaurant.ts';
+import * as F from './foundation.ts';
 import type { Movement, Order, Store } from './store.ts';
 
 const MODULE = 'inventory';
@@ -34,7 +36,7 @@ export function postReceipt(store: Store, r: { tenantId: string; outletId: strin
 export const currentRecipe = (store: Store, itemId: string) => store.recipes.get(itemId)?.at(-1);
 
 // Deducts recipe ingredients for a kitchen-started order and snapshots its cost. Idempotent.
-export function consumeOrder(store: Store, order: Order, userId: string) {
+export async function consumeOrder(pool: pg.Pool, store: Store, order: Order, userId: string) {
   if (order.consumed) return;
   order.consumed = true;
   let total = 0;
@@ -53,24 +55,24 @@ export function consumeOrder(store: Store, order: Order, userId: string) {
     }
   }
   order.costMinor = total;
-  autoPost(store, order.tenantId, `Cost of goods for order ${order.id}`, 'consumption', `cogs:${order.id}`, userId, [['5000', 'dr', total], ['1200', 'cr', total]]);
+  await autoPost(pool, store, order.tenantId, `Cost of goods for order ${order.id}`, 'consumption', `cogs:${order.id}`, userId, [['5000', 'dr', total], ['1200', 'cr', total]]);
 }
 
 export async function inventoryRoutes(d: Deps, req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, url: URL): Promise<boolean> {
-  const { store, authorize, send, readJson, str } = d;
+  const { store, pool, authorize, send, readJson, str } = d;
   const route = `${req.method} ${url.pathname}`;
   const deny = (c: { status: number; error: string }) => { send(res, c.status, { error: c.error }); return true; };
   const bad = (error = 'invalid_input') => { send(res, 400, { error }); return true; };
 
   if (route === 'GET /ingredients') {
-    const c = authorize(req, MODULE, 'inv.ingredient.view');
+    const c = await authorize(req, MODULE, 'inv.ingredient.view');
     if ('error' in c) return deny(c);
     send(res, 200, store.scoped(store.ingredients, c.tenantId));
     return true;
   }
 
   if (route === 'POST /ingredients') {
-    const c = authorize(req, MODULE, 'inv.ingredient.create');
+    const c = await authorize(req, MODULE, 'inv.ingredient.create');
     if ('error' in c) return deny(c);
     const b = await readJson(req);
     const name = str(b.name);
@@ -83,18 +85,18 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
     return true;
   }
 
-  const outletOf = (tenantId: string, v: unknown) => store.outletFor(tenantId, String(v));
+  const outletOf = (tenantId: string, v: unknown) => F.getOutlet(pool, tenantId, String(v));
 
   if (route === 'POST /stock/receipts' || route === 'POST /stock/adjustments') {
     const isReceipt = route.endsWith('receipts');
-    const c = authorize(req, MODULE, isReceipt ? 'inv.stock.receive' : 'inv.stock.adjust');
+    const c = await authorize(req, MODULE, isReceipt ? 'inv.stock.receive' : 'inv.stock.adjust');
     if ('error' in c) return deny(c);
     const b = await readJson(req);
     const idem = str(b.idempotencyKey);
     if (!idem) return bad();
     const dup = store.movements.find(m => m.tenantId === c.tenantId && m.idempotencyKey === idem);
     if (dup) { send(res, 200, dup); return true; }
-    const outlet = outletOf(c.tenantId, b.outletId);
+    const outlet = await outletOf(c.tenantId, b.outletId);
     const ing = store.scopedGet(store.ingredients, c.tenantId, String(b.ingredientId));
     if (!outlet || !ing) return bad();
     const bal = balance(store, c.tenantId, outlet.id, ing.id);
@@ -123,15 +125,15 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
   }
 
   if (route === 'POST /stock/transfers') {
-    const c = authorize(req, MODULE, 'inv.stock.transfer');
+    const c = await authorize(req, MODULE, 'inv.stock.transfer');
     if ('error' in c) return deny(c);
     const b = await readJson(req);
     const idem = str(b.idempotencyKey);
     if (!idem) return bad();
     const dup = store.movements.find(m => m.tenantId === c.tenantId && m.idempotencyKey === `${idem}:out`);
     if (dup) { send(res, 200, dup); return true; }
-    const from = outletOf(c.tenantId, b.fromOutletId);
-    const to = outletOf(c.tenantId, b.toOutletId);
+    const from = await outletOf(c.tenantId, b.fromOutletId);
+    const to = await outletOf(c.tenantId, b.toOutletId);
     const ing = store.scopedGet(store.ingredients, c.tenantId, String(b.ingredientId));
     if (!from || !to || !ing || from.id === to.id || !posInt(b.qty)) return bad();
     const src = balance(store, c.tenantId, from.id, ing.id);
@@ -151,14 +153,14 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
   }
 
   if (route === 'POST /stock/counts') {
-    const c = authorize(req, MODULE, 'inv.stock.count');
+    const c = await authorize(req, MODULE, 'inv.stock.count');
     if ('error' in c) return deny(c);
     const b = await readJson(req);
     const idem = str(b.idempotencyKey);
     if (!idem) return bad();
     const dup = store.movements.find(m => m.tenantId === c.tenantId && m.idempotencyKey === idem);
     if (dup) { send(res, 200, { varianceQty: dup.qty, movement: dup }); return true; }
-    const outlet = outletOf(c.tenantId, b.outletId);
+    const outlet = await outletOf(c.tenantId, b.outletId);
     const ing = store.scopedGet(store.ingredients, c.tenantId, String(b.ingredientId));
     if (!outlet || !ing || !minor(b.countedQty)) return bad();
     const bal = balance(store, c.tenantId, outlet.id, ing.id);
@@ -175,7 +177,7 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
   }
 
   if (route === 'GET /stock') {
-    const c = authorize(req, MODULE, 'inv.stock.view');
+    const c = await authorize(req, MODULE, 'inv.stock.view');
     if ('error' in c) return deny(c);
     const outletId = url.searchParams.get('outletId');
     const rows = [...store.balances.values()].filter(b => b.tenantId === c.tenantId && (!outletId || b.outletId === outletId)).map(b => {
@@ -187,7 +189,7 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
   }
 
   if (route === 'GET /stock/movements') {
-    const c = authorize(req, MODULE, 'inv.stock.view');
+    const c = await authorize(req, MODULE, 'inv.stock.view');
     if ('error' in c) return deny(c);
     send(res, 200, store.movements.filter(m => m.tenantId === c.tenantId));
     return true;
@@ -195,7 +197,7 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
 
   const rec = url.pathname.match(/^\/menu\/items\/([\w-]+)\/recipe$/);
   if (rec && (req.method === 'POST' || req.method === 'GET')) {
-    const c = authorize(req, MODULE, req.method === 'POST' ? 'inv.recipe.set' : 'inv.ingredient.view');
+    const c = await authorize(req, MODULE, req.method === 'POST' ? 'inv.recipe.set' : 'inv.ingredient.view');
     if ('error' in c) return deny(c);
     const item = store.scopedGet(store.menuItems, c.tenantId, rec[1]);
     if (!item) { send(res, 404, { error: 'not_found' }); return true; }
@@ -212,7 +214,7 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
   }
 
   if (route === 'GET /reports/food-cost') {
-    const c = authorize(req, MODULE, 'report.food_cost.view');
+    const c = await authorize(req, MODULE, 'report.food_cost.view');
     if ('error' in c) return deny(c);
     const orders = store.scoped(store.orders, c.tenantId).filter(o => o.consumed && o.status !== 'cancelled');
     const revenue = orders.reduce((s, o) => s + o.totalMinor, 0);

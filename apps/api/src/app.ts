@@ -1,12 +1,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { hashPassword, signToken, verifyPassword, verifyToken } from './auth.ts';
+import type pg from 'pg';
+import { signToken, verifyToken } from './auth.ts';
 import { inventoryRoutes } from './inventory.ts';
 import { financeRoutes } from './finance.ts';
 import { procurementRoutes } from './procurement.ts';
 import { restaurantRoutes } from './restaurant.ts';
-import type { Store, User } from './store.ts';
+import type { Store } from './store.ts';
+import * as F from './foundation.ts';
 
-const ACTIVE_STATUSES = new Set(['trial', 'active', 'grace']);
 const TENANT_STATUSES = new Set(['trial', 'active', 'payment_pending', 'past_due', 'grace', 'suspended', 'cancelled', 'expired']);
 
 export const OWNER_PERMISSIONS = [
@@ -23,12 +24,16 @@ export const OWNER_PERMISSIONS = [
   'proc.supplier.view', 'proc.supplier.manage', 'proc.po.view', 'proc.po.create', 'proc.po.approve', 'proc.po.receive', 'proc.po.cancel',
 ];
 
-type Ctx = { user: User; tenantId: string };
+type Ctx = { user: F.PgUser; tenantId: string };
 type Denied = { status: number; error: string };
 
 export interface AppOptions { corsOrigin?: string; loginLimit?: number }
 
-export function createApp(store: Store, secret: string, opts: AppOptions = {}): Server {
+// `store` still backs the business-domain entities (menu/orders/KDS, inventory,
+// procurement, finance) - those have no Postgres migration yet. `pool` backs everything
+// foundation.ts covers (tenants/subscriptions/org hierarchy/users/roles/permissions/audit).
+// See docs/ARCHITECTURE.md for what's wired up and what's deliberately still in-memory.
+export function createApp(store: Store, pool: pg.Pool, secret: string, opts: AppOptions = {}): Server {
   const attempts = new Map<string, { count: number; resetAt: number }>();
   const loginLimit = opts.loginLimit ?? 10;
   const tooManyAttempts = (key: string) => {
@@ -51,45 +56,28 @@ export function createApp(store: Store, secret: string, opts: AppOptions = {}): 
 
   const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
 
-  function authenticate(req: IncomingMessage) {
+  async function authenticate(req: IncomingMessage): Promise<F.PgUser | null> {
     const header = req.headers.authorization ?? '';
     const claims = header.startsWith('Bearer ') ? verifyToken(header.slice(7), secret) : null;
-    const user = claims && store.users.get(claims.sub);
+    const user = claims && (await F.getUserById(pool, claims.sub));
     if (!claims || !user || !user.active || user.tenantId !== claims.tid) return null;
     return user;
   }
 
   // Order: authenticate -> tenant (token only) -> entitlement -> permission.
-  function authorize(req: IncomingMessage, module: string, permission: string): Ctx | Denied {
-    const user = authenticate(req);
-    if (!user || !user.tenantId) return { status: 401, error: 'unauthenticated' };
-    const sub = store.subscriptions.get(user.tenantId);
-    const plan = sub && store.plans.get(sub.planCode);
-    const tenant = store.tenants.get(user.tenantId);
-    if (!sub || !plan || !ACTIVE_STATUSES.has(sub.status) || (tenant && !ACTIVE_STATUSES.has(tenant.status)) || !plan.modules.includes(module)) {
-      return { status: 402, error: 'module_not_available' };
-    }
-    if (!store.permissionsOf(user).has(permission)) return { status: 403, error: 'forbidden' };
-    return { user, tenantId: user.tenantId };
+  // checkAccess() mirrors this exactly, including the 401-if-no-tenant case.
+  async function authorize(req: IncomingMessage, module: string, permission: string): Promise<Ctx | Denied> {
+    const user = await authenticate(req);
+    if (!user) return { status: 401, error: 'unauthenticated' };
+    return F.checkAccess(pool, user, module, permission);
   }
 
-  function authorizePlatform(req: IncomingMessage, permission: string): User | Denied {
-    const user = authenticate(req);
+  async function authorizePlatform(req: IncomingMessage, permission: string): Promise<F.PgUser | Denied> {
+    const user = await authenticate(req);
     if (!user || user.tenantId !== null) return { status: 401, error: 'unauthenticated' };
-    return store.permissionsOf(user).has(permission) ? user : { status: 403, error: 'forbidden' };
+    const perms = await F.permissionsForUser(pool, user);
+    return perms.has(permission) ? user : { status: 403, error: 'forbidden' };
   }
-
-  const limitReached = (tenantId: string, key: string, current: number) => {
-    const sub = store.subscriptions.get(tenantId);
-    const limit = sub && store.plans.get(sub.planCode)?.limits[key];
-    return limit !== undefined && current >= limit;
-  };
-
-  // A caller may only grant permissions they hold themselves.
-  const canGrant = (grantor: User, perms: string[]) => {
-    const own = store.permissionsOf(grantor);
-    return perms.every(p => own.has(p));
-  };
 
   return createServer(async (req, res) => {
     if (opts.corsOrigin) {
@@ -110,27 +98,25 @@ export function createApp(store: Store, secret: string, opts: AppOptions = {}): 
         const { tenantId, email, password } = await readJson(req);
         if (tooManyAttempts(`${req.socket.remoteAddress}|${String(email).toLowerCase()}`)) return send(res, 429, { error: 'too_many_attempts' });
         // Accept a tenant id, or an exact, unique tenant name (for the login form).
-        let scope: string | null | undefined = tenantId === 'platform' ? null : str(tenantId);
-        if (scope && !store.tenants.has(scope)) {
-          const byName = [...store.tenants.values()].filter(t => t.name.toLowerCase() === scope!.toLowerCase());
-          if (byName.length === 1) scope = byName[0].id;
-        }
-        const user = scope !== undefined && str(email) ? store.userByEmail(scope, email as string) : undefined;
-        if (!user || !user.active || typeof password !== 'string' || !verifyPassword(password, user.passwordHash)) {
+        const scope: string | null | undefined = tenantId === 'platform' ? null : str(tenantId);
+        const user = scope !== undefined && str(email) ? await F.findUserForLogin(pool, scope, email as string) : undefined;
+        if (!user || !user.active || typeof password !== 'string' || !F.verifyPassword(password, user.passwordHash)) {
           return send(res, 401, { error: 'invalid_credentials' });
         }
-        store.log({ tenantId: user.tenantId, userId: user.id, action: 'auth.login' });
+        await F.logLogin(pool, user);
         const token = signToken({ sub: user.id, tid: user.tenantId, exp: Math.floor(Date.now() / 1000) + 900 }, secret);
-        return send(res, 200, { token, tenantId: user.tenantId, currency: user.tenantId ? store.tenants.get(user.tenantId)?.currency : undefined, permissions: [...store.permissionsOf(user)] });
+        const tenant = user.tenantId ? await F.getTenant(pool, user.tenantId) : undefined;
+        const permissions = await F.permissionsForUser(pool, user);
+        return send(res, 200, { token, tenantId: user.tenantId, currency: tenant?.currency, permissions: [...permissions] });
       }
 
       // ---------- Platform administration ----------
       if (url.pathname.startsWith('/platform/')) {
-        const admin = authorizePlatform(req, 'platform.tenant.manage');
+        const admin = await authorizePlatform(req, 'platform.tenant.manage');
         if ('error' in admin) return send(res, admin.status, { error: admin.error });
 
         if (route === 'GET /platform/tenants') {
-          return send(res, 200, [...store.tenants.values()].map(t => ({ ...t, plan: store.subscriptions.get(t.id)?.planCode })));
+          return send(res, 200, await F.listTenants(pool));
         }
 
         if (route === 'POST /platform/tenants') {
@@ -140,165 +126,143 @@ export function createApp(store: Store, secret: string, opts: AppOptions = {}): 
           if (!name || !country || !currency || !timezone || !planCode || !ownerEmail || typeof b.ownerPassword !== 'string' || b.ownerPassword.length < 8) {
             return send(res, 400, { error: 'invalid_input' });
           }
-          if (!store.plans.has(planCode)) return send(res, 400, { error: 'unknown_plan' });
-          const tenant = { id: store.id('tenant'), name, country, currency, timezone, status: 'trial' };
-          store.tenants.set(tenant.id, tenant);
-          store.subscriptions.set(tenant.id, { tenantId: tenant.id, planCode, status: 'trial' });
-          const roleId = store.id('role');
-          store.roles.set(roleId, { id: roleId, tenantId: tenant.id, name: 'Restaurant Group Owner', permissions: [...OWNER_PERMISSIONS] });
-          const owner = { id: store.id('user'), tenantId: tenant.id, email: ownerEmail, passwordHash: hashPassword(b.ownerPassword), active: true, roleIds: [roleId] };
-          store.users.set(owner.id, owner);
-          store.log({ tenantId: tenant.id, userId: admin.id, action: 'tenant.create', entity: 'tenant', entityId: tenant.id });
-          return send(res, 201, { tenant, ownerId: owner.id });
+          const r = await F.createTenant(pool, admin, { name, country, currency, timezone, planCode, ownerEmail, ownerPassword: b.ownerPassword, ownerPermissions: [...OWNER_PERMISSIONS] });
+          if ('error' in r) return send(res, 400, { error: r.error });
+          return send(res, 201, r);
         }
 
         const t = match(/^\/platform\/tenants\/([\w-]+)\/(status|subscription)$/);
         if (t && req.method === 'POST') {
-          const tenant = store.tenants.get(t[1]);
-          if (!tenant) return send(res, 404, { error: 'not_found' });
+          const existing = await F.getTenant(pool, t[1]);
+          if (!existing) return send(res, 404, { error: 'not_found' });
           const b = await readJson(req);
           if (t[2] === 'status') {
             const status = str(b.status);
             if (!status || !TENANT_STATUSES.has(status)) return send(res, 400, { error: 'invalid_status' });
-            tenant.status = status; // data is never deleted on suspension/cancellation
-            const sub = store.subscriptions.get(tenant.id);
-            if (sub) sub.status = status;
+            const r = await F.setTenantStatus(pool, admin, t[1], status);
+            if ('error' in r) return send(res, 400, { error: r.error });
           } else {
             const planCode = str(b.planCode);
-            if (!planCode || !store.plans.has(planCode)) return send(res, 400, { error: 'unknown_plan' });
-            store.subscriptions.get(tenant.id)!.planCode = planCode;
+            if (!planCode) return send(res, 400, { error: 'unknown_plan' });
+            const r = await F.setTenantPlan(pool, admin, t[1], planCode);
+            if ('error' in r) return send(res, 400, { error: r.error });
           }
-          store.log({ tenantId: tenant.id, userId: admin.id, action: `tenant.${t[2]}`, entity: 'tenant', entityId: tenant.id });
-          return send(res, 200, { tenant, subscription: store.subscriptions.get(tenant.id) });
+          const full = await F.getTenant(pool, t[1]);
+          const tenant = { id: full.id, name: full.name, country: full.country, currency: full.currency, timezone: full.timezone, status: full.status };
+          const subscription = { tenantId: full.id, planCode: full.plan, status: full.subscription_status };
+          return send(res, 200, { tenant, subscription });
         }
         return send(res, 404, { error: 'not_found' });
       }
 
       // ---------- Organisation ----------
-      const lists: Record<string, [string, Map<string, { tenantId: string }>]> = {
-        '/companies': ['org.company.view', store.companies],
-        '/brands': ['org.brand.view', store.brands],
-        '/outlets': ['org.outlet.view', store.outlets],
+      const lists: Record<string, [string, (tenantId: string) => Promise<unknown>]> = {
+        '/companies': ['org.company.view', tid => F.listCompanies(pool, tid)],
+        '/brands': ['org.brand.view', tid => F.listBrands(pool, tid)],
+        '/outlets': ['org.outlet.view', tid => F.listOutlets(pool, tid)],
       };
       if (req.method === 'GET' && lists[url.pathname]) {
-        const ctx = authorize(req, 'organisation', lists[url.pathname][0]);
+        const ctx = await authorize(req, 'organisation', lists[url.pathname][0]);
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
-        return send(res, 200, store.scoped(lists[url.pathname][1], ctx.tenantId));
+        return send(res, 200, await lists[url.pathname][1](ctx.tenantId));
       }
 
       if (route === 'POST /companies') {
-        const ctx = authorize(req, 'organisation', 'org.company.create');
+        const ctx = await authorize(req, 'organisation', 'org.company.create');
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
         const b = await readJson(req);
         const name = str(b.name);
-        const tenant = store.tenants.get(ctx.tenantId);
         if (!name) return send(res, 400, { error: 'invalid_name' });
-        if (limitReached(ctx.tenantId, 'companies', store.scoped(store.companies, ctx.tenantId).length)) return send(res, 402, { error: 'company_limit_reached' });
-        const company = { id: store.id('company'), tenantId: ctx.tenantId, name, country: str(b.country) ?? tenant?.country ?? '', currency: str(b.currency) ?? tenant?.currency ?? '' };
-        store.companies.set(company.id, company);
-        store.log({ tenantId: ctx.tenantId, userId: ctx.user.id, action: 'company.create', entity: 'company', entityId: company.id });
-        return send(res, 201, company);
+        const r = await F.createCompany(pool, ctx, { name, country: str(b.country), currency: str(b.currency) });
+        if ('error' in r) return send(res, 402, { error: r.error });
+        return send(res, 201, r);
       }
 
       if (route === 'POST /brands') {
-        const ctx = authorize(req, 'organisation', 'org.brand.create');
+        const ctx = await authorize(req, 'organisation', 'org.brand.create');
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
         const b = await readJson(req);
         const name = str(b.name);
-        const company = store.scopedGet(store.companies, ctx.tenantId, String(b.companyId));
-        if (!name || !company) return send(res, 400, { error: 'invalid_input' });
-        if (limitReached(ctx.tenantId, 'brands', store.scoped(store.brands, ctx.tenantId).length)) return send(res, 402, { error: 'brand_limit_reached' });
-        const brand = { id: store.id('brand'), tenantId: ctx.tenantId, companyId: company.id, name };
-        store.brands.set(brand.id, brand);
-        store.log({ tenantId: ctx.tenantId, userId: ctx.user.id, action: 'brand.create', entity: 'brand', entityId: brand.id });
-        return send(res, 201, brand);
+        const companyId = str(b.companyId);
+        if (!name || !companyId) return send(res, 400, { error: 'invalid_input' });
+        const r = await F.createBrand(pool, ctx, { name, companyId });
+        if ('error' in r) return send(res, r.error === 'brand_limit_reached' ? 402 : 400, { error: r.error });
+        return send(res, 201, r);
       }
 
       if (route === 'POST /outlets') {
-        const ctx = authorize(req, 'organisation', 'org.outlet.create');
+        const ctx = await authorize(req, 'organisation', 'org.outlet.create');
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
         const b = await readJson(req);
         const name = str(b.name);
         if (!name) return send(res, 400, { error: 'invalid_name' });
-        let brandId: string | undefined, companyId: string | undefined;
-        if (b.brandId !== undefined) {
-          const brand = store.scopedGet(store.brands, ctx.tenantId, String(b.brandId));
-          if (!brand) return send(res, 400, { error: 'invalid_brand' });
-          brandId = brand.id; companyId = brand.companyId;
-        }
-        if (limitReached(ctx.tenantId, 'outlets', store.outletsFor(ctx.tenantId).length)) return send(res, 402, { error: 'outlet_limit_reached' });
-        // Any tenantId in the body is ignored on purpose.
-        const outlet = { id: store.id('outlet'), tenantId: ctx.tenantId, companyId, brandId, name };
-        store.outlets.set(outlet.id, outlet);
-        store.log({ tenantId: ctx.tenantId, userId: ctx.user.id, action: 'outlet.create', entity: 'outlet', entityId: outlet.id });
-        return send(res, 201, outlet);
+        // Any tenantId in the body is ignored on purpose. Presence (not type) matters here,
+        // matching the original's `b.brandId !== undefined` + `String(b.brandId)` coercion -
+        // a malformed non-string brandId must still be treated as "one was supplied" so it
+        // fails validation inside createOutlet, not silently create a brand-less outlet.
+        const r = await F.createOutlet(pool, ctx, { name, brandId: b.brandId !== undefined ? String(b.brandId) : undefined });
+        if ('error' in r) return send(res, r.error === 'outlet_limit_reached' ? 402 : 400, { error: r.error });
+        return send(res, 201, r);
       }
 
       const o = match(/^\/outlets\/([\w-]+)$/);
       if (o && req.method === 'GET') {
-        const ctx = authorize(req, 'organisation', 'org.outlet.view');
+        const ctx = await authorize(req, 'organisation', 'org.outlet.view');
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
-        const outlet = store.outletFor(ctx.tenantId, o[1]);
+        const outlet = await F.getOutlet(pool, ctx.tenantId, o[1]);
         return outlet ? send(res, 200, outlet) : send(res, 404, { error: 'not_found' });
       }
 
       // ---------- Users & roles ----------
       if (route === 'GET /roles') {
-        const ctx = authorize(req, 'organisation', 'iam.role.view');
+        const ctx = await authorize(req, 'organisation', 'iam.role.view');
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
-        return send(res, 200, [...store.roles.values()].filter(r => r.tenantId === ctx.tenantId));
+        return send(res, 200, await F.listRoles(pool, ctx.tenantId));
       }
 
       if (route === 'POST /roles') {
-        const ctx = authorize(req, 'organisation', 'iam.role.create');
+        const ctx = await authorize(req, 'organisation', 'iam.role.create');
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
         const b = await readJson(req);
         const name = str(b.name);
         const perms = Array.isArray(b.permissions) && b.permissions.every(p => typeof p === 'string') ? (b.permissions as string[]) : undefined;
         if (!name || !perms) return send(res, 400, { error: 'invalid_input' });
-        if (!canGrant(ctx.user, perms)) return send(res, 403, { error: 'cannot_grant_permissions_you_do_not_hold' });
-        const role = { id: store.id('role'), tenantId: ctx.tenantId, name, permissions: [...new Set(perms)] };
-        store.roles.set(role.id, role);
-        store.log({ tenantId: ctx.tenantId, userId: ctx.user.id, action: 'role.create', entity: 'role', entityId: role.id });
-        return send(res, 201, role);
+        const r = await F.createRole(pool, ctx, { name, permissions: perms });
+        if ('error' in r) return send(res, 403, { error: r.error });
+        return send(res, 201, r);
       }
 
       if (route === 'GET /users') {
-        const ctx = authorize(req, 'organisation', 'iam.user.view');
+        const ctx = await authorize(req, 'organisation', 'iam.user.view');
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
-        return send(res, 200, store.usersFor(ctx.tenantId).map(({ passwordHash: _omit, ...rest }) => rest));
+        return send(res, 200, await F.listUsers(pool, ctx.tenantId));
       }
 
       if (route === 'POST /users') {
-        const ctx = authorize(req, 'organisation', 'iam.user.create');
+        const ctx = await authorize(req, 'organisation', 'iam.user.create');
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
         const b = await readJson(req);
         const email = str(b.email);
         const roleIds = Array.isArray(b.roleIds) && b.roleIds.every(r => typeof r === 'string') ? (b.roleIds as string[]) : undefined;
         if (!email || !roleIds || typeof b.password !== 'string' || b.password.length < 8) return send(res, 400, { error: 'invalid_input' });
-        const roles = roleIds.map(id => store.roles.get(id));
-        if (roles.some(r => !r || r.tenantId !== ctx.tenantId)) return send(res, 400, { error: 'invalid_role' });
-        if (!canGrant(ctx.user, roles.flatMap(r => r!.permissions))) return send(res, 403, { error: 'cannot_grant_permissions_you_do_not_hold' });
-        if (store.userByEmail(ctx.tenantId, email)) return send(res, 409, { error: 'email_in_use' });
-        if (limitReached(ctx.tenantId, 'users', store.usersFor(ctx.tenantId).filter(x => x.active).length)) return send(res, 402, { error: 'user_limit_reached' });
-        const user = { id: store.id('user'), tenantId: ctx.tenantId, email, passwordHash: hashPassword(b.password), active: true, roleIds };
-        store.users.set(user.id, user);
-        store.log({ tenantId: ctx.tenantId, userId: ctx.user.id, action: 'user.create', entity: 'user', entityId: user.id });
-        return send(res, 201, { id: user.id, email, roleIds });
+        const r = await F.createUser(pool, ctx, { email, password: b.password, roleIds });
+        if ('error' in r) {
+          const status = r.error === 'invalid_role' ? 400 : r.error === 'cannot_grant_permissions_you_do_not_hold' ? 403 : r.error === 'email_in_use' ? 409 : 402;
+          return send(res, status, { error: r.error });
+        }
+        return send(res, 201, r);
       }
 
       const u = match(/^\/users\/([\w-]+)\/deactivate$/);
       if (u && req.method === 'POST') {
-        const ctx = authorize(req, 'organisation', 'iam.user.deactivate');
+        const ctx = await authorize(req, 'organisation', 'iam.user.deactivate');
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
-        const target = store.usersFor(ctx.tenantId).find(x => x.id === u[1]);
-        if (!target) return send(res, 404, { error: 'not_found' });
-        target.active = false; // immediate: the user is re-checked on every request
-        store.log({ tenantId: ctx.tenantId, userId: ctx.user.id, action: 'user.deactivate', entity: 'user', entityId: target.id });
-        return send(res, 200, { id: target.id, active: false });
+        const r = await F.deactivateUser(pool, ctx, u[1]);
+        if ('error' in r) return send(res, 404, { error: r.error });
+        return send(res, 200, r);
       }
 
-      const deps = { store, authorize, send, readJson, str };
+      const deps = { store, pool, authorize, send, readJson, str };
       if (await restaurantRoutes(deps, req, res, url.pathname)) return;
       if (await inventoryRoutes(deps, req, res, url)) return;
       if (await procurementRoutes(deps, req, res, url.pathname)) return;

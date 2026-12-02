@@ -3,21 +3,22 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/app.ts';
-import { hashPassword } from '../src/auth.ts';
+import { createPool } from '../src/db.ts';
+import * as F from '../src/foundation.ts';
 import { Store } from '../src/store.ts';
 
 const store = new Store();
+const pool = createPool(process.env.DATABASE_URL ?? 'postgresql://dineflow:dineflow_dev@localhost:5432/dineflow_dev');
 let server: Server;
 let base: string;
 
 before(async () => {
-  store.plans.set('pro', { code: 'pro', modules: ['organisation', 'pos', 'inventory'], limits: {} });
-  store.plans.set('nopos-inv', { code: 'nopos-inv', modules: ['organisation', 'pos'], limits: {} });
-  const role = store.id('role');
-  store.roles.set(role, { id: role, tenantId: null, name: 'Platform Admin', permissions: ['platform.tenant.manage'] });
-  const id = store.id('user');
-  store.users.set(id, { id, tenantId: null, email: 'root@dineflow', passwordHash: hashPassword('platform-pass'), active: true, roleIds: [role] });
-  server = createApp(store, 'secret', { loginLimit: 1000 });
+  await F.seedPlans(pool, [
+    { code: 'pro', name: 'pro', modules: ['organisation', 'pos', 'inventory'], limits: {} },
+    { code: 'nopos-inv', name: 'nopos-inv', modules: ['organisation', 'pos'], limits: {} },
+  ]);
+  await F.seedPlatformAdmin(pool, 'root@dineflow', 'platform-pass', ['platform.tenant.manage']);
+  server = createApp(store, pool, 'secret', { loginLimit: 1000 });
   await new Promise<void>(r => server.listen(0, r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });

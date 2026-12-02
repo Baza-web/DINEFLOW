@@ -3,21 +3,22 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/app.ts';
-import { hashPassword } from '../src/auth.ts';
+import { createPool } from '../src/db.ts';
+import * as F from '../src/foundation.ts';
 import { Store } from '../src/store.ts';
 
 const store = new Store();
+const pool = createPool(process.env.DATABASE_URL ?? 'postgresql://dineflow:dineflow_dev@localhost:5432/dineflow_dev');
 let server: Server;
 let base: string;
 
 before(async () => {
-  store.plans.set('growth', { code: 'growth', modules: ['organisation'], limits: { companies: 1, brands: 2, outlets: 3, users: 3 } });
-  store.plans.set('enterprise', { code: 'enterprise', modules: ['organisation'], limits: { outlets: 50 } });
-  const role = store.id('role');
-  store.roles.set(role, { id: role, tenantId: null, name: 'Platform Admin', permissions: ['platform.tenant.manage'] });
-  const id = store.id('user');
-  store.users.set(id, { id, tenantId: null, email: 'root@dineflow', passwordHash: hashPassword('platform-pass'), active: true, roleIds: [role] });
-  server = createApp(store, 'secret', { loginLimit: 30 });
+  await F.seedPlans(pool, [
+    { code: 'growth', name: 'growth', modules: ['organisation'], limits: { companies: 1, brands: 2, outlets: 3, users: 3 } },
+    { code: 'enterprise', name: 'enterprise', modules: ['organisation'], limits: { outlets: 50 } },
+  ]);
+  await F.seedPlatformAdmin(pool, 'root@dineflow', 'platform-pass', ['platform.tenant.manage']);
+  server = createApp(store, pool, 'secret', { loginLimit: 30 });
   await new Promise<void>(r => server.listen(0, r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
@@ -76,7 +77,9 @@ test('suspension blocks access without deleting data; reactivation restores it',
   await api(t.owner, 'POST', '/companies', { name: 'Keep' });
   await api(t.admin, 'POST', `/platform/tenants/${t.tenantId}/status`, { status: 'suspended' });
   assert.equal((await api(t.owner, 'GET', '/companies')).status, 402);
-  assert.equal(store.scoped(store.companies, t.tenantId).length, 1);
+  // Reads real Postgres directly (bypassing the HTTP layer's subscription gate) to prove
+  // the data genuinely still exists, not just that the API happens to return 402.
+  assert.equal((await F.listCompanies(pool, t.tenantId)).length, 1);
   await api(t.admin, 'POST', `/platform/tenants/${t.tenantId}/status`, { status: 'active' });
   assert.equal((await api(t.owner, 'GET', '/companies')).body.length, 1);
   assert.equal((await api(t.admin, 'POST', `/platform/tenants/${t.tenantId}/status`, { status: 'bogus' })).status, 400);

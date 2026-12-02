@@ -92,6 +92,36 @@ export async function createTenant(pool: pg.Pool, admin: PgUser, input: { name: 
   });
 }
 
+export async function getTenant(pool: pg.Pool, tenantId: string) {
+  return withPlatform(pool, async client => {
+    const r = await client.query(
+      `SELECT t.id, t.name, t.country, t.currency, t.timezone, t.status, p.code AS plan, s.status AS subscription_status
+       FROM tenants t LEFT JOIN subscriptions s ON s.tenant_id = t.id LEFT JOIN plans p ON p.id = s.plan_id
+       WHERE t.id = $1`,
+      [tenantId],
+    );
+    return r.rows[0];
+  });
+}
+
+// Idempotent: if a platform admin with this email already exists, returns it unchanged
+// rather than erroring - safe to call on every boot/test-file setup without first
+// checking whether it already ran.
+export async function seedPlatformAdmin(pool: pg.Pool, email: string, password: string, permissions: string[]): Promise<PgUser> {
+  return withPlatform(pool, async client => {
+    const existing = await client.query('SELECT id, tenant_id, email, password_hash, active FROM users WHERE tenant_id IS NULL AND email = $1', [email]);
+    if (existing.rows[0]) return toUser(existing.rows[0]);
+    const role = await client.query(`INSERT INTO roles (tenant_id, name) VALUES (NULL, 'Platform Super Admin') RETURNING id`);
+    for (const p of permissions) await client.query('INSERT INTO role_permissions (role_id, permission) VALUES ($1,$2)', [role.rows[0].id, p]);
+    const user = await client.query(
+      `INSERT INTO users (tenant_id, email, password_hash) VALUES (NULL, $1, $2) RETURNING id, tenant_id, email, password_hash, active`,
+      [email, hashPassword(password)],
+    );
+    await client.query('INSERT INTO user_roles (user_id, role_id) VALUES ($1,$2)', [user.rows[0].id, role.rows[0].id]);
+    return toUser(user.rows[0]);
+  });
+}
+
 export async function listTenants(pool: pg.Pool) {
   return withPlatform(pool, async client => {
     const r = await client.query(
@@ -138,7 +168,12 @@ export async function findUserForLogin(pool: pg.Pool, scope: string | null, emai
   }
   return withPlatform(pool, async client => {
     let tenantId = scope;
-    const byId = await client.query('SELECT id FROM tenants WHERE id = $1', [tenantId]);
+    // A plain tenant name (e.g. "login co") is not valid `uuid` syntax, so `id = $1`
+    // would throw on the implicit cast rather than just finding no row - check the shape
+    // first instead of relying on a query error, mirroring the in-memory Store's lenient
+    // Map-key lookup (which worked for any string, UUID or not).
+    const looksLikeUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(scope);
+    const byId = looksLikeUuid ? await client.query('SELECT id FROM tenants WHERE id = $1', [tenantId]) : { rows: [] };
     if (!byId.rows[0]) {
       const byName = await client.query('SELECT id FROM tenants WHERE lower(name) = lower($1)', [tenantId]);
       if (byName.rows.length !== 1) return undefined;
@@ -158,6 +193,25 @@ export { verifyPassword };
 export async function permissionsForUser(pool: pg.Pool, user: PgUser): Promise<Set<string>> {
   const run = user.tenantId === null ? withPlatform(pool, c => permissionsOf(c, user.id)) : withTenant(pool, user.tenantId, c => permissionsOf(c, user.id));
   return run;
+}
+
+// Looks a user up by id regardless of tenant (platform mode bypasses RLS by design, same
+// as the rest of this file's platform-admin operations) - the caller (app.ts's
+// authenticate()) is responsible for checking the returned tenantId against the token's
+// claims, exactly mirroring the in-memory Store's authenticate() behaviour.
+export async function getUserById(pool: pg.Pool, id: string): Promise<PgUser | undefined> {
+  return withPlatform(pool, async client => {
+    const r = await client.query('SELECT id, tenant_id, email, password_hash, active FROM users WHERE id = $1', [id]);
+    return r.rows[0] && toUser(r.rows[0]);
+  });
+}
+
+export async function logLogin(pool: pg.Pool, user: PgUser) {
+  if (user.tenantId === null) {
+    await withPlatform(pool, c => log(c, { tenantId: null, userId: user.id, action: 'auth.login' }));
+  } else {
+    await withTenant(pool, user.tenantId, c => log(c, { tenantId: user.tenantId, userId: user.id, action: 'auth.login' }));
+  }
 }
 
 // ---------- Access check: mirrors app.ts's authorize() exactly (status/module/permission order) ----------
@@ -190,11 +244,24 @@ export async function createCompany(pool: pg.Pool, ctx: { user: PgUser; tenantId
       if (Number(count.rows[0].count) >= limit) return { error: 'company_limit_reached' as const };
     }
     const r = await client.query(
-      'INSERT INTO companies (tenant_id, name, country, currency) VALUES ($1,$2,$3,$4) RETURNING id, tenant_id, name, country, currency',
+      'INSERT INTO companies (tenant_id, name, country, currency) VALUES ($1,$2,$3,$4) RETURNING id, tenant_id AS "tenantId", name, country, currency',
       [ctx.tenantId, input.name, input.country ?? tenant.rows[0].country, input.currency ?? tenant.rows[0].currency],
     );
     await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'company.create', entity: 'company', entityId: r.rows[0].id });
     return r.rows[0];
+  });
+}
+
+// Used by finance.ts's autoPost to decide whether a tenant's plan includes a module at
+// all, independent of subscription/tenant status (auto-posting is a side effect of an
+// already-authorized action, not a gate of its own).
+export async function planIncludesModule(pool: pg.Pool, tenantId: string, module: string): Promise<boolean> {
+  return withTenant(pool, tenantId, async client => {
+    const r = await client.query(
+      `SELECT 1 FROM subscriptions s JOIN plan_modules pm ON pm.plan_id = s.plan_id WHERE s.tenant_id = $1 AND pm.module = $2`,
+      [tenantId, module],
+    );
+    return r.rows.length > 0;
   });
 }
 
@@ -207,5 +274,165 @@ async function limitFor(client: pg.PoolClient, tenantId: string, key: string): P
 }
 
 export async function listCompanies(pool: pg.Pool, tenantId: string) {
-  return withTenant(pool, tenantId, async client => (await client.query('SELECT id, tenant_id, name, country, currency FROM companies ORDER BY name')).rows);
+  return withTenant(pool, tenantId, async client => (await client.query('SELECT id, tenant_id AS "tenantId", name, country, currency FROM companies ORDER BY name')).rows);
+}
+
+export async function createBrand(pool: pg.Pool, ctx: { user: PgUser; tenantId: string }, input: { name: string; companyId: string }) {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const company = await client.query('SELECT id FROM companies WHERE id = $1', [input.companyId]);
+    if (!company.rows[0]) return { error: 'invalid_input' as const };
+    const limit = await limitFor(client, ctx.tenantId, 'brands');
+    if (limit !== undefined) {
+      const count = await client.query('SELECT count(*) FROM brands WHERE tenant_id = $1', [ctx.tenantId]);
+      if (Number(count.rows[0].count) >= limit) return { error: 'brand_limit_reached' as const };
+    }
+    const r = await client.query(
+      'INSERT INTO brands (tenant_id, company_id, name) VALUES ($1,$2,$3) RETURNING id, tenant_id AS "tenantId", company_id AS "companyId", name',
+      [ctx.tenantId, input.companyId, input.name],
+    );
+    await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'brand.create', entity: 'brand', entityId: r.rows[0].id });
+    return r.rows[0];
+  });
+}
+
+export async function listBrands(pool: pg.Pool, tenantId: string) {
+  return withTenant(pool, tenantId, async client => (await client.query('SELECT id, tenant_id AS "tenantId", company_id AS "companyId", name FROM brands ORDER BY name')).rows);
+}
+
+// brandId is optional: when given, it must belong to the tenant and companyId is derived
+// from it (mirrors the in-memory Store's outlet creation exactly).
+export async function createOutlet(pool: pg.Pool, ctx: { user: PgUser; tenantId: string }, input: { name: string; brandId?: string }) {
+  return withTenant(pool, ctx.tenantId, async client => {
+    let brandId: string | undefined, companyId: string | undefined;
+    if (input.brandId !== undefined) {
+      const brand = await client.query('SELECT id, company_id FROM brands WHERE id = $1', [input.brandId]);
+      if (!brand.rows[0]) return { error: 'invalid_brand' as const };
+      brandId = brand.rows[0].id;
+      companyId = brand.rows[0].company_id;
+    }
+    const limit = await limitFor(client, ctx.tenantId, 'outlets');
+    if (limit !== undefined) {
+      const count = await client.query('SELECT count(*) FROM outlets WHERE tenant_id = $1', [ctx.tenantId]);
+      if (Number(count.rows[0].count) >= limit) return { error: 'outlet_limit_reached' as const };
+    }
+    // timezone/currency are not tracked at the outlet level anywhere in the application
+    // yet (store.ts's Outlet type has no such fields either) - left NULL, not faked.
+    const r = await client.query(
+      'INSERT INTO outlets (tenant_id, company_id, brand_id, name) VALUES ($1,$2,$3,$4) RETURNING id, tenant_id AS "tenantId", company_id AS "companyId", brand_id AS "brandId", name',
+      [ctx.tenantId, companyId ?? null, brandId ?? null, input.name],
+    );
+    await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'outlet.create', entity: 'outlet', entityId: r.rows[0].id });
+    return r.rows[0];
+  });
+}
+
+export async function listOutlets(pool: pg.Pool, tenantId: string) {
+  return withTenant(pool, tenantId, async client => (await client.query('SELECT id, tenant_id AS "tenantId", company_id AS "companyId", brand_id AS "brandId", name FROM outlets ORDER BY name')).rows);
+}
+
+export async function getOutlet(pool: pg.Pool, tenantId: string, id: string) {
+  return withTenant(pool, tenantId, async client => {
+    const r = await client.query('SELECT id, tenant_id AS "tenantId", company_id AS "companyId", brand_id AS "brandId", name FROM outlets WHERE id = $1', [id]);
+    return r.rows[0];
+  });
+}
+
+// ---------- Roles & users ----------
+async function permissionsOfUser(client: pg.PoolClient, userId: string): Promise<Set<string>> {
+  return permissionsOf(client, userId);
+}
+
+// A caller may only grant permissions they hold themselves - mirrors the in-memory
+// Store's canGrant() exactly.
+async function canGrant(client: pg.PoolClient, grantor: PgUser, perms: string[]): Promise<boolean> {
+  const own = await permissionsOfUser(client, grantor.id);
+  return perms.every(p => own.has(p));
+}
+
+// Matches the in-memory Store's shape exactly, including each role's permissions array.
+export async function listRoles(pool: pg.Pool, tenantId: string) {
+  return withTenant(pool, tenantId, async client => {
+    const roles = await client.query('SELECT id, tenant_id AS "tenantId", name FROM roles WHERE tenant_id IS NOT NULL ORDER BY name');
+    const perms = await client.query(
+      `SELECT rp.role_id, rp.permission FROM role_permissions rp JOIN roles r ON r.id = rp.role_id WHERE r.tenant_id = $1`,
+      [tenantId],
+    );
+    const permsByRole = new Map<string, string[]>();
+    for (const row of perms.rows as { role_id: string; permission: string }[]) {
+      const list = permsByRole.get(row.role_id) ?? [];
+      list.push(row.permission);
+      permsByRole.set(row.role_id, list);
+    }
+    return roles.rows.map((r: { id: string }) => ({ ...r, permissions: permsByRole.get(r.id) ?? [] }));
+  });
+}
+
+export async function createRole(pool: pg.Pool, ctx: { user: PgUser; tenantId: string }, input: { name: string; permissions: string[] }) {
+  return withTenant(pool, ctx.tenantId, async client => {
+    if (!(await canGrant(client, ctx.user, input.permissions))) return { error: 'cannot_grant_permissions_you_do_not_hold' as const };
+    const r = await client.query('INSERT INTO roles (tenant_id, name) VALUES ($1,$2) RETURNING id, tenant_id AS "tenantId", name', [ctx.tenantId, input.name]);
+    const perms = [...new Set(input.permissions)];
+    for (const p of perms) await client.query('INSERT INTO role_permissions (role_id, permission) VALUES ($1,$2)', [r.rows[0].id, p]);
+    await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'role.create', entity: 'role', entityId: r.rows[0].id });
+    return { ...r.rows[0], permissions: perms };
+  });
+}
+
+// Matches the in-memory Store's shape exactly (every field except passwordHash),
+// including roleIds, which the original spreads from the user record.
+export async function listUsers(pool: pg.Pool, tenantId: string) {
+  return withTenant(pool, tenantId, async client => {
+    const users = await client.query('SELECT id, tenant_id AS "tenantId", email, active FROM users ORDER BY email');
+    const roles = await client.query(
+      `SELECT ur.user_id, ur.role_id FROM user_roles ur JOIN users u ON u.id = ur.user_id WHERE u.tenant_id = $1`,
+      [tenantId],
+    );
+    const roleIdsByUser = new Map<string, string[]>();
+    for (const row of roles.rows as { user_id: string; role_id: string }[]) {
+      const list = roleIdsByUser.get(row.user_id) ?? [];
+      list.push(row.role_id);
+      roleIdsByUser.set(row.user_id, list);
+    }
+    return users.rows.map((u: { id: string }) => ({ ...u, roleIds: roleIdsByUser.get(u.id) ?? [] }));
+  });
+}
+
+export async function createUser(pool: pg.Pool, ctx: { user: PgUser; tenantId: string }, input: { email: string; password: string; roleIds: string[] }) {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const roles = await client.query('SELECT id, tenant_id FROM roles WHERE id = ANY($1::uuid[])', [input.roleIds]);
+    if (roles.rows.length !== input.roleIds.length || roles.rows.some((r: { tenant_id: string }) => r.tenant_id !== ctx.tenantId)) {
+      return { error: 'invalid_role' as const };
+    }
+    const rolePerms = new Set<string>();
+    for (const role of roles.rows) for (const p of await permissionsOfRole(client, role.id)) rolePerms.add(p);
+    if (!(await canGrant(client, ctx.user, [...rolePerms]))) return { error: 'cannot_grant_permissions_you_do_not_hold' as const };
+    const existing = await client.query('SELECT id FROM users WHERE tenant_id = $1 AND email = $2', [ctx.tenantId, input.email]);
+    if (existing.rows[0]) return { error: 'email_in_use' as const };
+    const limit = await limitFor(client, ctx.tenantId, 'users');
+    if (limit !== undefined) {
+      const count = await client.query('SELECT count(*) FROM users WHERE tenant_id = $1 AND active', [ctx.tenantId]);
+      if (Number(count.rows[0].count) >= limit) return { error: 'user_limit_reached' as const };
+    }
+    const r = await client.query(
+      'INSERT INTO users (tenant_id, email, password_hash) VALUES ($1,$2,$3) RETURNING id',
+      [ctx.tenantId, input.email, hashPassword(input.password)],
+    );
+    for (const roleId of input.roleIds) await client.query('INSERT INTO user_roles (user_id, role_id) VALUES ($1,$2)', [r.rows[0].id, roleId]);
+    await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'user.create', entity: 'user', entityId: r.rows[0].id });
+    return { id: r.rows[0].id as string, email: input.email, roleIds: input.roleIds };
+  });
+}
+
+async function permissionsOfRole(client: pg.PoolClient, roleId: string): Promise<string[]> {
+  const r = await client.query('SELECT permission FROM role_permissions WHERE role_id = $1', [roleId]);
+  return r.rows.map((row: { permission: string }) => row.permission);
+}
+
+export async function deactivateUser(pool: pg.Pool, ctx: { user: PgUser; tenantId: string }, targetId: string) {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const r = await client.query('UPDATE users SET active = false WHERE id = $1 AND tenant_id = $2 RETURNING id, active', [targetId, ctx.tenantId]);
+    if (!r.rows[0]) return { error: 'not_found' as const };
+    await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'user.deactivate', entity: 'user', entityId: targetId });
+    return r.rows[0];
+  });
 }

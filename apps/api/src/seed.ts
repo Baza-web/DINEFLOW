@@ -1,36 +1,49 @@
-import { hashPassword } from './auth.ts';
+import type pg from 'pg';
 import { OWNER_PERMISSIONS } from './app.ts';
+import * as F from './foundation.ts';
 import type { Store } from './store.ts';
 
-export function seedPlatform(store: Store, email: string, password: string) {
-  // Default plans are placeholders; pricing is an Owner decision and lives outside this code.
-  store.plans.set('starter', { code: 'starter', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: { companies: 1, brands: 1, outlets: 1, users: 10 } });
-  store.plans.set('growth', { code: 'growth', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: { companies: 3, brands: 5, outlets: 10, users: 50 } });
-  store.plans.set('enterprise', { code: 'enterprise', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: {} });
-  const role = store.id('role');
-  store.roles.set(role, { id: role, tenantId: null, name: 'Platform Super Admin', permissions: ['platform.tenant.manage'] });
-  const id = store.id('user');
-  store.users.set(id, { id, tenantId: null, email, passwordHash: hashPassword(password), active: true, roleIds: [role] });
+const DEFAULT_PLANS = [
+  // Placeholders; pricing is an Owner decision and lives outside this code.
+  { code: 'starter', name: 'Starter', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: { companies: 1, brands: 1, outlets: 1, users: 10 } },
+  { code: 'growth', name: 'Growth', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: { companies: 3, brands: 5, outlets: 10, users: 50 } },
+  { code: 'enterprise', name: 'Enterprise', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: {} },
+];
+
+export async function seedPlatform(pool: pg.Pool, email: string, password: string): Promise<F.PgUser> {
+  await F.seedPlans(pool, DEFAULT_PLANS);
+  return F.seedPlatformAdmin(pool, email, password, ['platform.tenant.manage']);
 }
 
-// Fictional demo group for demonstrations and training only.
-export function seedDemo(store: Store, ownerPassword: string) {
-  const tenant = { id: store.id('tenant'), name: 'DINEFLOW Demo Group', country: 'LK', currency: 'LKR', timezone: 'Asia/Colombo', status: 'active' };
-  store.tenants.set(tenant.id, tenant);
-  store.subscriptions.set(tenant.id, { tenantId: tenant.id, planCode: 'enterprise', status: 'active' });
-  const role = store.id('role');
-  store.roles.set(role, { id: role, tenantId: tenant.id, name: 'Restaurant Group Owner', permissions: [...OWNER_PERMISSIONS] });
-  const user = store.id('user');
-  store.users.set(user, { id: user, tenantId: tenant.id, email: 'owner@demo.dineflow', passwordHash: hashPassword(ownerPassword), active: true, roleIds: [role] });
-  const company = { id: store.id('company'), tenantId: tenant.id, name: 'Demo Hospitality Ltd', country: 'LK', currency: 'LKR' };
-  store.companies.set(company.id, company);
-  const brand = { id: store.id('brand'), tenantId: tenant.id, companyId: company.id, name: 'Urban Table' };
-  store.brands.set(brand.id, brand);
-  const outlet = { id: store.id('outlet'), tenantId: tenant.id, companyId: company.id, brandId: brand.id, name: 'Colombo' };
-  store.outlets.set(outlet.id, outlet);
+// Fictional demo group for demonstrations and training only. Org hierarchy (tenant,
+// subscription, roles, users, company, brand, outlet) is Postgres-backed via foundation.ts;
+// menu items stay on the in-memory store until menu/orders have their own migration.
+export async function seedDemo(pool: pg.Pool, store: Store, admin: F.PgUser, ownerPassword: string) {
+  // Idempotent across restarts: Postgres data outlives a restart even when DATA_FILE
+  // (the business-module store's snapshot) doesn't exist yet, so without this guard a
+  // second boot would create a duplicate "DINEFLOW Demo Group" tenant every time.
+  if ((await F.listTenants(pool)).some((t: { name: string }) => t.name === 'DINEFLOW Demo Group')) {
+    console.log('Demo group already seeded; skipping.');
+    return;
+  }
+  const created = await F.createTenant(pool, admin, {
+    name: 'DINEFLOW Demo Group', country: 'LK', currency: 'LKR', timezone: 'Asia/Colombo', planCode: 'enterprise',
+    ownerEmail: 'owner@demo.dineflow', ownerPassword, ownerPermissions: [...OWNER_PERMISSIONS],
+  });
+  if ('error' in created) { console.error(`Demo seed failed: ${created.error}`); return; }
+  const { tenant } = created;
+  const owner = (await F.findUserForLogin(pool, tenant.id, 'owner@demo.dineflow'))!;
+  const ctx = { user: owner, tenantId: tenant.id as string };
+
+  const company = await F.createCompany(pool, ctx, { name: 'Demo Hospitality Ltd', country: 'LK', currency: 'LKR' });
+  if ('error' in company) { console.error(`Demo seed failed: ${company.error}`); return; }
+  const brand = await F.createBrand(pool, ctx, { name: 'Urban Table', companyId: company.id });
+  if ('error' in brand) { console.error(`Demo seed failed: ${brand.error}`); return; }
+  await F.createOutlet(pool, ctx, { name: 'Colombo', brandId: brand.id });
+
   const items: [string, number, string][] = [['Grilled Chicken Burger', 185000, 'grill'], ['Seafood Fried Rice', 220000, 'kitchen'], ['Masala Tea', 45000, 'bar'], ['Iced Coffee', 70000, 'bar']];
   for (const [name, priceMinor, station] of items) {
-    const item = { id: store.id('item'), tenantId: tenant.id, name, station, available: true, prices: [{ priceMinor, at: Date.now() }] };
+    const item = { id: store.id('item'), tenantId: tenant.id as string, name, station, available: true, prices: [{ priceMinor, at: Date.now() }] };
     store.menuItems.set(item.id, item);
   }
 }

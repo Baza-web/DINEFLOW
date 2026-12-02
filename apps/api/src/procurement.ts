@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { autoPost } from './finance.ts';
 import { postReceipt } from './inventory.ts';
 import type { Deps } from './restaurant.ts';
+import * as F from './foundation.ts';
 import type { PurchaseOrder } from './store.ts';
 
 const MODULE = 'procurement';
@@ -11,19 +12,19 @@ const minor = (v: unknown): v is number => typeof v === 'number' && Number.isSaf
 const view = (po: PurchaseOrder) => ({ ...po, totalMinor: po.lines.reduce((s, l) => s + l.qty * l.unitCostMinor, 0) });
 
 export async function procurementRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean> {
-  const { store, authorize, send, readJson, str } = d;
+  const { store, pool, authorize, send, readJson, str } = d;
   const route = `${req.method} ${path}`;
   const deny = (c: { status: number; error: string }) => { send(res, c.status, { error: c.error }); return true; };
   const bad = (error = 'invalid_input') => { send(res, 400, { error }); return true; };
 
   if (route === 'GET /suppliers') {
-    const c = authorize(req, MODULE, 'proc.supplier.view');
+    const c = await authorize(req, MODULE, 'proc.supplier.view');
     if ('error' in c) return deny(c);
     send(res, 200, store.scoped(store.suppliers, c.tenantId));
     return true;
   }
   if (route === 'POST /suppliers') {
-    const c = authorize(req, MODULE, 'proc.supplier.manage');
+    const c = await authorize(req, MODULE, 'proc.supplier.manage');
     if ('error' in c) return deny(c);
     const b = await readJson(req);
     const name = str(b.name);
@@ -36,18 +37,18 @@ export async function procurementRoutes(d: Deps, req: IncomingMessage, res: Serv
   }
 
   if (route === 'GET /purchase-orders') {
-    const c = authorize(req, MODULE, 'proc.po.view');
+    const c = await authorize(req, MODULE, 'proc.po.view');
     if ('error' in c) return deny(c);
     send(res, 200, store.scoped(store.purchaseOrders, c.tenantId).map(view));
     return true;
   }
 
   if (route === 'POST /purchase-orders') {
-    const c = authorize(req, MODULE, 'proc.po.create');
+    const c = await authorize(req, MODULE, 'proc.po.create');
     if ('error' in c) return deny(c);
     const b = await readJson(req);
     const supplier = store.scopedGet(store.suppliers, c.tenantId, String(b.supplierId));
-    const outlet = store.outletFor(c.tenantId, String(b.outletId));
+    const outlet = await F.getOutlet(pool, c.tenantId, String(b.outletId));
     if (!supplier?.active || !outlet || !Array.isArray(b.lines) || b.lines.length === 0) return bad();
     const seen = new Set<string>();
     const lines = [];
@@ -69,7 +70,7 @@ export async function procurementRoutes(d: Deps, req: IncomingMessage, res: Serv
   const m = /^POST \/purchase-orders\/([^/]+)\/(approve|receive|cancel)$/.exec(route);
   if (m) {
     const action = m[2]!;
-    const c = authorize(req, MODULE, `proc.po.${action}`);
+    const c = await authorize(req, MODULE, `proc.po.${action}`);
     if ('error' in c) return deny(c);
     const po = store.scopedGet(store.purchaseOrders, c.tenantId, m[1]!);
     if (!po) { send(res, 404, { error: 'not_found' }); return true; }
@@ -103,7 +104,7 @@ export async function procurementRoutes(d: Deps, req: IncomingMessage, res: Serv
       }
       po.receiptKeys.push(key);
       const value = [...got].reduce((sum, [id, q]) => sum + q * po.lines.find(x => x.ingredientId === id)!.unitCostMinor, 0);
-      autoPost(store, c.tenantId, `Goods received for PO #${po.number}`, 'goods_receipt', `grn:${po.id}:${key}`, c.user.id, [['1200', 'dr', value], ['2100', 'cr', value]]);
+      await autoPost(pool, store, c.tenantId, `Goods received for PO #${po.number}`, 'goods_receipt', `grn:${po.id}:${key}`, c.user.id, [['1200', 'dr', value], ['2100', 'cr', value]]);
       po.status = po.lines.every(l => l.receivedQty === l.qty) ? 'received' : 'partial';
     }
     store.log({ tenantId: c.tenantId, userId: c.user.id, action: `po.${action}`, entity: 'purchase_order', entityId: po.id });
