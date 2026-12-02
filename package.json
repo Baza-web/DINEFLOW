@@ -6,5 +6,8 @@
   "engines": { "node": ">=22.18" },
   "scripts": {
     "test": "node --test apps/api/test/*.test.ts"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
   }
 }

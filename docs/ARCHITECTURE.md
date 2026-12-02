@@ -50,7 +50,7 @@ Unit + integration tests per module, mandatory cross-tenant and permission tests
 ## 11. Gap Register (external dependencies / owner decisions)
 | # | Item | Status |
 |---|---|---|
-| G1 | Framework choice (NestJS/Fastify) and ORM | Owner/engineering decision |
+| G1 | ~~Framework choice (NestJS/Fastify) and ORM~~ — decided in practice (§14): stayed dependency-free, added only the `pg` driver (no ORM, no framework). Rationale: every business module (menu/orders/KDS, inventory, procurement, finance) is already built and tested directly on the `node:http` skeleton; adopting NestJS now would mean rewriting all of it rather than extending it, for no proven benefit. Revisit only if a concrete need (e.g. GraphQL, heavy DI) appears | Decided: raw `pg`, no framework |
 | G2 | Hosting provider, domain, object storage | Needs Owner decision + credentials |
 | G3 | Payment gateways (SaaS billing, POS) | Needs provider accounts/credentials |
 | G4 | WhatsApp/SMS/email, delivery platforms, AI providers | Needs credentials; untested until supplied |
@@ -61,8 +61,24 @@ Unit + integration tests per module, mandatory cross-tenant and permission tests
 ## 12. Development Control Centre
 See `DEV_REGISTER.md`.
 
-## 13. Phase 0 milestone — real Postgres + CI (this session)
+## 13. Phase 0 milestone — real Postgres + CI
 - Started a local PostgreSQL 16 instance; applied `db/migrations/0001_foundation.sql` against it with no errors.
 - Proved row-level security with real cross-tenant data: tenant A can only see its own `companies` row, tenant B only its own, and a query with no `app.tenant_id` set returns zero rows (fails closed) — on `companies` **and** on `tenants` itself, since `tenants` also carries forced RLS keyed on its own `id`.
 - Added `.github/workflows/ci.yml`: spins up a Postgres 16 service container, applies every file in `db/migrations/`, asserts (and fails the build if not true) that every tenant-scoped table still has RLS *and* forced RLS enabled, then runs the existing Node test suite.
-- Deliberately did **not** touch the in-memory stores in `finance.ts`/`inventory.ts`/`procurement.ts`/`restaurant.ts` or rewrite the framework — that depends on the G1 decision (NestJS+Prisma vs. staying dependency-free with raw `pg`) and touches every already-tested module, so it's scoped as its own milestone.
+- Deliberately did **not** touch the in-memory stores in `finance.ts`/`inventory.ts`/`procurement.ts`/`restaurant.ts` or rewrite the framework in this step — that's §14.
+
+## 14. Foundation layer on real Postgres (this session)
+
+**Found and fixed a real RLS gap before building on it.** The 0001 policies were `tenant_id = current_setting('app.tenant_id')::uuid`. In SQL, `NULL = anything` is never true, so platform-staff rows (`tenant_id IS NULL` — e.g. the platform super-admin user) could **never** match this policy and were permanently invisible under forced RLS, with no way to query them at all. Added `db/migrations/0002_platform_rls.sql`: the application must now set `app.tenant_id` to either a real tenant UUID (tenant-scoped transaction) or the literal string `'platform'` (explicit platform-admin transaction). Leaving it unset/empty still yields zero rows everywhere (fail-closed default unchanged) — only the explicit `'platform'` marker unlocks cross-tenant/NULL-tenant_id access, so a forgotten `SET LOCAL` still fails closed rather than silently granting broad access. Verified with real data: platform mode sees a tenant it doesn't "own" and a NULL-tenant_id user; unset context still sees zero rows on both `tenants` and `users`.
+
+**Decided G1** (see table above): added only the `pg` driver (`^8.13.1`), no ORM/framework. New files:
+- `apps/api/src/db.ts` — connection pool; `withTenant(pool, tenantId, fn)` runs `fn` in a transaction with `SET LOCAL app.tenant_id` bound as a parameter (never string-interpolated); `withPlatform(pool, fn)` does the same with the `'platform'` marker, for the /platform/* routes only, after an app-layer permission check — RLS here is a backstop, not the primary gate, because "list every tenant" has no single tenant to scope to.
+- `apps/api/src/foundation.ts` — Postgres-backed equivalents of the in-memory `Store`'s foundation-entity methods: `seedPlans`, `createTenant`, `listTenants`, `setTenantStatus`, `setTenantPlan`, `findUserForLogin`, `permissionsForUser`, `checkAccess` (mirrors `authorize()`'s exact status→module→permission order), `createCompany` (with data-driven plan limits), `listCompanies`, `log`/`auditFor`.
+- `apps/api/test/foundation-pg.test.ts` — 7 new tests against a **real** local Postgres (`DATABASE_URL`, defaults to `postgresql://dineflow:dineflow_dev@localhost:5432/dineflow_dev` for local dev): platform login/permissions, tenant onboarding, status/module/permission gating, plan-limit enforcement, cross-tenant isolation, audit log, platform-wide tenant listing. All pass against a **freshly created, never-touched** database, not just the already-migrated dev one — verified by dry-running the entire CI sequence (fresh DB → both migrations → RLS check → `npm ci` → `npm test`) end to end.
+- `db/migrations/0002_platform_rls.sql` (see above).
+- `.github/workflows/ci.yml` updated: added `DATABASE_URL` for the service container's credentials and an `npm ci` step (now needed since `package.json` has a real dependency).
+
+**Explicitly not done in this milestone** — scoped out because the blast radius is large and this slice needed to be provably correct on its own first:
+- `app.ts`, `restaurant.ts`, `inventory.ts`, `procurement.ts`, `finance.ts` are **unchanged** and still run entirely on the in-memory `Store` (all 37 original tests pass unmodified, 44 total with the new ones). `authenticate()`/`authorize()` are called synchronously from ~40+ call sites across those five files; swapping them for the new async `foundation.ts` functions means making every one of those call sites (and the two existing test files' synchronous `store.x.set()` seeding) async, which is a large, cascading, separately-reviewable change in its own right.
+- `foundation.ts` does not yet cover brands/outlets/roles/users CRUD or the HTTP route layer — only the subset needed to prove the auth/tenant/subscription/permission/audit pattern end-to-end on real Postgres.
+- **Next milestone**: wire `app.ts`'s `createApp()` to use `foundation.ts` instead of the in-memory `Store` for authentication/authorization/org-hierarchy, converting the affected route handlers to `async`/`await` one file at a time, re-running the full suite after each file so a regression is caught immediately rather than at the end.
