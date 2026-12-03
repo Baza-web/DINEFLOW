@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { ApiError, api, can, getSession, hasModule, money, setSession } from './api';
 
-type Tab = 'pos' | 'kitchen' | 'menu' | 'inventory' | 'org';
+type Tab = 'pos' | 'kitchen' | 'menu' | 'inventory' | 'org' | 'franchise';
 const errText = (e: unknown) => (e instanceof ApiError ? e.message.replaceAll('_', ' ') : 'Could not reach the server');
 
 function Login({ onDone }: { onDone: () => void }) {
@@ -316,6 +316,101 @@ function Inventory() {
   );
 }
 
+interface Tier { tierOrder: number; salesFromMinor: number; salesToMinor: number | null; rateBp: number }
+interface Agreement {
+  id: string; franchisorTenantId: string; franchiseeTenantId: string; status: 'active' | 'terminated';
+  royaltyModel: 'flat' | 'tiered'; flatRateBp: number | null; minimumGuaranteedMinor: number | null;
+  tiers: Tier[]; role: 'franchisor' | 'franchisee';
+}
+interface Statement {
+  id: string; agreementId: string; periodStart: string; periodEnd: string; grossSalesMinor: number;
+  computedRoyaltyMinor: number; royaltyDueMinor: number; status: 'computed' | 'invoiced' | 'paid'; role: 'franchisor' | 'franchisee';
+}
+const bp = (n: number) => (n / 100).toFixed(2) + '%';
+// Agreements only ever carry the counterpart's tenant id, not its name - the API has no
+// cross-tenant name lookup today (a known, documented gap, not something this screen invents a
+// new endpoint for). Shortened so the table stays readable rather than overflowing with a UUID.
+const shortId = (id: string) => id.slice(0, 8);
+const STATEMENT_BADGE: Record<Statement['status'], string> = { computed: 'preparing', invoiced: 'new', paid: 'completed' };
+
+function Franchise() {
+  const [agreements, setAgreements] = useState<Agreement[]>([]);
+  const [statements, setStatements] = useState<Statement[]>([]);
+  const [periods, setPeriods] = useState<Record<string, { start: string; end: string }>>({});
+  const [msg, setMsg] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const [a, s] = await Promise.all([api<Agreement[]>('GET', '/franchise/agreements'), api<Statement[]>('GET', '/franchise/royalty-statements')]);
+      setAgreements(a); setStatements(s);
+    } catch (e) { setMsg(errText(e)); }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const setPeriod = (id: string, field: 'start' | 'end', v: string) => setPeriods(p => ({ ...p, [id]: { ...p[id], [field]: v } }));
+  async function compute(a: Agreement) {
+    const p = periods[a.id];
+    if (!p?.start || !p?.end) return setMsg('enter a period start and end');
+    setMsg('');
+    try { await api('POST', `/franchise/agreements/${a.id}/royalty-statements`, { periodStart: p.start, periodEnd: p.end }); await load(); }
+    catch (e) { setMsg(errText(e)); }
+  }
+  const modelLabel = (a: Agreement) => a.royaltyModel === 'flat' ? `Flat ${bp(a.flatRateBp!)}` : `Tiered (${a.tiers.length} brackets)`;
+
+  return (
+    <div>
+      {msg && <div className="err" role="alert">{msg}</div>}
+      <h2>Agreements</h2>
+      <div className="table-wrap">
+        <table className="data">
+          <thead><tr><th>Counterpart</th><th>Your role</th><th>Model</th><th className="num">Minimum</th><th>Status</th><th>Compute royalty</th></tr></thead>
+          <tbody>
+            {agreements.map(a => (
+              <tr key={a.id}>
+                <td className="cell-muted">{shortId(a.role === 'franchisor' ? a.franchiseeTenantId : a.franchisorTenantId)}</td>
+                <td><span className={`badge ${a.role === 'franchisor' ? 'new' : 'ready'}`}>{a.role}</span></td>
+                <td>{modelLabel(a)}</td>
+                <td className="num">{a.minimumGuaranteedMinor != null ? money(a.minimumGuaranteedMinor) : '—'}</td>
+                <td><span className={`badge ${a.status === 'active' ? 'ready' : 'cancelled'}`}>{a.status}</span></td>
+                <td>
+                  {a.role === 'franchisor' && a.status === 'active' && can('franchise.royalty.compute') && (
+                    <div className="row" style={{ border: 0, gap: 6, flexWrap: 'wrap', justifyContent: 'flex-start' }}>
+                      <input type="date" aria-label="Period start" value={periods[a.id]?.start ?? ''} onChange={e => setPeriod(a.id, 'start', e.target.value)} style={{ flex: '1 1 130px', minWidth: 130 }} />
+                      <input type="date" aria-label="Period end" value={periods[a.id]?.end ?? ''} onChange={e => setPeriod(a.id, 'end', e.target.value)} style={{ flex: '1 1 130px', minWidth: 130 }} />
+                      <button className="ghost" onClick={() => compute(a)}>Compute</button>
+                    </div>
+                  )}
+                </td>
+              </tr>
+            ))}
+            {agreements.length === 0 && <tr><td colSpan={6} className="cell-muted">No franchise agreements yet. Ask your platform administrator to set one up.</td></tr>}
+          </tbody>
+        </table>
+      </div>
+
+      <h2 style={{ marginTop: 24 }}>Royalty statements</h2>
+      <div className="table-wrap">
+        <table className="data">
+          <thead><tr><th>Period</th><th>Your role</th><th className="num">Gross sales</th><th className="num">Computed</th><th className="num">Due</th><th>Status</th></tr></thead>
+          <tbody>
+            {statements.map(s => (
+              <tr key={s.id}>
+                <td>{s.periodStart} → {s.periodEnd}</td>
+                <td><span className={`badge ${s.role === 'franchisor' ? 'new' : 'ready'}`}>{s.role}</span></td>
+                <td className="num">{money(s.grossSalesMinor)}</td>
+                <td className="num">{money(s.computedRoyaltyMinor)}</td>
+                <td className="num">{money(s.royaltyDueMinor)}</td>
+                <td><span className={`badge ${STATEMENT_BADGE[s.status]}`}>{s.status}</span></td>
+              </tr>
+            ))}
+            {statements.length === 0 && <tr><td colSpan={6} className="cell-muted">No royalty statements computed yet.</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 function Org() {
   const [data, setData] = useState<{ companies: any[]; brands: any[]; outlets: any[] }>({ companies: [], brands: [], outlets: [] });
   const [name, setName] = useState('');
@@ -392,6 +487,7 @@ export default function App() {
     ['menu', 'Menu', can('menu.item.view') && hasModule('pos')],
     ['inventory', 'Inventory', can('inv.stock.view') && hasModule('inventory')],
     ['org', 'Organisation', can('org.outlet.view') && hasModule('organisation')],
+    ['franchise', 'Franchise', can('franchise.agreement.view') && hasModule('franchise')],
   ];
   // If the active tab isn't visible (e.g. a plan/role change removed it), fall back to the
   // first tab that is, rather than rendering a blank page.
@@ -425,7 +521,7 @@ export default function App() {
       <main className="main">
         <div className="page-head"><h1>{activeLabel}</h1></div>
         {visibleTabs.length === 0 && <p className="muted">No modules available on your current plan. Contact your administrator.</p>}
-        {activeTab === 'pos' && <Pos />}{activeTab === 'kitchen' && <Kitchen />}{activeTab === 'menu' && <MenuAdmin />}{activeTab === 'inventory' && <Inventory />}{activeTab === 'org' && <Org />}
+        {activeTab === 'pos' && <Pos />}{activeTab === 'kitchen' && <Kitchen />}{activeTab === 'menu' && <MenuAdmin />}{activeTab === 'inventory' && <Inventory />}{activeTab === 'org' && <Org />}{activeTab === 'franchise' && <Franchise />}
       </main>
 
       {/* ...and its nav moves to a fixed bottom tab bar - built for tapping on a phone. */}
