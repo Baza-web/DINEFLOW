@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { autoPost } from './finance.ts';
-import { postReceipt } from './inventory.ts';
+import * as IPG from './inventory-pg.ts';
 import type { Deps } from './restaurant.ts';
 import * as F from './foundation.ts';
 import type { PurchaseOrder } from './store.ts';
@@ -53,7 +53,7 @@ export async function procurementRoutes(d: Deps, req: IncomingMessage, res: Serv
     const seen = new Set<string>();
     const lines = [];
     for (const l of b.lines as Record<string, unknown>[]) {
-      const ing = store.scopedGet(store.ingredients, c.tenantId, String(l?.ingredientId));
+      const ing = await IPG.getIngredient(pool, c.tenantId, String(l?.ingredientId));
       if (!ing || seen.has(ing.id) || !posInt(l.qty) || !minor(l.unitCostMinor)) return bad();
       seen.add(ing.id);
       lines.push({ ingredientId: ing.id, qty: l.qty, unitCostMinor: l.unitCostMinor, receivedQty: 0 });
@@ -100,7 +100,7 @@ export async function procurementRoutes(d: Deps, req: IncomingMessage, res: Serv
       for (const [ingredientId, qty] of got) {
         const line = po.lines.find(x => x.ingredientId === ingredientId)!;
         line.receivedQty += qty;
-        postReceipt(store, { tenantId: c.tenantId, outletId: po.outletId, ingredientId, qty, totalCostMinor: qty * line.unitCostMinor, by: c.user.id, ref: po.id, idempotencyKey: `${po.id}:${key}:${ingredientId}` });
+        await IPG.postReceipt(pool, c, { outletId: po.outletId, ingredientId, qty, totalCostMinor: qty * line.unitCostMinor, ref: po.id, idempotencyKey: `${po.id}:${key}:${ingredientId}` });
       }
       po.receiptKeys.push(key);
       const value = [...got].reduce((sum, [id, q]) => sum + q * po.lines.find(x => x.ingredientId === id)!.unitCostMinor, 0);
