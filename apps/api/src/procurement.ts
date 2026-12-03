@@ -10,7 +10,7 @@ const posInt = (v: unknown): v is number => typeof v === 'number' && Number.isSa
 const minor = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
 export async function procurementRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean> {
-  const { store, pool, authorize, send, readJson, str } = d;
+  const { pool, authorize, send, readJson, str } = d;
   const route = `${req.method} ${path}`;
   const deny = (c: { status: number; error: string }) => { send(res, c.status, { error: c.error }); return true; };
   const bad = (error = 'invalid_input') => { send(res, 400, { error }); return true; };
@@ -100,7 +100,7 @@ export async function procurementRoutes(d: Deps, req: IncomingMessage, res: Serv
       const newStatus = newLines.every(l => l.receivedQty === l.qty) ? 'received' : 'partial';
       await PPG.recordReceipt(pool, c, po.id, key, [...got].map(([ingredientId, qty]) => ({ ingredientId, qty })), newStatus);
       const value = [...got].reduce((sum, [id, q]) => sum + q * po.lines.find(x => x.ingredientId === id)!.unitCostMinor, 0);
-      await autoPost(pool, store, c.tenantId, `Goods received for PO #${po.number}`, 'goods_receipt', `grn:${po.id}:${key}`, c.user.id, [['1200', 'dr', value], ['2100', 'cr', value]]);
+      await autoPost(pool, c.tenantId, `Goods received for PO #${po.number}`, 'goods_receipt', `grn:${po.id}:${key}`, c.user.id, [['1200', 'dr', value], ['2100', 'cr', value]]);
       send(res, 200, { ...po, lines: newLines, status: newStatus });
       return true;
     }

@@ -29,10 +29,11 @@ type Denied = { status: number; error: string };
 
 export interface AppOptions { corsOrigin?: string; loginLimit?: number }
 
-// `store` still backs the business-domain entities (menu/orders/KDS, inventory,
-// procurement, finance) - those have no Postgres migration yet. `pool` backs everything
-// foundation.ts covers (tenants/subscriptions/org hierarchy/users/roles/permissions/audit).
-// See docs/ARCHITECTURE.md for what's wired up and what's deliberately still in-memory.
+// `pool` now backs every business-domain entity too (menu/orders/KDS, inventory,
+// procurement, finance), not just foundation.ts's tenants/org/users/roles/audit - `store` is
+// dead weight nothing reads or writes anymore, kept only because removing it is a separate
+// cleanup (see docs/ARCHITECTURE.md's finance-migration section and the DEV_REGISTER.md
+// follow-up row), not part of any one module's own migration.
 export function createApp(store: Store, pool: pg.Pool, secret: string, opts: AppOptions = {}): Server {
   const attempts = new Map<string, { count: number; resetAt: number }>();
   const loginLimit = opts.loginLimit ?? 10;

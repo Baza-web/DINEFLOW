@@ -8,10 +8,12 @@ import type { PgUser } from './foundation.ts';
 import * as RPG from './restaurant-pg.ts';
 
 export interface Deps {
+  // Every business module (menu/orders/KDS/payments, inventory, procurement, finance) is now
+  // Postgres-backed via `pool` - `store` is dead weight nothing reads or writes anymore, kept
+  // only because removing it touches app.ts/server.ts/this interface itself, a separate
+  // cleanup (see docs/ARCHITECTURE.md's finance-migration section and the DEV_REGISTER.md
+  // follow-up row) rather than part of any one module's own migration.
   store: Store;
-  // Outlets/companies/brands/users/roles, and now menu/orders/KDS/payments too, live in
-  // Postgres (foundation.ts / restaurant-pg.ts). `store` still backs the business modules
-  // without their own migration yet (inventory, procurement, finance).
   pool: pg.Pool;
   // Only `.id` is ever read off `user` by the business modules - the real identity/
   // permission resolution lives in foundation.ts (real Postgres) now, not in-memory.
@@ -32,11 +34,11 @@ const ORDER_TRANSITIONS: Record<string, string[]> = {
 const ORDER_TYPES = new Set(['dine_in', 'takeaway', 'delivery', 'pickup']);
 const isMinor = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
-const postSale = (pool: pg.Pool, store: Store, p: RPG.PaymentRow, by: string) =>
-  autoPost(pool, store, p.tenantId, `Sale payment (${p.method})`, 'payment', `payment:${p.id}`, by, [[p.method === 'cash' ? '1000' : '1010', 'dr', p.amountMinor], ['4000', 'cr', p.amountMinor]]);
+const postSale = (pool: pg.Pool, p: RPG.PaymentRow, by: string) =>
+  autoPost(pool, p.tenantId, `Sale payment (${p.method})`, 'payment', `payment:${p.id}`, by, [[p.method === 'cash' ? '1000' : '1010', 'dr', p.amountMinor], ['4000', 'cr', p.amountMinor]]);
 
 export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {
-  const { store, pool, authorize, send, readJson, str } = d;
+  const { pool, authorize, send, readJson, str } = d;
   const route = `${req.method} ${pathname}`;
   const deny = (c: { status: number; error: string }) => { send(res, c.status, { error: c.error }); return true; };
 
@@ -123,7 +125,7 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
       if (!next || !ORDER_TRANSITIONS[o.status]?.includes(next)) { send(res, 409, { error: 'invalid_transition' }); return true; }
       if (next === 'completed' && o.paidMinor < o.totalMinor) { send(res, 409, { error: 'order_not_fully_paid' }); return true; }
       await RPG.appendOrderStatus(pool, c.tenantId, o.id, next, c.user.id);
-      if (next === 'preparing') await consumeOrder(pool, store, c.tenantId, o.id, c.user.id);
+      if (next === 'preparing') await consumeOrder(pool, c.tenantId, o.id, c.user.id);
       await F.logEvent(pool, c.tenantId, { userId: c.user.id, action: `order.${next}`, entity: 'order', entityId: o.id });
       send(res, 200, await RPG.getOrder(pool, c.tenantId, o.id));
       return true;
@@ -145,7 +147,7 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
       if (committed + b.amountMinor > o.totalMinor) { send(res, 409, { error: 'exceeds_outstanding' }); return true; }
       // Only cash is captured at once; anything else stays pending until a verified confirmation.
       const payment = await RPG.createPayment(pool, c, { orderId: o.id, method, amountMinor: b.amountMinor, idempotencyKey: key, status: method === 'cash' ? 'captured' : 'pending' });
-      if (payment.status === 'captured') await postSale(pool, store, payment, c.user.id);
+      if (payment.status === 'captured') await postSale(pool, payment, c.user.id);
       send(res, 201, payment);
       return true;
     }
@@ -159,7 +161,7 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     if (!existing) { send(res, 404, { error: 'not_found' }); return true; }
     const wasPending = existing.status === 'pending';
     const p = (await RPG.verifyPayment(pool, c, verify[1]))!; // stand-in for a verified gateway callback (Gap G3)
-    if (wasPending) await postSale(pool, store, p, c.user.id);
+    if (wasPending) await postSale(pool, p, c.user.id);
     send(res, 200, p);
     return true;
   }
@@ -188,7 +190,7 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     const siblings = await RPG.ticketsForOrder(pool, c.tenantId, t.orderId);
     let orderStatus = t.orderStatus;
     const advance = async (to: string) => { orderStatus = to; await RPG.appendOrderStatus(pool, c.tenantId, t.orderId, to, c.user.id); };
-    if (orderStatus === 'new' && next === 'preparing') { await advance('preparing'); await consumeOrder(pool, store, c.tenantId, t.orderId, c.user.id); }
+    if (orderStatus === 'new' && next === 'preparing') { await advance('preparing'); await consumeOrder(pool, c.tenantId, t.orderId, c.user.id); }
     if (orderStatus === 'preparing' && siblings.every(x => x.status === 'ready')) await advance('ready');
     await F.logEvent(pool, c.tenantId, { userId: c.user.id, action: `ticket.${next}`, entity: 'ticket', entityId: t.id });
 

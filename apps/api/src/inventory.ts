@@ -4,7 +4,6 @@ import type { Deps } from './restaurant.ts';
 import * as F from './foundation.ts';
 import * as RPG from './restaurant-pg.ts';
 import * as IPG from './inventory-pg.ts';
-import type { Store } from './store.ts';
 
 const MODULE = 'inventory';
 const UNITS = new Set(['g', 'ml', 'each']);
@@ -19,7 +18,7 @@ const minor = (v: unknown): v is number => typeof v === 'number' && Number.isSaf
 // own stock deduction is atomic against Postgres too (IPG.consumeIngredient locks its
 // balance row), so concurrent consumption of the SAME ingredient by a different order can
 // never race with this one.
-export async function consumeOrder(pool: pg.Pool, store: Store, tenantId: string, orderId: string, userId: string) {
+export async function consumeOrder(pool: pg.Pool, tenantId: string, orderId: string, userId: string) {
   const order = await RPG.tryClaimConsumption(pool, tenantId, orderId);
   if (!order) return;
   let total = 0;
@@ -32,9 +31,7 @@ export async function consumeOrder(pool: pg.Pool, store: Store, tenantId: string
     }
   }
   await RPG.setOrderCost(pool, tenantId, orderId, total);
-  // finance.ts's accounts/journal are still in-memory (not part of this milestone) - autoPost
-  // still needs `store` for that reason, even though this module's own data is now Postgres.
-  await autoPost(pool, store, tenantId, `Cost of goods for order ${orderId}`, 'consumption', `cogs:${orderId}`, userId, [['5000', 'dr', total], ['1200', 'cr', total]]);
+  await autoPost(pool, tenantId, `Cost of goods for order ${orderId}`, 'consumption', `cogs:${orderId}`, userId, [['5000', 'dr', total], ['1200', 'cr', total]]);
 }
 
 export async function inventoryRoutes(d: Deps, req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, url: URL): Promise<boolean> {
