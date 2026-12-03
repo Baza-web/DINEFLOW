@@ -182,8 +182,23 @@ function MenuAdmin() {
     <div className="two">
       <div>
         <h2>Menu items</h2>
-        {items.map(i => <div className="row" key={i.id}><span>{i.name} <span className="muted">· {i.station}</span></span><span>{money(i.priceMinor)} {can('menu.item.price') && <button className="ghost" onClick={() => reprice(i)}>Change price</button>}</span></div>)}
-        <p className="muted">Price changes never alter existing orders.</p>
+        <div className="table-wrap">
+          <table className="data">
+            <thead><tr><th>Name</th><th>Station</th><th className="num">Price</th><th></th></tr></thead>
+            <tbody>
+              {items.map(i => (
+                <tr key={i.id}>
+                  <td>{i.name}</td>
+                  <td className="cell-muted">{i.station}</td>
+                  <td className="num">{money(i.priceMinor)}</td>
+                  <td>{can('menu.item.price') && <button className="ghost" onClick={() => reprice(i)}>Change price</button>}</td>
+                </tr>
+              ))}
+              {items.length === 0 && <tr><td colSpan={4} className="cell-muted">No menu items yet.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        <p className="muted" style={{ marginTop: 12 }}>Price changes never alter existing orders.</p>
       </div>
       {can('menu.item.create') && <form className="card" onSubmit={add} style={{ alignSelf: 'start' }}>
         <h2>Add item</h2>
@@ -241,13 +256,32 @@ function Inventory() {
       <div className="two">
         <div>
           <h2>Stock</h2>
-          {stock.length === 0 && <p className="muted">No stock received yet.</p>}
-          {stock.map(r => <div className="row" key={r.outletId + r.ingredientId}>
-            <span>{r.name}{r.negative && <span className="badge cancelled" style={{ marginLeft: 8 }}>negative</span>}{!r.negative && r.low && <span className="badge new" style={{ marginLeft: 8 }}>low</span>}</span>
-            <span>{r.qty} {r.unit} · {money(r.valueMinor)}</span>
-          </div>)}
+          <div className="table-wrap">
+            <table className="data">
+              <thead><tr><th>Ingredient</th><th className="num">Qty</th><th className="num">Value</th><th></th></tr></thead>
+              <tbody>
+                {stock.map(r => (
+                  <tr key={r.outletId + r.ingredientId}>
+                    <td>{r.name}</td>
+                    <td className="num">{r.qty} {r.unit}</td>
+                    <td className="num">{money(r.valueMinor)}</td>
+                    <td>{r.negative && <span className="badge cancelled">negative</span>}{!r.negative && r.low && <span className="badge new">low</span>}</td>
+                  </tr>
+                ))}
+                {stock.length === 0 && <tr><td colSpan={4} className="cell-muted">No stock received yet.</td></tr>}
+              </tbody>
+            </table>
+          </div>
           <h2 style={{ marginTop: 24 }}>Ingredients</h2>
-          {ings.map(i => <div className="row" key={i.id}><span>{i.name}</span><span className="muted">{i.unit} · reorder at {i.reorderLevel}</span></div>)}
+          <div className="table-wrap">
+            <table className="data">
+              <thead><tr><th>Name</th><th>Unit</th><th className="num">Reorder at</th></tr></thead>
+              <tbody>
+                {ings.map(i => <tr key={i.id}><td>{i.name}</td><td className="cell-muted">{i.unit}</td><td className="num">{i.reorderLevel}</td></tr>)}
+                {ings.length === 0 && <tr><td colSpan={3} className="cell-muted">No ingredients yet.</td></tr>}
+              </tbody>
+            </table>
+          </div>
         </div>
         <div>
           {can('inv.ingredient.create') && <form className="card" style={{ marginBottom: 14 }} onSubmit={e => { e.preventDefault(); run(async () => { await api('POST', '/ingredients', { name, unit, reorderLevel: reorder ? Number(reorder) : 0 }); setName(''); setReorder(''); }); }}>
@@ -381,11 +415,25 @@ export default function App() {
           <button className="ghost" onClick={() => { setSession(null); force(n => n + 1); }}>Sign out</button>
         </div>
       </aside>
+
+      {/* Mobile: a slim top bar (brand + sign out) replaces the sidebar's header/footer... */}
+      <div className="mobile-topbar">
+        <div className="brand">DINE<span>FLOW</span> OS</div>
+        <button className="ghost" onClick={() => { setSession(null); force(n => n + 1); }}>Sign out</button>
+      </div>
+
       <main className="main">
         <div className="page-head"><h1>{activeLabel}</h1></div>
         {visibleTabs.length === 0 && <p className="muted">No modules available on your current plan. Contact your administrator.</p>}
         {activeTab === 'pos' && <Pos />}{activeTab === 'kitchen' && <Kitchen />}{activeTab === 'menu' && <MenuAdmin />}{activeTab === 'inventory' && <Inventory />}{activeTab === 'org' && <Org />}
       </main>
+
+      {/* ...and its nav moves to a fixed bottom tab bar - built for tapping on a phone. */}
+      <nav className="bottom-nav" aria-label="Main">
+        {visibleTabs.map(([id, label]) => (
+          <button key={id} className={activeTab === id ? 'on' : ''} onClick={() => setTab(id)}>{label}</button>
+        ))}
+      </nav>
     </div>
   );
 }
