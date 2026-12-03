@@ -1,6 +1,6 @@
 const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:8080';
 
-export interface Session { token: string; tenantId: string | null; currency?: string; permissions: string[] }
+export interface Session { token: string; tenantId: string | null; currency?: string; permissions: string[]; modules: string[] }
 
 let session: Session | null = JSON.parse(sessionStorage.getItem('dineflow.session') ?? 'null');
 
@@ -29,6 +29,7 @@ export async function api<T = any>(method: string, path: string, body?: unknown)
 }
 
 export const can = (perm: string) => !!session?.permissions.includes(perm);
+export const hasModule = (module: string) => !!session?.modules.includes(module);
 
 // Prices are integer minor units (1/100 of the currency unit).
 export const money = (minor: number) =>

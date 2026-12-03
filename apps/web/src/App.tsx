@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { ApiError, api, can, getSession, money, setSession } from './api';
+import { ApiError, api, can, getSession, hasModule, money, setSession } from './api';
 
 type Tab = 'pos' | 'kitchen' | 'menu' | 'inventory' | 'org';
 const errText = (e: unknown) => (e instanceof ApiError ? e.message.replaceAll('_', ' ') : 'Could not reach the server');
@@ -348,8 +348,22 @@ export default function App() {
     </div>
   );
 
-  const tabs: [Tab, string, boolean][] = [['pos', 'POS & Orders', can('pos.order.view')], ['kitchen', 'Kitchen', can('kds.ticket.view')], ['menu', 'Menu', can('menu.item.view')], ['inventory', 'Inventory', can('inv.stock.view')], ['org', 'Organisation', can('org.outlet.view')]];
-  const activeLabel = tabs.find(t => t[0] === tab)?.[1] ?? '';
+  // A tab needs BOTH the role permission AND the tenant's plan to include that module -
+  // permission alone isn't enough (a role can hold a permission for a module the tenant's
+  // plan doesn't include, e.g. a Street-tier owner's default role), and showing a tab the
+  // backend will then 402 on is a worse experience than not showing it at all.
+  const tabs: [Tab, string, boolean][] = [
+    ['pos', 'POS & Orders', can('pos.order.view') && hasModule('pos')],
+    ['kitchen', 'Kitchen', can('kds.ticket.view') && hasModule('pos')],
+    ['menu', 'Menu', can('menu.item.view') && hasModule('pos')],
+    ['inventory', 'Inventory', can('inv.stock.view') && hasModule('inventory')],
+    ['org', 'Organisation', can('org.outlet.view') && hasModule('organisation')],
+  ];
+  // If the active tab isn't visible (e.g. a plan/role change removed it), fall back to the
+  // first tab that is, rather than rendering a blank page.
+  const visibleTabs = tabs.filter(t => t[2]);
+  const activeTab = visibleTabs.some(t => t[0] === tab) ? tab : visibleTabs[0]?.[0];
+  const activeLabel = visibleTabs.find(t => t[0] === activeTab)?.[1] ?? '';
 
   return (
     <div className="app-shell">
@@ -359,8 +373,8 @@ export default function App() {
           <div className="brand-tag">Restaurant operations</div>
         </div>
         <nav aria-label="Main">
-          {tabs.filter(t => t[2]).map(([id, label]) => (
-            <button key={id} className={`nav-item${tab === id ? ' on' : ''}`} onClick={() => setTab(id)}>{label}</button>
+          {visibleTabs.map(([id, label]) => (
+            <button key={id} className={`nav-item${activeTab === id ? ' on' : ''}`} onClick={() => setTab(id)}>{label}</button>
           ))}
         </nav>
         <div className="sidebar-foot">
@@ -369,7 +383,8 @@ export default function App() {
       </aside>
       <main className="main">
         <div className="page-head"><h1>{activeLabel}</h1></div>
-        {tab === 'pos' && <Pos />}{tab === 'kitchen' && <Kitchen />}{tab === 'menu' && <MenuAdmin />}{tab === 'inventory' && <Inventory />}{tab === 'org' && <Org />}
+        {visibleTabs.length === 0 && <p className="muted">No modules available on your current plan. Contact your administrator.</p>}
+        {activeTab === 'pos' && <Pos />}{activeTab === 'kitchen' && <Kitchen />}{activeTab === 'menu' && <MenuAdmin />}{activeTab === 'inventory' && <Inventory />}{activeTab === 'org' && <Org />}
       </main>
     </div>
   );

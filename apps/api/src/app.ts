@@ -107,7 +107,8 @@ export function createApp(store: Store, pool: pg.Pool, secret: string, opts: App
         const token = signToken({ sub: user.id, tid: user.tenantId, exp: Math.floor(Date.now() / 1000) + 900 }, secret);
         const tenant = user.tenantId ? await F.getTenant(pool, user.tenantId) : undefined;
         const permissions = await F.permissionsForUser(pool, user);
-        return send(res, 200, { token, tenantId: user.tenantId, currency: tenant?.currency, permissions: [...permissions] });
+        const modules = user.tenantId ? await F.tenantModules(pool, user.tenantId) : [];
+        return send(res, 200, { token, tenantId: user.tenantId, currency: tenant?.currency, permissions: [...permissions], modules });
       }
 
       // ---------- Platform administration ----------

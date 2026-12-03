@@ -272,6 +272,20 @@ export async function planIncludesModule(pool: pg.Pool, tenantId: string, module
   });
 }
 
+// Full list of modules a tenant's plan includes - used at login so the web app can hide
+// nav/features the plan doesn't cover, instead of showing them and failing at request time.
+// Independent of subscription/tenant status (same rationale as planIncludesModule above);
+// login itself already fails for a suspended/cancelled tenant before this would be reached.
+export async function tenantModules(pool: pg.Pool, tenantId: string): Promise<string[]> {
+  return withTenant(pool, tenantId, async client => {
+    const r = await client.query(
+      `SELECT pm.module FROM subscriptions s JOIN plan_modules pm ON pm.plan_id = s.plan_id WHERE s.tenant_id = $1`,
+      [tenantId],
+    );
+    return r.rows.map((row: { module: string }) => row.module);
+  });
+}
+
 async function limitFor(client: pg.PoolClient, tenantId: string, key: string): Promise<number | undefined> {
   const r = await client.query(
     `SELECT pl.limit_value FROM subscriptions s JOIN plan_limits pl ON pl.plan_id = s.plan_id WHERE s.tenant_id = $1 AND pl.limit_key = $2`,
