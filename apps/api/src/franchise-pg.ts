@@ -1,0 +1,257 @@
+// Postgres-backed franchise royalty engine. A franchisee is a full, independent tenant, not a
+// sub-entity of its franchisor - see db/migrations/0008_franchise.sql for the architecture
+// rationale. This module is a thin data layer; franchise.ts keeps the route handlers, same
+// split as every other domain's X.ts/X-pg.ts pair.
+//
+// Safety-critical notes:
+// - franchise_agreements/royalty_statements are the only two tables in the whole schema whose
+//   RLS resolves to "either of two linked tenants" rather than "the one owning tenant" - see
+//   the migration for the policy shapes. Nothing here should ever bypass that with raw SQL.
+// - computeRoyaltyStatement contains the ONE deliberate cross-tenant read in this codebase: the
+//   franchisor triggers a read of the franchisee's own gross-sales aggregate, scoped via
+//   withTenant(franchiseeTenantId, ...) even though the call is authorized against the
+//   franchisor's permissions. This is safe because (a) the franchisor already holds an
+//   agreement-based, audited entitlement to exactly this one number and nothing else, (b) the
+//   read returns a single aggregate, never raw rows, and (c) every other read in this module
+//   stays scoped to the caller's own tenant exactly like every other module in the codebase.
+import type pg from 'pg';
+import { withPlatform, withTenant } from './db.ts';
+import * as F from './foundation.ts';
+
+export type RoyaltyModel = 'flat' | 'tiered';
+export interface TierInput { salesFromMinor: number; salesToMinor?: number; rateBp: number }
+export interface TierRow { tierOrder: number; salesFromMinor: number; salesToMinor: number | null; rateBp: number }
+export interface AgreementRow {
+  id: string; franchisorTenantId: string; franchiseeTenantId: string; status: 'active' | 'terminated';
+  royaltyModel: RoyaltyModel; basis: 'gross_sales'; flatRateBp: number | null; minimumGuaranteedMinor: number | null;
+  createdBy: string; createdAt: number; tiers: TierRow[];
+}
+export interface AgreementWithRole extends AgreementRow { role: 'franchisor' | 'franchisee' }
+export interface RoyaltyStatementRow {
+  id: string; agreementId: string; periodStart: string; periodEnd: string; grossSalesMinor: number;
+  computedRoyaltyMinor: number; royaltyDueMinor: number; status: 'computed' | 'invoiced' | 'paid';
+  computedBy: string; computedAt: number;
+}
+export interface StatementWithRole extends RoyaltyStatementRow { role: 'franchisor' | 'franchisee' }
+
+type AgreementErr = { error: 'same_tenant' | 'unknown_tenant' | 'invalid_flat_rate' | 'flat_model_has_no_tiers' | 'tiered_model_has_no_flat_rate' | 'invalid_tiers' | 'active_agreement_exists' };
+type ComputeErr = { error: 'not_found' | 'forbidden' | 'agreement_not_active' | 'franchisee_finance_module_required' | 'period_already_computed' };
+
+function toTier(r: { tier_order: number; sales_from_minor: string; sales_to_minor: string | null; rate_bp: number }): TierRow {
+  return { tierOrder: r.tier_order, salesFromMinor: Number(r.sales_from_minor), salesToMinor: r.sales_to_minor === null ? null : Number(r.sales_to_minor), rateBp: r.rate_bp };
+}
+function toAgreement(
+  r: { id: string; franchisor_tenant_id: string; franchisee_tenant_id: string; status: string; royalty_model: string; basis: string; flat_rate_bp: number | null; minimum_guaranteed_minor: string | null; created_by: string; created_at: string },
+  tiers: TierRow[],
+): AgreementRow {
+  return {
+    id: r.id, franchisorTenantId: r.franchisor_tenant_id, franchiseeTenantId: r.franchisee_tenant_id,
+    status: r.status as 'active' | 'terminated', royaltyModel: r.royalty_model as RoyaltyModel, basis: r.basis as 'gross_sales',
+    flatRateBp: r.flat_rate_bp, minimumGuaranteedMinor: r.minimum_guaranteed_minor === null ? null : Number(r.minimum_guaranteed_minor),
+    createdBy: r.created_by, createdAt: new Date(r.created_at).getTime(), tiers,
+  };
+}
+function toStatement(r: { id: string; agreement_id: string; period_start: string; period_end: string; gross_sales_minor: string; computed_royalty_minor: string; royalty_due_minor: string; status: string; computed_by: string; computed_at: string }): RoyaltyStatementRow {
+  return {
+    id: r.id, agreementId: r.agreement_id, periodStart: r.period_start, periodEnd: r.period_end,
+    grossSalesMinor: Number(r.gross_sales_minor), computedRoyaltyMinor: Number(r.computed_royalty_minor), royaltyDueMinor: Number(r.royalty_due_minor),
+    status: r.status as 'computed' | 'invoiced' | 'paid', computedBy: r.computed_by, computedAt: new Date(r.computed_at).getTime(),
+  };
+}
+
+// Tiers must: be non-empty, each have a non-negative integer salesFromMinor and 1-10000 rateBp,
+// start at zero, be contiguous and ordered (each tier's salesToMinor equals the next tier's
+// salesFromMinor), and leave only the last tier open-ended (no salesToMinor) - the standard
+// tax-bracket shape. Validated here at the application layer; see the migration's comment on
+// franchise_royalty_tiers for why this has no DB-level backstop the way journal balance does.
+function validateTiers(tiers: TierInput[]): boolean {
+  if (tiers.length === 0) return false;
+  for (const t of tiers) {
+    if (!Number.isSafeInteger(t.salesFromMinor) || t.salesFromMinor < 0) return false;
+    if (t.salesToMinor !== undefined && (!Number.isSafeInteger(t.salesToMinor) || t.salesToMinor <= t.salesFromMinor)) return false;
+    if (!Number.isSafeInteger(t.rateBp) || t.rateBp <= 0 || t.rateBp > 10000) return false;
+  }
+  if (tiers[0].salesFromMinor !== 0) return false;
+  for (let i = 0; i < tiers.length - 1; i++) {
+    if (tiers[i].salesToMinor === undefined || tiers[i].salesToMinor !== tiers[i + 1].salesFromMinor) return false;
+  }
+  if (tiers[tiers.length - 1].salesToMinor !== undefined) return false;
+  return true;
+}
+
+// Platform-admin-only (same precedent as F.createTenant/withPlatform for /platform/tenants):
+// there is no single owning tenant to scope this transaction to. Both tenant ids are verified
+// to reference real tenants rather than trusted blindly. The agreement-creation event is
+// audit-logged on BOTH linked tenants' trails (not just one) - platform mode's RLS bypass lets
+// a single transaction write audit_log rows for two different tenant_id values, so this is done
+// directly with F.log twice rather than inventing a new cross-tenant audit mechanism.
+export async function createAgreement(
+  pool: pg.Pool,
+  admin: F.PgUser,
+  input: { franchisorTenantId: string; franchiseeTenantId: string; royaltyModel: RoyaltyModel; flatRateBp?: number; minimumGuaranteedMinor?: number; tiers?: TierInput[] },
+): Promise<AgreementRow | AgreementErr> {
+  if (input.franchisorTenantId === input.franchiseeTenantId) return { error: 'same_tenant' };
+  if (input.royaltyModel === 'flat') {
+    if (!Number.isSafeInteger(input.flatRateBp) || input.flatRateBp! <= 0 || input.flatRateBp! > 10000) return { error: 'invalid_flat_rate' };
+    if (input.tiers && input.tiers.length > 0) return { error: 'flat_model_has_no_tiers' };
+  } else {
+    if (input.flatRateBp !== undefined) return { error: 'tiered_model_has_no_flat_rate' };
+    if (!validateTiers(input.tiers ?? [])) return { error: 'invalid_tiers' };
+  }
+  if (input.minimumGuaranteedMinor !== undefined && (!Number.isSafeInteger(input.minimumGuaranteedMinor) || input.minimumGuaranteedMinor < 0)) return { error: 'invalid_tiers' };
+
+  return withPlatform(pool, async client => {
+    const t = await client.query('SELECT id FROM tenants WHERE id = ANY($1::uuid[])', [[input.franchisorTenantId, input.franchiseeTenantId]]);
+    if (t.rows.length !== 2) return { error: 'unknown_tenant' as const };
+
+    const existing = await client.query(
+      `SELECT 1 FROM franchise_agreements WHERE franchisor_tenant_id = $1 AND franchisee_tenant_id = $2 AND status = 'active'`,
+      [input.franchisorTenantId, input.franchiseeTenantId],
+    );
+    if (existing.rows[0]) return { error: 'active_agreement_exists' as const };
+
+    const r = await client.query(
+      `INSERT INTO franchise_agreements (franchisor_tenant_id, franchisee_tenant_id, royalty_model, flat_rate_bp, minimum_guaranteed_minor, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [input.franchisorTenantId, input.franchiseeTenantId, input.royaltyModel, input.flatRateBp ?? null, input.minimumGuaranteedMinor ?? null, admin.id],
+    );
+    const agreementId = r.rows[0].id;
+    const tiers: TierRow[] = [];
+    if (input.royaltyModel === 'tiered') {
+      let order = 0;
+      for (const tier of input.tiers!) {
+        const tr = await client.query(
+          'INSERT INTO franchise_royalty_tiers (agreement_id, tier_order, sales_from_minor, sales_to_minor, rate_bp) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+          [agreementId, order++, tier.salesFromMinor, tier.salesToMinor ?? null, tier.rateBp],
+        );
+        tiers.push(toTier(tr.rows[0]));
+      }
+    }
+    await F.log(client, { tenantId: input.franchisorTenantId, userId: admin.id, action: 'franchise.agreement.create', entity: 'franchise_agreement', entityId: agreementId });
+    await F.log(client, { tenantId: input.franchiseeTenantId, userId: admin.id, action: 'franchise.agreement.create', entity: 'franchise_agreement', entityId: agreementId });
+    return toAgreement(r.rows[0], tiers);
+  });
+}
+
+async function tiersFor(client: pg.PoolClient, agreementId: string): Promise<TierRow[]> {
+  const r = await client.query('SELECT * FROM franchise_royalty_tiers WHERE agreement_id = $1 ORDER BY tier_order', [agreementId]);
+  return r.rows.map(toTier);
+}
+
+// Either party may list: a franchisor sees every agreement where it is the franchisor, a
+// franchisee sees its own (normally singular) agreement with its franchisor. RLS already
+// restricts the rows returned to ones this tenant is a party to; the WHERE clause mirrors that
+// explicitly rather than relying on RLS alone, same defense-in-depth style as other modules.
+export async function listAgreementsForTenant(pool: pg.Pool, tenantId: string): Promise<AgreementWithRole[]> {
+  return withTenant(pool, tenantId, async client => {
+    const r = await client.query(
+      `SELECT * FROM franchise_agreements WHERE franchisor_tenant_id = $1 OR franchisee_tenant_id = $1 ORDER BY created_at`,
+      [tenantId],
+    );
+    const out: AgreementWithRole[] = [];
+    for (const row of r.rows) {
+      const tiers = row.royalty_model === 'tiered' ? await tiersFor(client, row.id) : [];
+      out.push({ ...toAgreement(row, tiers), role: row.franchisor_tenant_id === tenantId ? 'franchisor' : 'franchisee' });
+    }
+    return out;
+  });
+}
+
+// The one deliberate cross-tenant read in this codebase - see this module's header comment.
+// Reuses finance's existing, already-posted definition of a real sale: the sum of credits to
+// account 4000 "Food & beverage sales" (see finance.ts's postSale/autoPost), not a fresh
+// re-derivation from orders.total_minor. That account is only ever credited when a payment is
+// actually captured (restaurant.ts's postSale), so this figure already reflects real, settled
+// sales for the period, exactly as finance's own trial balance would show it.
+async function grossSalesFor(pool: pg.Pool, franchiseeTenantId: string, periodStart: string, periodEnd: string): Promise<number> {
+  return withTenant(pool, franchiseeTenantId, async client => {
+    const r = await client.query(
+      `SELECT COALESCE(SUM(jl.credit_minor), 0) AS total
+       FROM journal_lines jl
+       JOIN journal_entries je ON je.id = jl.journal_entry_id
+       JOIN accounts a ON a.id = jl.account_id
+       WHERE a.code = '4000' AND je.at >= $1::date AND je.at < ($2::date + interval '1 day')`,
+      [periodStart, periodEnd],
+    );
+    return Number(r.rows[0].total);
+  });
+}
+
+function royaltyForFlat(flatRateBp: number, grossSalesMinor: number): number {
+  return Math.floor((grossSalesMinor * flatRateBp) / 10000);
+}
+function royaltyForTiers(tiers: TierRow[], grossSalesMinor: number): number {
+  let royalty = 0;
+  for (const t of tiers) {
+    if (grossSalesMinor <= t.salesFromMinor) break;
+    const upper = t.salesToMinor ?? grossSalesMinor;
+    const sliceWidth = Math.min(grossSalesMinor, upper) - t.salesFromMinor;
+    royalty += Math.floor((sliceWidth * t.rateBp) / 10000);
+  }
+  return royalty;
+}
+
+// Core computation. Only the FRANCHISOR on the agreement may trigger this - a franchisee
+// computing its own royalty bill is a real business-logic boundary (not merely a permission
+// string a role either has or doesn't), so it is enforced here unconditionally, independent of
+// whatever permissions the caller's role happens to hold.
+export async function computeRoyaltyStatement(
+  pool: pg.Pool,
+  ctx: { user: F.PgUser; tenantId: string },
+  agreementId: string,
+  periodStart: string,
+  periodEnd: string,
+): Promise<RoyaltyStatementRow | ComputeErr> {
+  const agreement = await withTenant(pool, ctx.tenantId, async client => {
+    const r = await client.query('SELECT * FROM franchise_agreements WHERE id = $1', [agreementId]);
+    if (!r.rows[0]) return undefined;
+    return toAgreement(r.rows[0], r.rows[0].royalty_model === 'tiered' ? await tiersFor(client, agreementId) : []);
+  });
+  if (!agreement) return { error: 'not_found' };
+  if (agreement.franchisorTenantId !== ctx.tenantId) return { error: 'forbidden' };
+  if (agreement.status !== 'active') return { error: 'agreement_not_active' };
+
+  // Auto-posting to the franchisee's ledger only happens when its plan includes finance
+  // (see finance.ts's autoPost) - without that, account 4000 would simply never accumulate
+  // sales and this would silently compute a royalty of zero on real sales. Checked explicitly
+  // rather than letting a zero slip through unexplained.
+  if (!(await F.planIncludesModule(pool, agreement.franchiseeTenantId, 'finance'))) return { error: 'franchisee_finance_module_required' };
+
+  const grossSalesMinor = await grossSalesFor(pool, agreement.franchiseeTenantId, periodStart, periodEnd);
+  const computedRoyaltyMinor = agreement.royaltyModel === 'flat'
+    ? royaltyForFlat(agreement.flatRateBp!, grossSalesMinor)
+    : royaltyForTiers(agreement.tiers, grossSalesMinor);
+  const royaltyDueMinor = agreement.minimumGuaranteedMinor !== null ? Math.max(computedRoyaltyMinor, agreement.minimumGuaranteedMinor) : computedRoyaltyMinor;
+
+  const result = await withTenant(pool, ctx.tenantId, async client => {
+    try {
+      const r = await client.query(
+        `INSERT INTO royalty_statements (agreement_id, period_start, period_end, gross_sales_minor, computed_royalty_minor, royalty_due_minor, computed_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+        [agreementId, periodStart, periodEnd, grossSalesMinor, computedRoyaltyMinor, royaltyDueMinor, ctx.user.id],
+      );
+      await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'royalty.compute', entity: 'royalty_statement', entityId: r.rows[0].id });
+      return toStatement(r.rows[0]);
+    } catch (e) {
+      if (e instanceof Error && 'code' in e && (e as { code: string }).code === '23505') return { error: 'period_already_computed' as const };
+      throw e;
+    }
+  });
+  if (!('error' in result)) await F.logEvent(pool, agreement.franchiseeTenantId, { userId: ctx.user.id, action: 'royalty.compute', entity: 'royalty_statement', entityId: result.id });
+  return result;
+}
+
+// Either party may list: a franchisor sees every statement across all its franchisees (the
+// consolidated view); a franchisee sees only its own statements.
+export async function listStatementsForTenant(pool: pg.Pool, tenantId: string): Promise<StatementWithRole[]> {
+  return withTenant(pool, tenantId, async client => {
+    const r = await client.query(
+      `SELECT rs.*, fa.franchisor_tenant_id
+       FROM royalty_statements rs JOIN franchise_agreements fa ON fa.id = rs.agreement_id
+       WHERE fa.franchisor_tenant_id = $1 OR fa.franchisee_tenant_id = $1
+       ORDER BY rs.computed_at`,
+      [tenantId],
+    );
+    return r.rows.map((row: { franchisor_tenant_id: string }) => ({ ...toStatement(row), role: row.franchisor_tenant_id === tenantId ? 'franchisor' as const : 'franchisee' as const }));
+  });
+}

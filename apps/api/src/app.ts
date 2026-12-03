@@ -5,6 +5,7 @@ import { inventoryRoutes } from './inventory.ts';
 import { financeRoutes } from './finance.ts';
 import { procurementRoutes } from './procurement.ts';
 import { restaurantRoutes } from './restaurant.ts';
+import { franchiseRoutes } from './franchise.ts';
 import type { Store } from './store.ts';
 import * as F from './foundation.ts';
 
@@ -22,6 +23,11 @@ export const OWNER_PERMISSIONS = [
   'inv.recipe.set', 'report.food_cost.view',
   'fin.account.view', 'fin.account.manage', 'fin.journal.view', 'fin.journal.post', 'fin.journal.reverse', 'fin.report.view',
   'proc.supplier.view', 'proc.supplier.manage', 'proc.po.view', 'proc.po.create', 'proc.po.approve', 'proc.po.receive', 'proc.po.cancel',
+  // The franchisor/franchisee boundary on royalty computation is enforced in franchise-pg.ts's
+  // computeRoyaltyStatement itself (whoever isn't the agreement's franchisor gets 'forbidden'
+  // regardless of permissions held), not by withholding this permission from one side - same
+  // pattern as every other module's owner getting the full set of its own tenant's permissions.
+  'franchise.agreement.view', 'franchise.royalty.view', 'franchise.royalty.compute',
 ];
 
 type Ctx = { user: F.PgUser; tenantId: string };
@@ -264,11 +270,12 @@ export function createApp(store: Store, pool: pg.Pool, secret: string, opts: App
         return send(res, 200, r);
       }
 
-      const deps = { store, pool, authorize, send, readJson, str };
+      const deps = { store, pool, authorize, authorizePlatform, send, readJson, str };
       if (await restaurantRoutes(deps, req, res, url.pathname)) return;
       if (await inventoryRoutes(deps, req, res, url)) return;
       if (await procurementRoutes(deps, req, res, url.pathname)) return;
       if (await financeRoutes(deps, req, res, url.pathname)) return;
+      if (await franchiseRoutes(deps, req, res, url.pathname)) return;
 
       send(res, 404, { error: 'not_found' });
     } catch {

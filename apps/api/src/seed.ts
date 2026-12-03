@@ -17,8 +17,13 @@ const DEFAULT_PLANS = [
   // procurement, finance) plus room to grow to several outlets/brands before Enterprise.
   { code: 'pro', name: 'Pro', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: { companies: 3, brands: 5, outlets: 10, users: 50 } },
   // "Enterprise": multi-million-dollar franchise groups - no limits; franchise-specific
-  // modules (royalty engine, etc.) land here first once built.
-  { code: 'enterprise', name: 'Enterprise', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: {} },
+  // modules (royalty engine, etc.) land here first once built. A franchisEE tenant also needs
+  // 'franchise' (to view its own agreement/statements) and 'finance' (so its real sales post to
+  // account 4000, which the royalty engine reads) - plan assignment is already a per-tenant
+  // platform-admin decision (setTenantPlan), not fixed by business size, so onboarding a
+  // franchisee under an agreement should put it on this plan too even if it's a small, single-
+  // outlet business. Documented operational note, not a code gap: see docs/ARCHITECTURE.md.
+  { code: 'enterprise', name: 'Enterprise', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance', 'franchise'], limits: {} },
 ];
 
 export async function seedPlatform(pool: pg.Pool, email: string, password: string): Promise<F.PgUser> {
