@@ -1,4 +1,13 @@
+@import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap');
+
 :root {
+  /* Typography: Manrope - a distinctive geometric sans (borrowed from
+     adrianhajdin/project_modern_ui_ux_gpt3 as a reference), not the generic system stack. */
+  --font-family: 'Manrope', -apple-system, "Segoe UI", system-ui, Roboto, sans-serif;
+  /* A tasteful gradient accent for the brand wordmark only (same source) - everything else
+     stays the plain, sparing amber accent from the light redesign. */
+  --gradient-brand: linear-gradient(97deg, #d97706 10%, #f59e0b 90%);
+
   /* Colour tokens - light, Stripe/Notion-like: mostly neutral, accent used sparingly */
   --bg: #f6f7f9;
   --surface: #ffffff;
@@ -39,7 +48,7 @@
   --sidebar-w: 224px;
   --bottom-nav-h: 60px;
 
-  font-family: -apple-system, "Segoe UI", system-ui, Roboto, sans-serif;
+  font-family: var(--font-family);
   color-scheme: light;
 }
 
@@ -105,7 +114,10 @@ h3 { font-size: 11.5px; text-transform: uppercase; letter-spacing: .07em; color:
 }
 .sidebar-brand { padding: 0 var(--space-3) var(--space-5); }
 .brand { font-weight: 800; letter-spacing: .2px; font-size: 17px; color: var(--text); }
-.brand span { color: var(--accent-text); }
+.brand span {
+  background: var(--gradient-brand);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
 .brand-tag { color: var(--muted-2); font-size: 11px; margin-top: 2px; }
 
 .sidebar nav { display: flex; flex-direction: column; gap: 2px; flex: 1; }
