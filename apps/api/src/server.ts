@@ -25,7 +25,7 @@ if (dataFile && existsSync(dataFile)) {
 // across restarts on its own; seeding here is idempotent (see seed.ts), so it always runs
 // regardless of whether DATA_FILE was restored.
 const admin = await seedPlatform(pool, need('PLATFORM_ADMIN_EMAIL'), need('PLATFORM_ADMIN_PASSWORD'));
-if (process.env.DEMO_SEED === 'true') await seedDemo(pool, store, admin, need('DEMO_OWNER_PASSWORD'));
+if (process.env.DEMO_SEED === 'true') await seedDemo(pool, admin, need('DEMO_OWNER_PASSWORD'));
 
 let timer: NodeJS.Timeout | undefined;
 const save = () => {

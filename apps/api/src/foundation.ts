@@ -27,6 +27,13 @@ export async function log(client: pg.PoolClient, e: { tenantId: string | null; u
   );
 }
 
+// Standalone audit-log write for business modules (restaurant.ts/inventory.ts) whose own
+// action doesn't otherwise touch the database in the same transaction - e.g. the direct
+// order-status-change route, which has nothing else to write alongside the audit entry.
+export async function logEvent(pool: pg.Pool, tenantId: string, e: { userId: string; action: string; entity?: string; entityId?: string }) {
+  await withTenant(pool, tenantId, client => log(client, { tenantId, ...e }));
+}
+
 export async function auditFor(pool: pg.Pool, tenantId: string) {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query('SELECT tenant_id, user_id, action, entity, entity_id, at FROM audit_log ORDER BY id');

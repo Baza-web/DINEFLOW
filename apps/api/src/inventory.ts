@@ -2,7 +2,8 @@ import type pg from 'pg';
 import { autoPost } from './finance.ts';
 import type { Deps } from './restaurant.ts';
 import * as F from './foundation.ts';
-import type { Movement, Order, Store } from './store.ts';
+import * as RPG from './restaurant-pg.ts';
+import type { Movement, Store } from './store.ts';
 
 const MODULE = 'inventory';
 const UNITS = new Set(['g', 'ml', 'each']);
@@ -35,27 +36,30 @@ export function postReceipt(store: Store, r: { tenantId: string; outletId: strin
 
 export const currentRecipe = (store: Store, itemId: string) => store.recipes.get(itemId)?.at(-1);
 
-// Deducts recipe ingredients for a kitchen-started order and snapshots its cost. Idempotent.
-export async function consumeOrder(pool: pg.Pool, store: Store, order: Order, userId: string) {
-  if (order.consumed) return;
-  order.consumed = true;
+// Deducts recipe ingredients for a kitchen-started order and snapshots its cost. Idempotent
+// and race-safe: tryClaimConsumption atomically flips the order's `consumed` flag, so only
+// one of two concurrent callers (the direct order-status route and the KDS ticket route can
+// both trigger this) ever proceeds past this point for the same order.
+export async function consumeOrder(pool: pg.Pool, store: Store, tenantId: string, orderId: string, userId: string) {
+  const order = await RPG.tryClaimConsumption(pool, tenantId, orderId);
+  if (!order) return;
   let total = 0;
   for (const line of order.lines) {
     const recipe = currentRecipe(store, line.itemId);
     if (!recipe) continue;
     for (const r of recipe.lines) {
       const use = r.qty * line.qty;
-      const b = balance(store, order.tenantId, order.outletId, r.ingredientId);
+      const b = balance(store, tenantId, order.outletId, r.ingredientId);
       const unit = b.qty > 0 ? b.valueMinor / b.qty : b.lastUnitCostMinor;
       const cost = Math.round(unit * use);
       b.qty -= use; // may go negative: sales are never blocked, the shortfall is reported
       b.valueMinor = b.qty > 0 ? Math.max(0, b.valueMinor - cost) : 0;
       total += cost;
-      record(store, { tenantId: order.tenantId, outletId: order.outletId, ingredientId: r.ingredientId, type: 'consumption', qty: -use, valueMinor: -cost, ref: order.id, by: userId });
+      record(store, { tenantId, outletId: order.outletId, ingredientId: r.ingredientId, type: 'consumption', qty: -use, valueMinor: -cost, ref: order.id, by: userId });
     }
   }
-  order.costMinor = total;
-  await autoPost(pool, store, order.tenantId, `Cost of goods for order ${order.id}`, 'consumption', `cogs:${order.id}`, userId, [['5000', 'dr', total], ['1200', 'cr', total]]);
+  await RPG.setOrderCost(pool, tenantId, orderId, total);
+  await autoPost(pool, store, tenantId, `Cost of goods for order ${orderId}`, 'consumption', `cogs:${orderId}`, userId, [['5000', 'dr', total], ['1200', 'cr', total]]);
 }
 
 export async function inventoryRoutes(d: Deps, req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, url: URL): Promise<boolean> {
@@ -199,16 +203,16 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
   if (rec && (req.method === 'POST' || req.method === 'GET')) {
     const c = await authorize(req, MODULE, req.method === 'POST' ? 'inv.recipe.set' : 'inv.ingredient.view');
     if ('error' in c) return deny(c);
-    const item = store.scopedGet(store.menuItems, c.tenantId, rec[1]);
-    if (!item) { send(res, 404, { error: 'not_found' }); return true; }
-    if (req.method === 'GET') { send(res, 200, store.recipes.get(item.id) ?? []); return true; }
+    const itemId = rec[1];
+    if (!(await RPG.menuItemExists(pool, c.tenantId, itemId))) { send(res, 404, { error: 'not_found' }); return true; }
+    if (req.method === 'GET') { send(res, 200, store.recipes.get(itemId) ?? []); return true; }
     const b = await readJson(req);
     const lines = Array.isArray(b.lines) ? (b.lines as { ingredientId?: unknown; qty?: unknown }[]) : undefined;
     if (!lines || lines.length === 0 || lines.some(l => !posInt(l?.qty) || !store.scopedGet(store.ingredients, c.tenantId, String(l?.ingredientId)))) return bad();
-    const versions = store.recipes.get(item.id) ?? [];
-    const recipe = { itemId: item.id, version: versions.length + 1, lines: lines.map(l => ({ ingredientId: String(l.ingredientId), qty: l.qty as number })), at: Date.now() };
-    store.recipes.set(item.id, [...versions, recipe]); // earlier versions are kept
-    store.log({ tenantId: c.tenantId, userId: c.user.id, action: 'recipe.set', entity: 'menu_item', entityId: item.id });
+    const versions = store.recipes.get(itemId) ?? [];
+    const recipe = { itemId, version: versions.length + 1, lines: lines.map(l => ({ ingredientId: String(l.ingredientId), qty: l.qty as number })), at: Date.now() };
+    store.recipes.set(itemId, [...versions, recipe]); // earlier versions are kept
+    store.log({ tenantId: c.tenantId, userId: c.user.id, action: 'recipe.set', entity: 'menu_item', entityId: itemId });
     send(res, 201, recipe);
     return true;
   }
@@ -216,9 +220,9 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
   if (route === 'GET /reports/food-cost') {
     const c = await authorize(req, MODULE, 'report.food_cost.view');
     if ('error' in c) return deny(c);
-    const orders = store.scoped(store.orders, c.tenantId).filter(o => o.consumed && o.status !== 'cancelled');
+    const orders = await RPG.consumedOrdersForFoodCost(pool, c.tenantId);
     const revenue = orders.reduce((s, o) => s + o.totalMinor, 0);
-    const cost = orders.reduce((s, o) => s + (o.costMinor ?? 0), 0);
+    const cost = orders.reduce((s, o) => s + o.costMinor, 0);
     const missingRecipes = [...new Set(orders.flatMap(o => o.lines).filter(l => !currentRecipe(store, l.itemId)).map(l => l.name))];
     send(res, 200, {
       basis: 'actual consumption snapshots of orders started in the kitchen, at weighted-average cost',

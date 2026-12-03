@@ -1,7 +1,7 @@
 import type pg from 'pg';
 import { OWNER_PERMISSIONS } from './app.ts';
 import * as F from './foundation.ts';
-import type { Store } from './store.ts';
+import * as RPG from './restaurant-pg.ts';
 
 const DEFAULT_PLANS = [
   // Placeholders; pricing is an Owner decision and lives outside this code.
@@ -16,13 +16,19 @@ export async function seedPlatform(pool: pg.Pool, email: string, password: strin
 }
 
 // Fictional demo group for demonstrations and training only. Org hierarchy (tenant,
-// subscription, roles, users, company, brand, outlet) is Postgres-backed via foundation.ts;
-// menu items stay on the in-memory store until menu/orders have their own migration.
-export async function seedDemo(pool: pg.Pool, store: Store, admin: F.PgUser, ownerPassword: string) {
-  // Idempotent across restarts: Postgres data outlives a restart even when DATA_FILE
-  // (the business-module store's snapshot) doesn't exist yet, so without this guard a
-  // second boot would create a duplicate "DINEFLOW Demo Group" tenant every time.
-  if ((await F.listTenants(pool)).some((t: { name: string }) => t.name === 'DINEFLOW Demo Group')) {
+// subscription, roles, users, company, brand, outlet) AND the demo menu items are now all
+// Postgres-backed (foundation.ts / restaurant-pg.ts) and persist across restarts on their
+// own - see docs/ARCHITECTURE.md for the restart-persistence bug this fixed.
+export async function seedDemo(pool: pg.Pool, admin: F.PgUser, ownerPassword: string) {
+  // Idempotent across restarts: a second boot must not create a duplicate "DINEFLOW Demo
+  // Group" tenant, NOR silently leave it with no menu items (the bug this replaces - the
+  // old check only looked at the tenant's existence in Postgres, so a restart left an
+  // existing-in-Postgres demo tenant with its menu items gone, since those used to live
+  // only in the in-memory store). Re-seeding menu items is itself idempotent (createMenuItem
+  // has no existence check, so this function must only ever call it from the "tenant did
+  // not exist yet" branch below - never on the already-seeded skip path).
+  const existing = (await F.listTenants(pool)).find((t: { name: string }) => t.name === 'DINEFLOW Demo Group');
+  if (existing) {
     console.log('Demo group already seeded; skipping.');
     return;
   }
@@ -43,7 +49,6 @@ export async function seedDemo(pool: pg.Pool, store: Store, admin: F.PgUser, own
 
   const items: [string, number, string][] = [['Grilled Chicken Burger', 185000, 'grill'], ['Seafood Fried Rice', 220000, 'kitchen'], ['Masala Tea', 45000, 'bar'], ['Iced Coffee', 70000, 'bar']];
   for (const [name, priceMinor, station] of items) {
-    const item = { id: store.id('item'), tenantId: tenant.id as string, name, station, available: true, prices: [{ priceMinor, at: Date.now() }] };
-    store.menuItems.set(item.id, item);
+    await RPG.createMenuItem(pool, ctx, { name, priceMinor, station });
   }
 }
