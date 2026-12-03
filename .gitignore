@@ -10,3 +10,7 @@ reports/
 # Social-media/marketing Claude Skills (social-media-skills/skills), installed for the
 # user's own content/marketing work - tooling, not DINEFLOW application code.
 .claude/skills/
+
+# Creative-hub brand/marketing artifacts (brand-profile.md, voice.md, audience.md, ...) -
+# the user's own marketing content work, not DINEFLOW application code.
+creative-hub/
