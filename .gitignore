@@ -6,3 +6,7 @@ dist/
 # Business/strategy research scratch output (deep-research skill), not application code.
 research_notes/
 reports/
+
+# Social-media/marketing Claude Skills (social-media-skills/skills), installed for the
+# user's own content/marketing work - tooling, not DINEFLOW application code.
+.claude/skills/
