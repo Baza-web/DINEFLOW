@@ -151,3 +151,17 @@ See `DEV_REGISTER.md`.
 **Still in-memory, unchanged**: `finance.ts` (accounts, journal entries) - now the only major business-domain module left in-memory.
 
 **Next milestone**: migrations + Postgres-backed storage for finance's own ledger (accounts, journal entries) - the chart of accounts, balanced immutable journals, and auto-posting currently targeted by `autoPost` calls from `restaurant.ts`/`inventory.ts`/`procurement.ts`. This closes out the business-domain migration entirely.
+
+## 19. Subscription tiers: Street / Pro / Enterprise (product decision, Basith)
+
+The plan catalogue (already data-driven, never hardcoded - see `apps/api/src/seed.ts`'s `DEFAULT_PLANS`) was restructured into three tiers spanning the full range from a single roadside vendor to a multi-million-dollar franchise group:
+
+- **Street** (`code: 'street'`) - a single-outlet vendor (a roadside chai stall, a small cafe). Modules: `organisation`, `pos` only - no inventory/procurement/finance, since this tier isn't doing formal costing or accounting and forcing that complexity on it would defeat the point of "basic." Limits: 1 company/brand/outlet, 2 users.
+- **Pro** (`code: 'pro'`, replaces the old `growth` code) - a real multi-outlet restaurant business. Full operational stack (inventory, procurement, finance). Limits: 3 companies, 5 brands, 10 outlets, 50 users.
+- **Enterprise** (`code: 'enterprise'`, unchanged) - multi-million-dollar franchise groups, no limits. Franchise-specific modules (royalty engine, etc., once built) land here first.
+
+Module gating required no code changes beyond the plan data itself - `checkAccess`'s existing status→module→permission order (see `foundation.ts`) already enforces this correctly regardless of a tenant's role permissions. Verified for real, not just by reading the code: booted a fresh database, onboarded a tenant on `street`, confirmed `GET /menu/items` succeeds (200) while `GET /ingredients`, `GET /suppliers`, and `GET /accounts` are all correctly rejected with `402 module_not_available`.
+
+The old `starter`/`growth` plan codes only ever existed in `seed.ts`'s production seed data - test files each seed their own independent, differently-coded plan fixtures against their own disposable databases (established in the test-isolation milestone), so this rename required no test changes.
+
+**Open question, not yet resolved**: Basith asked to "get the logic from gem SaaS" for this tiering - unclear what "gem SaaS" refers to (possibly a mishearing/mistranscription of "gym SaaS," whose per-location tiering is structurally similar to what was built here, but not confirmed). The tier structure above was built from this project's own SaaS-pricing research (`research_notes/`) and the existing plan architecture, not from a specific named reference. Revisit if Basith clarifies what was meant and it implies a different structure.

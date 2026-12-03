@@ -3,10 +3,21 @@ import { OWNER_PERMISSIONS } from './app.ts';
 import * as F from './foundation.ts';
 import * as RPG from './restaurant-pg.ts';
 
+// Three tiers spanning a single roadside stall up to a multi-million-dollar franchise group.
+// Pricing itself is still an Owner decision and lives outside this code (plans/modules/limits
+// are data, never hardcoded prices) - see docs/ARCHITECTURE.md for the reasoning.
 const DEFAULT_PLANS = [
-  // Placeholders; pricing is an Owner decision and lives outside this code.
-  { code: 'starter', name: 'Starter', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: { companies: 1, brands: 1, outlets: 1, users: 10 } },
-  { code: 'growth', name: 'Growth', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: { companies: 3, brands: 5, outlets: 10, users: 50 } },
+  // "Street": a single-outlet vendor (a roadside chai stall, a small cafe) - full tenant,
+  // just the sales/ordering core. No inventory/procurement/finance modules: this tier isn't
+  // doing formal costing or accounting, and forcing that complexity on them would be the
+  // opposite of "basic." Deliberately tight limits (1 outlet, 2 users) since this tier is
+  // priced for a single small operator, not a team.
+  { code: 'street', name: 'Street', modules: ['organisation', 'pos'], limits: { companies: 1, brands: 1, outlets: 1, users: 2 } },
+  // "Pro": a real multi-outlet restaurant business - full operational stack (inventory,
+  // procurement, finance) plus room to grow to several outlets/brands before Enterprise.
+  { code: 'pro', name: 'Pro', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: { companies: 3, brands: 5, outlets: 10, users: 50 } },
+  // "Enterprise": multi-million-dollar franchise groups - no limits; franchise-specific
+  // modules (royalty engine, etc.) land here first once built.
   { code: 'enterprise', name: 'Enterprise', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: {} },
 ];
 
