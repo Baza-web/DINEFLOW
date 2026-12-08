@@ -178,6 +178,18 @@ h3 { font-size: 11.5px; text-transform: uppercase; letter-spacing: .07em; color:
 .two { display: grid; gap: var(--space-5); grid-template-columns: 2fr 1fr; align-items: start; }
 @media (max-width: 800px) { .two { grid-template-columns: 1fr; } }
 
+/* At-a-glance status strip at the top of a data-heavy screen (e.g. Franchise) - scan-speed
+   first, matching the counts/totals below without reading every row. */
+.kpi-grid { display: grid; gap: var(--space-3); grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); margin-bottom: var(--space-4); }
+.kpi {
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--radius-lg); padding: var(--space-4);
+  box-shadow: var(--shadow-sm); transition: box-shadow .15s ease, transform .15s ease;
+}
+.kpi:hover { box-shadow: var(--shadow); transform: translateY(-1px); }
+.kpi-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.kpi-value { font-size: 22px; font-weight: 700; margin-top: 4px; }
+
 .item {
   text-align: left; background: var(--surface); color: var(--text);
   border: 1px solid var(--line); border-radius: var(--radius); min-height: 78px;
@@ -207,8 +219,18 @@ table.data .cell-muted { color: var(--muted); font-size: 12.5px; }
 @media (max-width: 640px) { table.data thead { display: none; } table.data, table.data tbody, table.data tr, table.data td { display: block; width: 100%; } table.data tr { border-bottom: 1px solid var(--line); padding: var(--space-3) var(--space-4); } table.data tbody td { border-bottom: 0; padding: 2px 0; } }
 
 .section { margin-bottom: var(--space-6); }
-.section-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--space-3); }
+.section-title { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-3); }
 .toolbar { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-3); margin-bottom: var(--space-4); }
+/* Flex's own content-based auto-sizing for a wrapping flex container nested inside another
+   flex row is unreliable (the browser can size the inner container well below what its
+   children need, forcing an awkward internal wrap at widths that still have plenty of room) -
+   so this uses an explicit breakpoint instead of relying on that reflow, matching every other
+   responsive rule in this file. */
+@media (max-width: 760px) {
+  .section-title { flex-direction: column; align-items: stretch; }
+  .toolbar { flex-wrap: wrap; justify-content: flex-start; }
+  .toolbar input, .toolbar select { flex: 1 1 140px; min-width: 120px; }
+}
 
 .muted { color: var(--muted); }
 .err { color: var(--bad); margin-top: var(--space-3); font-size: 13px; }

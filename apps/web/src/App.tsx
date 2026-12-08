@@ -333,10 +333,17 @@ const bp = (n: number) => (n / 100).toFixed(2) + '%';
 const shortId = (id: string) => id.slice(0, 8);
 const STATEMENT_BADGE: Record<Statement['status'], string> = { computed: 'preparing', invoiced: 'new', paid: 'completed' };
 
+type RoleFilter = 'all' | 'franchisor' | 'franchisee';
+type StatusFilter = 'all' | 'active' | 'terminated';
+
 function Franchise() {
   const [agreements, setAgreements] = useState<Agreement[]>([]);
   const [statements, setStatements] = useState<Statement[]>([]);
   const [periods, setPeriods] = useState<Record<string, { start: string; end: string }>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [search, setSearch] = useState('');
   const [msg, setMsg] = useState('');
 
   const load = useCallback(async () => {
@@ -356,33 +363,85 @@ function Franchise() {
     catch (e) { setMsg(errText(e)); }
   }
   const modelLabel = (a: Agreement) => a.royaltyModel === 'flat' ? `Flat ${bp(a.flatRateBp!)}` : `Tiered (${a.tiers.length} brackets)`;
+  const counterpart = (a: Agreement) => a.role === 'franchisor' ? a.franchiseeTenantId : a.franchisorTenantId;
+
+  // Simple client-side filtering - the dataset per tenant is small (a franchisor's own
+  // franchisees, or a franchisee's single agreement), so no server-side filtering endpoint is
+  // justified yet; this keeps the screen usable as it grows without that extra round trip.
+  const visibleAgreements = agreements.filter(a =>
+    (roleFilter === 'all' || a.role === roleFilter) &&
+    (statusFilter === 'all' || a.status === statusFilter) &&
+    (!search || counterpart(a).toLowerCase().includes(search.toLowerCase())));
+  const visibleStatements = statements.filter(s => roleFilter === 'all' || s.role === roleFilter);
+
+  const royaltyTotalDue = statements.reduce((sum, s) => sum + s.royaltyDueMinor, 0);
+  const toggle = (id: string) => setExpanded(e => ({ ...e, [id]: !e[id] }));
 
   return (
     <div>
       {msg && <div className="err" role="alert">{msg}</div>}
-      <h2>Agreements</h2>
+
+      <div className="kpi-grid">
+        <div className="kpi"><div className="kpi-label">Agreements</div><div className="kpi-value">{agreements.length}</div></div>
+        <div className="kpi"><div className="kpi-label">Active</div><div className="kpi-value">{agreements.filter(a => a.status === 'active').length}</div></div>
+        <div className="kpi"><div className="kpi-label">Statements</div><div className="kpi-value">{statements.length}</div></div>
+        <div className="kpi"><div className="kpi-label">Royalty total (all statements)</div><div className="kpi-value">{money(royaltyTotalDue)}</div></div>
+      </div>
+
+      <div className="section-title">
+        <h2>Agreements</h2>
+        <div className="toolbar" style={{ marginBottom: 0 }}>
+          <input aria-label="Search by counterpart" placeholder="Search counterpart…" value={search} onChange={e => setSearch(e.target.value)} style={{ width: 160 }} />
+          <select aria-label="Filter by role" value={roleFilter} onChange={e => setRoleFilter(e.target.value as RoleFilter)}>
+            <option value="all">All roles</option><option value="franchisor">Franchisor</option><option value="franchisee">Franchisee</option>
+          </select>
+          <select aria-label="Filter by status" value={statusFilter} onChange={e => setStatusFilter(e.target.value as StatusFilter)}>
+            <option value="all">All statuses</option><option value="active">Active</option><option value="terminated">Terminated</option>
+          </select>
+        </div>
+      </div>
       <div className="table-wrap">
         <table className="data">
           <thead><tr><th>Counterpart</th><th>Your role</th><th>Model</th><th className="num">Minimum</th><th>Status</th><th>Compute royalty</th></tr></thead>
           <tbody>
-            {agreements.map(a => (
-              <tr key={a.id}>
-                <td className="cell-muted">{shortId(a.role === 'franchisor' ? a.franchiseeTenantId : a.franchisorTenantId)}</td>
-                <td><span className={`badge ${a.role === 'franchisor' ? 'new' : 'ready'}`}>{a.role}</span></td>
-                <td>{modelLabel(a)}</td>
-                <td className="num">{a.minimumGuaranteedMinor != null ? money(a.minimumGuaranteedMinor) : '—'}</td>
-                <td><span className={`badge ${a.status === 'active' ? 'ready' : 'cancelled'}`}>{a.status}</span></td>
-                <td>
-                  {a.role === 'franchisor' && a.status === 'active' && can('franchise.royalty.compute') && (
-                    <div className="row" style={{ border: 0, gap: 6, flexWrap: 'wrap', justifyContent: 'flex-start' }}>
-                      <input type="date" aria-label="Period start" value={periods[a.id]?.start ?? ''} onChange={e => setPeriod(a.id, 'start', e.target.value)} style={{ flex: '1 1 130px', minWidth: 130 }} />
-                      <input type="date" aria-label="Period end" value={periods[a.id]?.end ?? ''} onChange={e => setPeriod(a.id, 'end', e.target.value)} style={{ flex: '1 1 130px', minWidth: 130 }} />
-                      <button className="ghost" onClick={() => compute(a)}>Compute</button>
-                    </div>
-                  )}
-                </td>
-              </tr>
-            ))}
+            {visibleAgreements.map(a => ([
+                <tr key={a.id}>
+                  <td className="cell-muted">
+                    {a.royaltyModel === 'tiered' ? (
+                      <button type="button" className="ghost" style={{ padding: '2px 8px' }} aria-expanded={!!expanded[a.id]} onClick={() => toggle(a.id)}>
+                        {expanded[a.id] ? '▾' : '▸'} {shortId(counterpart(a))}
+                      </button>
+                    ) : shortId(counterpart(a))}
+                  </td>
+                  <td><span className={`badge ${a.role === 'franchisor' ? 'new' : 'ready'}`}>{a.role}</span></td>
+                  <td>{modelLabel(a)}</td>
+                  <td className="num">{a.minimumGuaranteedMinor != null ? money(a.minimumGuaranteedMinor) : '—'}</td>
+                  <td><span className={`badge ${a.status === 'active' ? 'ready' : 'cancelled'}`}>{a.status}</span></td>
+                  <td>
+                    {a.role === 'franchisor' && a.status === 'active' && can('franchise.royalty.compute') && (
+                      <div className="row" style={{ border: 0, gap: 6, flexWrap: 'wrap', justifyContent: 'flex-start' }}>
+                        <input type="date" aria-label="Period start" value={periods[a.id]?.start ?? ''} onChange={e => setPeriod(a.id, 'start', e.target.value)} style={{ flex: '1 1 130px', minWidth: 130 }} />
+                        <input type="date" aria-label="Period end" value={periods[a.id]?.end ?? ''} onChange={e => setPeriod(a.id, 'end', e.target.value)} style={{ flex: '1 1 130px', minWidth: 130 }} />
+                        <button className="ghost" onClick={() => compute(a)}>Compute</button>
+                      </div>
+                    )}
+                  </td>
+                </tr>,
+                expanded[a.id] && a.royaltyModel === 'tiered' && (
+                  <tr key={`${a.id}-tiers`}>
+                    <td colSpan={6} style={{ background: 'var(--surface-2)' }}>
+                      <div className="muted" style={{ fontSize: 12.5, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '.04em', marginBottom: 6 }}>Rate brackets</div>
+                      {a.tiers.map(t => (
+                        <div className="row" key={t.tierOrder} style={{ border: 0, padding: '4px 0' }}>
+                          <span>{money(t.salesFromMinor)} – {t.salesToMinor != null ? money(t.salesToMinor) : 'and above'}</span>
+                          <strong>{bp(t.rateBp)}</strong>
+                        </div>
+                      ))}
+                    </td>
+                  </tr>
+                ),
+            ]))}
+            {visibleAgreements.length === 0 && agreements.length > 0 && <tr><td colSpan={6} className="cell-muted">No agreements match these filters.</td></tr>}
             {agreements.length === 0 && <tr><td colSpan={6} className="cell-muted">No franchise agreements yet. Ask your platform administrator to set one up.</td></tr>}
           </tbody>
         </table>
@@ -393,7 +452,7 @@ function Franchise() {
         <table className="data">
           <thead><tr><th>Period</th><th>Your role</th><th className="num">Gross sales</th><th className="num">Computed</th><th className="num">Due</th><th>Status</th></tr></thead>
           <tbody>
-            {statements.map(s => (
+            {visibleStatements.map(s => (
               <tr key={s.id}>
                 <td>{s.periodStart} → {s.periodEnd}</td>
                 <td><span className={`badge ${s.role === 'franchisor' ? 'new' : 'ready'}`}>{s.role}</span></td>
@@ -403,6 +462,7 @@ function Franchise() {
                 <td><span className={`badge ${STATEMENT_BADGE[s.status]}`}>{s.status}</span></td>
               </tr>
             ))}
+            {visibleStatements.length === 0 && statements.length > 0 && <tr><td colSpan={6} className="cell-muted">No statements match these filters.</td></tr>}
             {statements.length === 0 && <tr><td colSpan={6} className="cell-muted">No royalty statements computed yet.</td></tr>}
           </tbody>
         </table>
