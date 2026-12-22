@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { withTenant, type Db } from './db.ts';
 import type { Deps } from './restaurant.ts';
@@ -57,6 +58,22 @@ export async function autoPost(pool: Db, tenantId: string, memo: string, source:
   const ctx = { user: { id: by } as F.PgUser, tenantId };
   const r = await postJournal(pool, ctx, { memo, lines: jl, source, sourceKey, date });
   if ('error' in r) throw new Error(`Automatic posting ${sourceKey} rejected: ${r.error}`);
+}
+
+// Moving to a plan with accounts starts the books with what the business has that day: stock, cash in
+// the drawers, and what hotel guests owe or have paid ahead.
+export async function changePlan(db: Db, admin: F.PgUser, tenantId: string, planCode: string) {
+  return withTenant(db, tenantId, async client => {
+    const had = await F.planIncludesModule(client, tenantId, MODULE);
+    const r = await F.setTenantPlan(client, admin, tenantId, planCode);
+    if ('error' in r || had || !(await F.planIncludesModule(client, tenantId, MODULE))) return r;
+    await client.query('UPDATE subscriptions SET books_since = now() WHERE tenant_id = $1', [tenantId]);
+    const lines = await FPG.openingLines(client, tenantId);
+    const equity = lines.reduce((s, [, amount]) => s - amount, 0);
+    await autoPost(client, tenantId, 'Opening balances', 'opening', `opening:${randomUUID()}`, admin.id,
+      [...lines, ['3000', equity] as const].map(([code, amount]) => [code, amount > 0 ? 'dr' : 'cr', Math.abs(amount)]));
+    return r;
+  });
 }
 
 export async function financeRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {

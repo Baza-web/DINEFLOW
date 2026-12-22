@@ -170,8 +170,9 @@ export async function setTenantStatus(pool: pg.Pool, admin: PgUser, tenantId: st
   });
 }
 
-export async function setTenantPlan(pool: pg.Pool, admin: PgUser, tenantId: string, planCode: string) {
-  return withPlatform(pool, async client => {
+// On its own this leaves the books alone; use changePlan (finance.ts), which also opens them.
+export async function setTenantPlan(db: Db, admin: PgUser, tenantId: string, planCode: string) {
+  return withTenant(db, tenantId, async client => {
     const plan = await planByCode(client, planCode);
     if (!plan) return { error: 'unknown_plan' as const };
     await client.query('UPDATE subscriptions SET plan_id = $1 WHERE tenant_id = $2', [plan.id, tenantId]);

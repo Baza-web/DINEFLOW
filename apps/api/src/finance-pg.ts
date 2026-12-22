@@ -14,6 +14,7 @@
 //   row, is rejected by the same trigger. Both behaviours were proven with direct SQL against
 //   a real database before this module was written, not assumed from reading the migration.
 import type pg from 'pg';
+import { cashInDrawers } from './restaurant-pg.ts';
 import { withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 
@@ -283,4 +284,19 @@ export async function balanceSheet(pool: Db, tenantId: string, asOf: string) {
       stockOnHandMinor: Number(stock.rows[0].v),
     };
   });
+}
+
+// What each account is short of the real figure, positive for a debit. Cash is what the drawers hold:
+// the open ones as they stand, the closed ones as last left.
+export async function openingLines(client: pg.PoolClient, tenantId: string): Promise<[code: string, amountMinor: number][]> {
+  const r = (await client.query(
+    `WITH held AS (
+       SELECT '1200' AS code, COALESCE(SUM(value_minor), 0) AS amount FROM stock_balances
+       UNION ALL SELECT CASE WHEN b.status = 'booked' THEN '2300' ELSE '1150' END, SUM(f.amount_minor) FROM folio_entries f JOIN bookings b ON b.id = f.booking_id GROUP BY 1
+     ), ledger AS (
+       SELECT a.code, SUM(l.debit_minor - l.credit_minor) AS net FROM journal_lines l JOIN accounts a ON a.id = l.account_id WHERE a.tenant_id = $1 GROUP BY a.code
+     )
+     SELECT c.code, COALESCE((SELECT SUM(amount) FROM held h WHERE h.code = c.code), 0) - COALESCE(l.net, 0) AS short FROM (VALUES ('1000'), ('1150'), ('1200'), ('2300')) c(code) LEFT JOIN ledger l ON l.code = c.code`, [tenantId])).rows;
+  const cash = await cashInDrawers(client, tenantId);
+  return r.map(x => [x.code, Number(x.short) + (x.code === '1000' ? cash : 0)]);
 }

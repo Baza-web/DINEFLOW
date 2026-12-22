@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type pg from 'pg';
 import { signToken, verifyToken } from './auth.ts';
 import { inventoryRoutes } from './inventory.ts';
-import { financeRoutes } from './finance.ts';
+import { changePlan, financeRoutes } from './finance.ts';
 import { procurementRoutes } from './procurement.ts';
 import { restaurantRoutes } from './restaurant.ts';
 import { reportRoutes } from './reports.ts';
@@ -235,7 +235,7 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
           } else {
             const planCode = str(b.planCode);
             if (!planCode) return send(res, 400, { error: 'unknown_plan' });
-            const r = await F.setTenantPlan(pool, admin, t[1], planCode);
+            const r = await changePlan(pool, admin, t[1], planCode);
             if ('error' in r) return send(res, 400, { error: r.error });
           }
           const full = await F.getTenant(pool, t[1]);

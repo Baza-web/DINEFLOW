@@ -120,6 +120,8 @@ test('deposit, restaurant bill signed to the room, nights and checkout all meet 
   // One dish was wrong: the refund comes off the room bill, not out of the drawer.
   const paid = (await t.call('GET', `/orders/${order.id}`)).body.payments[0];
   assert.equal((await t.call('POST', `/orders/${order.id}/refunds`, { idempotencyKey: key(), paymentId: paid.id, amountMinor: 500, reason: 'cold' })).status, 201);
+  await t.call('POST', `/orders/${order.id}/discount`, { amountMinor: 500, reason: 'cold' });
+  assert.equal((await t.call('POST', `/orders/${order.id}/status`, { status: 'completed' })).status, 200);
   assert.equal((await act(t, b.id, 'charges', { idempotencyKey: key(), description: 'Laundry', amountMinor: 700 })).status, 201);
 
   assert.equal((await act(t, b.id, 'check-out')).body.error, 'leaving_early');
@@ -219,6 +221,136 @@ test('occupancy report counts each sold night once', async () => {
   assert.equal(r.occupancyBp, 7500);
   assert.equal(r.averageRateMinor, 10000);
   assert.equal(r.revenuePerRoomMinor, 7500);
+
+  // One room let twice tonight is one room sold, and a guest who never came is none.
+  const u = await setup('report-day', ['1']);
+  const first = (await book(u, 0, 1)).body;
+  await act(u, first.id, 'check-in');
+  await pay(u, first.id, 10000);
+  assert.equal((await act(u, first.id, 'check-out')).status, 200);
+  assert.equal((await book(u, 0, 1)).status, 201);
+  const tonight = (await u.call('GET', `/hotel/report?from=${u.today}&to=${u.today}`)).body;
+  assert.deepEqual([tonight.sold, tonight.occupancyBp, tonight.revenueMinor], [1, 10000, 20000]);
+  const never = (await book(u, 1, 1)).body;
+  await daysPass(u, never.id, 6);
+  assert.equal((await u.call('GET', `/hotel/report?from=${plus(u.today, -5)}&to=${plus(u.today, -5)}`)).body.sold, 0);
+});
+
+const orderToRoom = async (t: T, bookingId: string, priceMinor: number) => {
+  const item = (await t.call('POST', '/menu/items', { name: `Dish ${key()}`, priceMinor })).body;
+  const order = (await t.call('POST', '/orders', { idempotencyKey: key(), outletId: t.outlet.id, type: 'dine_in', items: [{ itemId: item.id, qty: 1 }] })).body;
+  const p = await t.call('POST', `/orders/${order.id}/payments`, { idempotencyKey: key(), method: 'room', bookingId, amountMinor: priceMinor });
+  assert.equal(p.status, 201);
+  return { id: order.id as string, refund: async (amountMinor: number) => t.call('POST', `/orders/${order.id}/refunds`, { idempotencyKey: key(), paymentId: (await t.call('GET', `/orders/${order.id}`)).body.payments[0].id, amountMinor, reason: 'cold' }) };
+};
+const staff = async (t: T, email: string, permissions: string[]) => {
+  const role = (await t.call('POST', '/roles', { name: email, permissions })).body;
+  await t.call('POST', '/users', { email, password: 'staff-pass-1', roleIds: [role.id] });
+  const token = await login(t.tenantId, email, 'staff-pass-1');
+  return (method: string, path: string, body?: object) => api(token, method, path, body);
+};
+
+test('only money a guest has paid can be paid back, and too much taken off goes back on the bill', async () => {
+  const t = await setup('back');
+  const b = (await book(t, 0, 1)).body;
+  await act(t, b.id, 'check-in');
+  const dinner = await orderToRoom(t, b.id, 3000);
+  await act(t, b.id, 'adjustments', { idempotencyKey: key(), amountMinor: 13000, reason: 'bad stay' });
+  assert.equal((await dinner.refund(3000)).status, 201);
+  const now = (await t.call('GET', `/hotel/bookings/${b.id}`)).body;
+  assert.deepEqual([now.dueMinor, now.refundableMinor], [-3000, 0]);
+  assert.equal((await act(t, b.id, 'refunds', { idempotencyKey: key(), method: 'cash', amountMinor: 1, reason: 'x' })).body.error, 'exceeds_refundable');
+  const out = await act(t, b.id, 'check-out');
+  assert.equal(out.body.status, 'checked_out');
+  assert.equal(out.body.balanceMinor, 0);
+  const bal = await balances(t);
+  assert.deepEqual([bal['1000'], bal['1150'], bal['4300']], [0, 0, -10000]);
+});
+
+test('paying a deposit back, and a dearer room at the old price, need their own permission', async () => {
+  const t = await setup('desk');
+  const suite = (await t.call('POST', '/hotel/room-types', { outletId: t.outlet.id, name: 'Suite', sleeps: 2, rateMinor: 50000 })).body.id;
+  await t.call('POST', '/hotel/rooms', { roomTypeId: suite, numbers: ['901'] });
+  const roomId = (await t.call('GET', '/hotel/setup')).body.rooms.find((r: any) => r.number === '901').id;
+  const desk = await staff(t, 'desk', ['hotel.booking.view', 'hotel.booking.manage', 'hotel.folio.payment']);
+  const b = (await book(t, 1, 1)).body;
+  await pay(t, b.id, 4000, 'card');
+  const refused = await desk('POST', `/hotel/bookings/${b.id}/cancel`, { keepMinor: 0, method: 'cash', reason: 'x' });
+  assert.deepEqual([refused.status, refused.body.error], [403, 'refund_needs_permission']);
+  const upgrade = await desk('POST', `/hotel/bookings/${b.id}/change`, { roomId });
+  assert.deepEqual([upgrade.status, upgrade.body.error], [403, 'price_needs_permission']);
+  assert.equal((await desk('POST', `/hotel/bookings/${b.id}/change`, { roomId, reprice: true })).body.dueMinor, 46000);
+  assert.equal((await desk('POST', `/hotel/bookings/${b.id}/cancel`, { keepMinor: 4000, reason: 'x' })).status, 200);
+  const c = (await book(t, 1, 1)).body;
+  assert.equal((await act(t, c.id, 'change', { roomId })).body.dueMinor, 10000, 'someone who may set prices can give the upgrade away');
+});
+
+test('a guest cannot leave with nights or orders left hanging', async () => {
+  const t = await setup('leave', ['1']);
+  const b = (await book(t, 0, 1)).body;
+  await act(t, b.id, 'check-in');
+  const dinner = await orderToRoom(t, b.id, 3000);
+  await pay(t, b.id, 13000, 'card');
+  assert.equal((await act(t, b.id, 'check-out')).body.error, 'orders_unfinished');
+  await t.call('POST', `/orders/${dinner.id}/status`, { status: 'completed' });
+  await daysPass(t, b.id, 3);
+  assert.equal((await act(t, b.id, 'check-out')).body.error, 'stayed_past_departure');
+  const free = async () => (await t.call('GET', `/hotel/availability?outletId=${t.outlet.id}&arrival=${t.today}&departure=${plus(t.today, 1)}`)).body[0].rooms.length;
+  assert.equal(await free(), 0, 'the guest is still in the room');
+  assert.equal((await act(t, b.id, 'check-out', { leftOnTime: true })).body.status, 'checked_out');
+  assert.equal(await free(), 1);
+});
+
+test('a guest who arrives after midnight can still check in for the night before', async () => {
+  const t = await setup('late');
+  const b = (await book(t, 0, 1)).body;
+  await daysPass(t, b.id, 1);
+  const r = (await act(t, b.id, 'check-in')).body;
+  assert.equal(r.status, 'in_house');
+  assert.equal(r.balanceMinor, 10000);
+  const missed = (await book(t, 0, 1)).body;
+  await daysPass(t, missed.id, 2);
+  assert.equal((await act(t, missed.id, 'check-in')).body.error, 'stay_is_over');
+});
+
+test('one booking that fails does not stop the night audit for the others', async () => {
+  await chargePastNights(pool); // clears what other tests left
+  const [bad, good] = [await setup('audit-bad'), await setup('audit-good')];
+  const [x, y] = [(await book(bad, 0, 2)).body, (await book(good, 0, 2)).body];
+  for (const [t, b] of [[bad, x], [good, y]] as const) { await act(t, b.id, 'check-in'); await daysPass(t, b.id, 1); }
+  await withTenant(pool, bad.tenantId, c => c.query(`UPDATE bookings SET checked_in_by = NULL WHERE id = $1`, [x.id]));
+  await assert.rejects(chargePastNights(pool), /1 of 2 bookings failed/);
+  assert.equal((await good.call('GET', `/hotel/bookings/${y.id}`)).body.balanceMinor, 10000);
+  await withTenant(pool, bad.tenantId, c => c.query(`UPDATE bookings SET checked_in_by = created_by WHERE id = $1`, [x.id]));
+  assert.equal(await chargePastNights(pool), 1);
+});
+
+test('things done at the same moment wait for each other instead of failing', async () => {
+  const t = await setup('busy', ['1', '2', '3', '4']);
+  const soap = (await t.call('POST', '/ingredients', { name: 'Soap', unit: 'each' })).body;
+  await t.call('POST', '/stock/receipts', { idempotencyKey: key(), outletId: t.outlet.id, ingredientId: soap.id, qty: 1000, totalCostMinor: 5000 });
+  await t.call('POST', `/hotel/room-types/${t.typeId}`, { name: 'Deluxe', sleeps: 2, rateMinor: 10000, supplies: [{ ingredientId: soap.id, qty: 1 }] });
+  const rooms = (await t.call('GET', '/hotel/setup')).body.rooms;
+  const answered = (what: string, rs: { status: number; body: any }[], allowed: string[] = []) => { for (const r of rs) assert.ok(r.status < 300 || allowed.includes(r.body.error), `${what}: ${r.status} ${JSON.stringify(r.body)}`); };
+
+  for (let i = 0; i < 15; i++) {
+    const b = (await book(t, 30 + i * 3, 1)).body;
+    answered('change and book', await Promise.all([act(t, b.id, 'change', { departure: plus(t.today, 32 + i * 3) }), book(t, 30 + i * 3, 1)]));
+
+    const stay = (await book(t, 0, 1)).body;
+    answered('check in', [await act(t, stay.id, 'check-in')]);
+    const other = rooms.find((r: any) => r.id !== stay.roomId).id;
+    answered('move and charge', await Promise.all([act(t, stay.id, 'change', { roomId: other }), act(t, stay.id, 'charges', { idempotencyKey: key(), description: 'Laundry', amountMinor: 500 })]));
+    answered('pay', [await pay(t, stay.id, 10500, 'card')]);
+    answered('check out and clean', await Promise.all([act(t, stay.id, 'check-out'), t.call('POST', `/hotel/rooms/${other}/housekeeping`, { status: 'dirty' }).then(() => t.call('POST', `/hotel/rooms/${other}/housekeeping`, { status: 'clean' }))]));
+    for (const r of rooms) await t.call('POST', `/hotel/rooms/${r.id}/housekeeping`, { status: 'clean' });
+
+    const shift = (await t.call('POST', '/shifts', { outletId: t.outlet.id, openingFloatMinor: 0, note: 'x' })).body;
+    const gone = (await book(t, 200, 1)).body;
+    await pay(t, gone.id, 2000);
+    answered('cancel and close the drawer', await Promise.all([act(t, gone.id, 'cancel', { keepMinor: 500, method: 'cash', reason: 'x' }), t.call('POST', `/shifts/${shift.id}/close`, { countedMinor: 2000, bankedMinor: 2000, note: 'x' })]));
+  }
+  await balances(t);
 });
 
 test('hotel data and actions stay inside the plan, the role and the tenant', async () => {

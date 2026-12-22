@@ -25,7 +25,7 @@ Run one instance. The sign-in limit is kept in memory, so each extra instance wo
 ## 2. Web app on Vercel
 1. Vercel → New Project → import this repo, **Root Directory** `apps/web`.
 2. Environment variable: `VITE_API_URL=https://erpdineflow.baza-boutique.com`.
-   Optional: `SITE_CONTACT_EMAIL` shows an "Ask for a demo" button on the website pages. The address becomes public.
+   Optional: `SITE_CONTACT_EMAIL` shows an "Ask for a demo" button on the website pages. The address becomes public. `SITE_URL` (for example `https://dineflow.baza-boutique.com`) adds link previews for social media and search engines.
 3. Domains → add `dineflow.baza-boutique.com` and create the DNS record Vercel shows.
 4. `CORS_ORIGIN` on the API must be exactly `https://dineflow.baza-boutique.com`.
 

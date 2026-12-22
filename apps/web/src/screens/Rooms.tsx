@@ -2,7 +2,7 @@ import { Fragment, useEffect, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { BedDouble, ChevronLeft, ChevronRight, Plus, Printer, Sparkles, Trash2 } from 'lucide-react';
 import { api, can, getSession, hasModule, post } from '../lib/api';
-import { addDays, count, dateTime, day, money, moneyInput, parseMoney, parseWhole, percent, plural } from '../lib/format';
+import { addDays, count, dateTime, day, errorText, money, moneyInput, parseMoney, parseWhole, percent, plural } from '../lib/format';
 import { chooseOutlet, go, goBackTo, useLoad, useOnceKey, useOutlets } from '../lib/hooks';
 import type { Booking, FreeType, HotelSetup, Ingredient, Occupancy, Room, RoomType } from '../lib/types';
 import { DailySales } from '../ui/charts';
@@ -13,6 +13,9 @@ const STATUS: Record<Booking['status'], [string, 'warn' | 'info' | 'ok' | 'neutr
 const METHODS: ['cash' | 'card' | 'bank', string][] = [['cash', 'Cash'], ['card', 'Card'], ['bank', 'Bank transfer']];
 const short = (iso: string) => day(iso, { day: 'numeric', month: 'short' });
 const written = (text: string) => text.replace(/\d{4}-\d\d-\d\d/, short);
+// What the guest still owes, or below zero what can really be paid back to them.
+const leftOf = (b: Booking) => (b.dueMinor < 0 ? 0 - b.refundableMinor : b.dueMinor);
+const lastMethod = (b: Booking) => b.entries.filter(e => e.kind === 'payment').at(-1)?.method ?? 'cash';
 const nightsOf = (b: Booking) => plural(b.nights.length, 'night');
 interface Start { roomId?: string; arrival?: string }
 
@@ -48,7 +51,7 @@ export function Rooms({ parts }: { parts: string[] }) {
       <Tabs base="rooms" current={tab} items={tabs} />
       {error && <Notice>{error}</Notice>}
       {!s.rooms.length && tab !== 'prices' ? <Empty icon={BedDouble} title="No room numbers yet" action={manage && <a className="button" href="#/rooms/prices">Add room numbers</a>}>Each room needs a number before it can be booked.</Empty> : <>
-        {tab === 'today' && <Today key={version} hotel={hotel} s={s} open={open} />}
+        {tab === 'today' && <Today version={version} hotel={hotel} s={s} open={open} />}
         {tab === 'calendar' && <Calendar version={version} hotel={hotel} s={s} open={open} onBook={book ? setBooking : undefined} />}
         {tab === 'cleaning' && <Cleaning s={s} onChange={refresh} />}
         {tab === 'prices' && <Prices hotel={hotel} s={s} onChange={refresh} />}
@@ -61,10 +64,10 @@ export function Rooms({ parts }: { parts: string[] }) {
 }
 
 // ---------- Today ----------
-function Today({ hotel, s, open }: { hotel: string; s: HotelSetup; open: (id: string) => void }) {
+function Today({ hotel, s, version, open }: { hotel: string; s: HotelSetup; version: number; open: (id: string) => void }) {
   const [search, setSearch] = useState('');
   const q = search.trim();
-  const { data, error, reload } = useLoad(() => api<Booking[]>('GET', `/hotel/bookings?outletId=${hotel}&${q ? `q=${encodeURIComponent(q)}` : `from=${s.today}&to=${s.today}`}`), [hotel, s.today, q], 15_000);
+  const { data, error, reload } = useLoad(() => api<Booking[]>('GET', `/hotel/bookings?outletId=${hotel}&${q ? `q=${encodeURIComponent(q)}` : `from=${s.today}&to=${s.today}`}`), [hotel, s.today, q, version], 15_000);
   const live = (data ?? []).filter(b => b.status === 'booked' || b.status === 'in_house');
   const missed = live.filter(b => b.status === 'booked' && b.arrival < s.today), arriving = live.filter(b => b.status === 'booked' && b.arrival === s.today), staying = live.filter(b => b.status === 'in_house' && b.departure > s.today), leaving = live.filter(b => b.status === 'in_house' && b.departure <= s.today);
   const room = (b: Booking) => s.rooms.find(r => r.id === b.roomId);
@@ -73,7 +76,7 @@ function Today({ hotel, s, open }: { hotel: string; s: HotelSetup; open: (id: st
       {rows.length === 0 ? <p className="muted">{none}</p> : <Table caption={title} rows={rows} rowKey={b => b.id} onOpen={b => open(b.id)} cols={[
         { head: 'Guest', cell: b => b.guest.name }, { head: 'Room', cell: b => b.roomNumber }, { head: 'Stay', cell: when },
         { head: 'Room state', cell: b => (b.status === 'booked' ? room(b)?.occupied ? <Badge tone="bad">Last guest still in</Badge> : room(b)?.housekeeping === 'clean' ? <Badge tone="ok">Ready</Badge> : <Badge tone="warn">Needs cleaning</Badge> : <Badge tone={STATUS[b.status][1]}>{STATUS[b.status][0]}</Badge>) },
-        { head: 'Left to pay', num: true, cell: b => money(b.dueMinor) },
+        { head: 'Left to pay', num: true, cell: b => money(leftOf(b)) },
       ]} />}
     </section>
   );
@@ -84,7 +87,7 @@ function Today({ hotel, s, open }: { hotel: string; s: HotelSetup; open: (id: st
     {!data ? <Loading error={error} retry={reload} /> : q ? (data.length === 0 ? <Empty icon={BedDouble} title="No matching bookings" /> : (
       <Table caption="Bookings found" rows={data} rowKey={b => b.id} onOpen={b => open(b.id)} cols={[
         { head: 'Booking', cell: b => `#${b.number}` }, { head: 'Guest', cell: b => b.guest.name }, { head: 'Room', cell: b => b.roomNumber }, { head: 'Stay', cell: b => `${short(b.arrival)} to ${short(b.departure)}` },
-        { head: 'Status', cell: b => <Badge tone={STATUS[b.status][1]}>{STATUS[b.status][0]}</Badge> }, { head: 'Left to pay', num: true, cell: b => money(b.dueMinor) }]} />
+        { head: 'Status', cell: b => <Badge tone={STATUS[b.status][1]}>{STATUS[b.status][0]}</Badge> }, { head: 'Left to pay', num: true, cell: b => money(leftOf(b)) }]} />
     )) : <>
       {error && <Notice>{error}</Notice>}
       {missed.length > 0 && list('Should have arrived', missed, '', b => `${nightsOf(b)} from ${short(b.arrival)}`)}
@@ -275,14 +278,19 @@ function NewBooking({ hotel, s, start, onClose, onDone }: { hotel: string; s: Ho
   const [people, setPeople] = useState('2');
   const [typeId, setType] = useState(s.rooms.find(r => r.id === start.roomId)?.roomTypeId ?? '');
   const [roomId, setRoom] = useState(start.roomId ?? '');
+  const [taken, setTaken] = useState(''); // the number of a chosen room that is not free on the new dates
   const [guest, setGuest] = useState(NEW_GUEST);
   const [rate, setRate] = useState('');
   const [source, setSource] = useState('direct');
   const [note, setNote] = useState('');
   const ok = !!arrival && !!departure && departure > arrival;
-  const { data: free, error } = useLoad(() => (ok ? api<FreeType[]>('GET', `/hotel/availability?outletId=${hotel}&arrival=${arrival}&departure=${departure}`) : Promise.resolve([])), [arrival, departure]);
+  const { data: free, error, reload } = useLoad(() => (ok ? api<FreeType[]>('GET', `/hotel/availability?outletId=${hotel}&arrival=${arrival}&departure=${departure}`) : Promise.resolve([])), [arrival, departure]);
   const n = parseWhole(people) ?? 0;
   const type = free?.find(t => t.roomTypeId === typeId);
+  useEffect(() => {
+    if (!ok || !roomId || !type || type.rooms.some(r => r.id === roomId)) return;
+    setTaken(s.rooms.find(r => r.id === roomId)?.number ?? ''); setRoom('');
+  }, [free]);
   const nights = type?.nights.length ?? 0;
   const own = rate.trim() ? parseMoney(rate) : undefined;
   const body = { outletId: hotel, roomTypeId: typeId, roomId: roomId || undefined, arrival, departure, guestsCount: n, note: note.trim() || undefined, source, rateMinor: own };
@@ -291,7 +299,7 @@ function NewBooking({ hotel, s, start, onClose, onDone }: { hotel: string; s: Ho
     <FormDialog title="New booking" submit="Book" onClose={onClose} onSubmit={async () => {
       check(ok, 'Choose a leaving date after the arrival date.'); check(n > 0, 'Enter how many people are coming.'); check(typeId, 'Choose a room.');
       check(!rate.trim() || own !== undefined, 'Enter the special price as an amount.');
-      const b = await post<Booking>('/hotel/bookings', { ...body, guest: guestBody(guest), idempotencyKey: once.key() });
+      const b = await post<Booking>('/hotel/bookings', { ...body, guest: guestBody(guest), idempotencyKey: once.key() }).catch(async e => { await reload(); throw e; });
       once.done(); toast(`Booking #${b.number}, room ${b.roomNumber}`); await onDone(b);
       return 'handled';
     }}>
@@ -303,9 +311,9 @@ function NewBooking({ hotel, s, start, onClose, onDone }: { hotel: string; s: Ho
       {error && <Notice>{error}</Notice>}
       <fieldset><legend>Room</legend><div className="choices">{free?.map(t => {
         const full = t.rooms.length === 0, small = n > t.sleeps;
-        return <label key={t.roomTypeId} className={full || small ? 'choice off' : 'choice'}><input type="radio" name="type" checked={typeId === t.roomTypeId} disabled={full || small} onChange={() => { setType(t.roomTypeId); setRoom(''); }} /><span><strong>{t.name}</strong><small>{full ? 'Fully booked on these dates' : small ? `Sleeps ${t.sleeps}` : `Sleeps ${t.sleeps} · ${t.rooms.length} free`}</small></span><b>{money(t.totalMinor)}</b></label>;
+        return <label key={t.roomTypeId} className={full || small ? 'choice off' : 'choice'}><input type="radio" name="type" checked={typeId === t.roomTypeId} disabled={full || small} onChange={() => { setType(t.roomTypeId); setRoom(''); setTaken(''); }} /><span><strong>{t.name}</strong><small>{full ? 'Fully booked on these dates' : small ? `Sleeps ${t.sleeps}` : `Sleeps ${t.sleeps} · ${t.rooms.length} free`}</small></span><b>{money(t.totalMinor)}</b></label>;
       })}</div></fieldset>
-      {type && type.rooms.length > 0 && <Field label="Room number"><select value={roomId} onChange={e => setRoom(e.target.value)}><option value="">Any free room</option>{type.rooms.map(r => <option key={r.id} value={r.id}>{r.number}</option>)}</select></Field>}
+      {type && type.rooms.length > 0 && <Field label="Room number" hint={taken && `Room ${taken} is taken on some of these nights`}><select value={roomId} onChange={e => { setRoom(e.target.value); setTaken(''); }}><option value="">Any free room</option>{type.rooms.map(r => <option key={r.id} value={r.id}>{r.number}</option>)}</select></Field>}
       <GuestFields value={guest} onChange={setGuest} email />
       <div className="pair">
         <Field label="Booked through"><select value={source} onChange={e => setSource(e.target.value)}>{[['direct', 'Direct'], ['phone', 'Phone'], ['walk-in', 'Walk-in'], ['agent', 'Travel agent'], ['online', 'Online travel site'], ['company', 'Company']].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></Field>
@@ -318,7 +326,7 @@ function NewBooking({ hotel, s, start, onClose, onDone }: { hotel: string; s: Ho
 }
 
 // ---------- One booking ----------
-type Sub = 'pay' | 'settle' | 'charge' | 'off' | 'back' | 'change' | 'early' | 'cancel' | 'no-show' | null;
+type Sub = 'pay' | 'settle' | 'charge' | 'off' | 'back' | 'change' | 'early' | 'late' | 'cancel' | 'no-show' | null;
 function BookingPanel({ id, s, onClose, onChange }: { id: string; s: HotelSetup; onClose: () => void; onChange: () => Promise<void> }) {
   const { data: b, error, reload } = useLoad(() => api<Booking>('GET', `/hotel/bookings/${id}`), [id], 15_000);
   const { busy, act } = useAct();
@@ -326,17 +334,24 @@ function BookingPanel({ id, s, onClose, onChange }: { id: string; s: HotelSetup;
   const [sub, setSub] = useState<Sub>(null);
   const refresh = async () => { await Promise.all([reload(), onChange()]); };
   if (!b) return <Dialog side title="Booking" onClose={onClose}><div className="form-body"><Loading error={error} retry={reload} /></div></Dialog>;
-  const step = (what: string, done: string) => act(async () => { try { await post(`/hotel/bookings/${id}/${what}`); } finally { await refresh(); } }, done);
+  const step = (what: string, done: string, body?: object) => act(async () => { try { await post(`/hotel/bookings/${id}/${what}`, body); } finally { await refresh(); } }, done);
   const manage = can('hotel.booking.manage'), pay = can('hotel.folio.payment'), adjust = can('hotel.folio.adjust');
   const inHouse = b.status === 'in_house', booked = b.status === 'booked', early = inHouse && s.today < b.departure && !(s.today === b.arrival && b.nights.length === 1);
   const toCome = b.nights.filter(n => !n.charged);
   const live = booked || inHouse;
   const close = () => setSub(null);
+  const left = leftOf(b), paid = 0 - b.entries.reduce((sum, e) => (e.kind === 'payment' || e.kind === 'refund' ? sum + e.amountMinor : sum), 0);
+  const late = inHouse && s.today > b.departure;
+  const leavesOn = s.today > b.arrival ? s.today : addDays(b.arrival, 1);
+  // Nights not used come off the bill, and what was paid for them goes back.
+  const backIfEarly = Math.max(0, Math.min(paid, b.nights.reduce((sum, n) => (n.night >= leavesOn ? sum + n.rateMinor : sum), 0) - b.dueMinor));
+  const stuck = !inHouse || early ? '' : left > 0 && !pay ? `${money(left)} has to be paid first. Ask someone who takes payments.` : left < 0 && !adjust ? `${money(-left)} has to be paid back first. Ask a manager to do it.` : '';
+  const leave = () => (left > 0 ? setSub('settle') : left < 0 ? setSub('back') : (setSub(null), void step('check-out', `${b.guest.name} checked out`, { leftOnTime: late })));
   return (
     <Dialog side title={`Room ${b.roomNumber}, ${b.guest.name}`} onClose={onClose}>
       <div className="form-body">
         {error && <Notice>{error}</Notice>}
-        <p className="badges"><Badge tone={STATUS[b.status][1]}>{STATUS[b.status][0]}</Badge>{live && b.dueMinor === 0 && <Badge tone="ok">Paid</Badge>}</p>
+        <p className="badges"><Badge tone={STATUS[b.status][1]}>{STATUS[b.status][0]}</Badge>{live && left === 0 && <Badge tone="ok">Paid</Badge>}</p>
         <dl className="facts"><dt>Stay</dt><dd>{day(b.arrival, { weekday: 'short', day: 'numeric', month: 'short' })} to {day(b.departure, { weekday: 'short', day: 'numeric', month: 'short' })}, {nightsOf(b)}</dd><dt>Room</dt><dd>{b.roomTypeName}, {plural(b.guestsCount, 'person', 'people')}</dd>
           {(b.guest.phone || b.guest.email) && <><dt>Contact</dt><dd>{b.guest.phone && <a href={`tel:${b.guest.phone}`}>{b.guest.phone}</a>}{b.guest.phone && b.guest.email && <br />}{b.guest.email && <a href={`mailto:${b.guest.email}`}>{b.guest.email}</a>}</dd></>}<dt>Booking</dt><dd>#{b.number}, {b.source}</dd></dl>
         {b.note && <Notice tone="info">{b.note}</Notice>}
@@ -347,28 +362,34 @@ function BookingPanel({ id, s, onClose, onChange }: { id: string; s: HotelSetup;
             {live && toCome.length > 0 && <li className="muted"><div><span>{plural(toCome.length, b.entries.some(e => e.kind === 'night') ? 'more night' : 'night')}</span><small>Added to the bill after each night</small></div><strong>{money(b.toComeMinor)}</strong></li>}
             {!live && !b.entries.length && <li className="muted">Nothing was charged.</li>}
           </ul>
-          <dl className="totals"><dt className="big">{b.dueMinor < 0 ? 'To give back' : live ? 'Left to pay for the stay' : 'Left to pay'}</dt><dd className="big">{money(Math.abs(b.dueMinor))}</dd></dl>
+          <dl className="totals"><dt>Total</dt><dd>{money(left + paid)}</dd><dt>Paid</dt><dd>{money(paid)}</dd><dt className="big">{left < 0 ? 'To give back' : live ? 'Left to pay for the stay' : 'Left to pay'}</dt><dd className="big">{money(Math.abs(left))}</dd></dl>
         </section>
       </div>
       <footer className="stack">
-        {booked && manage && s.today >= b.arrival && s.today < b.departure && <button className="big" disabled={busy} onClick={() => step('check-in', `${b.guest.name} checked in to room ${b.roomNumber}`)}>Check in</button>}
-        {inHouse && manage && <button className="big" disabled={busy} onClick={() => (early ? setSub('early') : b.dueMinor > 0 && pay ? setSub('settle') : b.dueMinor < 0 && adjust ? setSub('back') : step('check-out', `${b.guest.name} checked out`))}>{early ? 'Leaving early' : b.dueMinor > 0 && pay ? 'Take payment and check out' : 'Check out'}</button>}
+        {booked && manage && s.today >= b.arrival && s.today <= b.departure && <button className="big" disabled={busy} onClick={() => step('check-in', `${b.guest.name} checked in to room ${b.roomNumber}`)}>Check in</button>}
+        {manage && stuck && <Notice>{stuck}</Notice>}
+        {inHouse && manage && <button className="big" disabled={busy || !!stuck} onClick={() => (early ? setSub('early') : late ? setSub('late') : leave())}>{early ? 'Leaving early' : left > 0 && pay ? 'Take payment and check out' : left < 0 && adjust ? 'Pay back before checkout' : 'Check out'}</button>}
         <div className="row-buttons">
-          {live && b.dueMinor > 0 && pay && <button className="ghost" onClick={() => setSub('pay')}>{booked ? 'Take a deposit' : 'Take payment'}</button>}
+          {live && left > 0 && pay && <button className="ghost" onClick={() => setSub('pay')}>{booked ? 'Take a deposit' : 'Take payment'}</button>}
           {inHouse && can('hotel.folio.charge') && <button className="ghost" onClick={() => setSub('charge')}>Add a charge</button>}
           {live && manage && <button className="ghost" onClick={() => setSub('change')}>Change stay</button>}
           {inHouse && adjust && b.dueMinor > 0 && <button className="ghost" onClick={() => setSub('off')}>Take something off</button>}
-          {adjust && ((live && b.dueMinor < 0) || b.status === 'checked_out') && <button className="ghost" onClick={() => setSub('back')}>Pay back</button>}
+          {adjust && b.refundableMinor > 0 && <button className="ghost" onClick={() => setSub('back')}>Pay back</button>}
           <button className="ghost" onClick={() => window.print()}><Printer aria-hidden /> Print bill</button>
           {booked && manage && s.today >= b.arrival && <button className="ghost bad" onClick={() => setSub('no-show')}>Did not arrive</button>}
           {booked && manage && <button className="ghost bad" onClick={() => setSub('cancel')}>Cancel booking</button>}
         </div>
       </footer>
-      {(sub === 'pay' || sub === 'settle' || sub === 'back') && <MoneyDialog b={b} kind={sub} onClose={close} onDone={refresh} />}
+      {(sub === 'pay' || sub === 'settle' || sub === 'back') && <MoneyDialog b={b} kind={sub} late={late} onClose={close} onDone={refresh} />}
       {(sub === 'charge' || sub === 'off') && <LineDialog b={b} kind={sub} onClose={close} onDone={refresh} />}
       {sub === 'change' && <ChangeDialog b={b} s={s} onClose={close} onDone={refresh} />}
-      {sub === 'early' && <FormDialog title="Leaving early?" submit="Shorten the stay" onClose={close} onSubmit={async () => { await post(`/hotel/bookings/${id}/change`, { departure: s.today > b.arrival ? s.today : addDays(b.arrival, 1) }); await refresh(); toast('Stay shortened. Check the bill, then check out'); }}>
+      {sub === 'early' && <FormDialog title="Leaving early?" submit="Shorten the stay" onClose={close} onSubmit={async () => { await post(`/hotel/bookings/${id}/change`, { departure: leavesOn }); await refresh(); toast('Stay shortened. Check the bill, then check out'); }}>
         <p>{b.guest.name} is booked until {day(b.departure)}. Shortening the stay takes the nights they do not use off the bill. To charge for them anyway, add a charge afterwards.</p>
+        {backIfEarly > 0 && <p>{money(backIfEarly)} then has to be paid back before checkout.{!adjust && ' Only a manager can do that.'}</p>}
+      </FormDialog>}
+      {sub === 'late' && <FormDialog title="Did they leave on time?" submit="Yes, on time" onClose={close} onSubmit={async () => { leave(); return 'handled'; }}>
+        <p>{b.guest.name} was due to leave on {day(b.departure)}. If they stayed longer, change the leaving date so the extra nights are charged.</p>
+        <button type="button" className="ghost" onClick={() => setSub('change')}>No, they stayed longer</button>
       </FormDialog>}
       {(sub === 'cancel' || sub === 'no-show') && <CloseDialog b={b} kind={sub} onClose={close} onDone={refresh} />}
       <Bill b={b} hotel={nameOf(b.outletId)} />
@@ -376,32 +397,41 @@ function BookingPanel({ id, s, onClose, onChange }: { id: string; s: HotelSetup;
   );
 }
 
-function MoneyDialog({ b, kind, onClose, onDone }: { b: Booking; kind: 'pay' | 'settle' | 'back'; onClose: () => void; onDone: () => Promise<void> }) {
+function MoneyDialog({ b, kind, late, onClose, onDone }: { b: Booking; kind: 'pay' | 'settle' | 'back'; late: boolean; onClose: () => void; onDone: () => Promise<void> }) {
   const back = kind === 'back';
-  const over = back && b.status !== 'checked_out' ? -b.dueMinor : undefined;
-  const [amount, setAmount] = useState(back ? (over ? moneyInput(over) : '') : kind === 'pay' && b.status === 'booked' ? '' : moneyInput(b.dueMinor));
-  const [method, setMethod] = useState<'cash' | 'card' | 'bank'>('cash');
+  const [amount, setAmount] = useState(back ? (b.status === 'checked_out' ? '' : moneyInput(b.refundableMinor)) : kind === 'pay' && b.status === 'booked' ? '' : moneyInput(b.dueMinor));
+  const [method, setMethod] = useState(back ? lastMethod(b) : 'cash');
   const [reason, setReason] = useState('');
   const once = useOnceKey(JSON.stringify([b.id, kind, amount, method, reason, b.entries.length]));
   return (
     <FormDialog title={back ? 'Pay back the guest' : kind === 'settle' ? 'Settle the bill' : b.status === 'booked' ? 'Take a deposit' : 'Take payment'} submit={back ? 'Pay back' : kind === 'settle' ? 'Paid, check out' : 'Record payment'} danger={back} onClose={onClose} onSubmit={async () => {
       const amountMinor = check(parseMoney(amount) || undefined, 'Enter an amount.');
+      check(!back || amountMinor <= b.refundableMinor, `Only ${money(b.refundableMinor)} can be paid back.`);
       check(back || amountMinor <= b.dueMinor, `Only ${money(b.dueMinor)} is left to pay.`);
       check(kind !== 'settle' || amountMinor === b.dueMinor, `The whole ${money(b.dueMinor)} has to be paid before checkout. For part of it, use “Take payment”.`);
       try {
         await post(`/hotel/bookings/${b.id}/${back ? 'refunds' : 'payments'}`, { idempotencyKey: once.key(), amountMinor, method, ...(back && { reason: check(reason.trim(), 'Say why, so it can be checked later.') }) });
-        if (kind === 'settle') await post(`/hotel/bookings/${b.id}/check-out`);
         once.done();
+      } finally { if (kind !== 'settle') await onDone(); }
+      // The money is recorded by now, so a checkout that fails must not look like a payment that failed.
+      if (kind === 'settle') try { await post(`/hotel/bookings/${b.id}/check-out`, { leftOnTime: late }); } catch (e) {
+        const now = await api<Booking>('GET', `/hotel/bookings/${b.id}`).catch(() => undefined);
+        if (!now || now.dueMinor <= 0) { onClose(); toast(`${money(amountMinor)} is recorded, but they are not checked out. ${errorText(e)}`, true, 9000); return 'handled'; }
+        setAmount(moneyInput(now.dueMinor));
+        throw new Error(`${money(amountMinor)} is recorded. ${money(now.dueMinor)} was added to the bill since. Take that too, then check out.`);
       } finally { await onDone(); }
       toast(back ? `${money(amountMinor)} paid back` : kind === 'settle' ? `${b.guest.name} checked out` : `${money(amountMinor)} recorded`);
     }}>
       {!back && <p className="amount-due"><span>Left to pay</span><strong>{money(b.dueMinor)}</strong></p>}
-      <Segmented label="Payment method" value={method} options={METHODS} onChange={setMethod} />
+      <Method label={back ? 'Pay back by' : 'Paid by'} value={method} onChange={setMethod} back={back} />
       <Field label="Amount"><input data-autofocus inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
       {back && <Field label="Reason"><input value={reason} maxLength={200} onChange={e => setReason(e.target.value)} placeholder="e.g. shorter stay" /></Field>}
-      {method !== 'cash' && <p className="muted">This records the {back ? 'refund' : 'payment'}. {back ? 'Send the money on your card terminal or bank.' : 'Check the money has arrived first.'}</p>}
     </FormDialog>
   );
+}
+function Method({ label, value, onChange, back }: { label: string; value: 'cash' | 'card' | 'bank'; onChange: (m: 'cash' | 'card' | 'bank') => void; back: boolean }) {
+  return <div className="field"><span>{label}</span><Segmented label={label} value={value} options={METHODS} onChange={onChange} />
+    {(value !== 'cash' || back) && <small>{value === 'cash' ? 'Taken out of the cash drawer.' : back ? 'This only records it. Send the money on your card terminal or from your bank.' : 'This only records it. Check the money has arrived first.'}</small>}</div>;
 }
 
 function LineDialog({ b, kind, onClose, onDone }: { b: Booking; kind: 'charge' | 'off'; onClose: () => void; onDone: () => Promise<void> }) {
@@ -427,30 +457,45 @@ function ChangeDialog({ b, s, onClose, onDone }: { b: Booking; s: HotelSetup; on
   const [departure, setDeparture] = useState(b.departure);
   const [roomId, setRoom] = useState(b.roomId);
   const [reprice, setReprice] = useState(false);
+  const [taken, setTaken] = useState('');
   const ok = !!arrival && departure > arrival;
-  const { data: free } = useLoad(() => (ok ? api<FreeType[]>('GET', `/hotel/availability?outletId=${b.outletId}&arrival=${b.status === 'in_house' ? s.today : arrival}&departure=${departure > s.today ? departure : addDays(s.today, 1)}`) : Promise.resolve([])), [arrival, departure]);
+  const mayPrice = can('hotel.rate.override');
+  const { data: free, reload } = useLoad(() => (ok ? api<FreeType[]>('GET', `/hotel/availability?outletId=${b.outletId}&arrival=${b.status === 'in_house' ? s.today : arrival}&departure=${departure > s.today ? departure : addDays(s.today, 1)}`) : Promise.resolve([])), [arrival, departure]);
   const typeOf = (id: string) => s.rooms.find(r => r.id === id)?.roomTypeId;
   useEffect(() => { setReprice(typeOf(roomId) !== b.roomTypeId); }, [roomId]);
+  useEffect(() => {
+    if (!free || roomId === b.roomId || free.some(t => t.rooms.some(r => r.id === roomId))) return;
+    setTaken(s.rooms.find(r => r.id === roomId)?.number ?? ''); setRoom(b.roomId);
+  }, [free]);
+  // Nights already charged keep their price. Undefined while a price is not known.
+  const prices = new Map(free?.find(t => t.roomTypeId === typeOf(roomId))?.nights.map(n => [n.night, n.rateMinor]));
+  let price: number | undefined = 0;
+  for (let d = arrival; ok && price !== undefined && d < departure; d = addDays(d, 1)) {
+    const was = b.nights.find(n => n.night === d), rate = was && (was.charged || !reprice) ? was.rateMinor : prices.get(d);
+    price = rate === undefined ? undefined : price + rate;
+  }
+  const change = price === undefined ? undefined : price - b.nights.reduce((sum, n) => sum + n.rateMinor, 0);
   return (
     <FormDialog title="Change stay" submit="Save changes" onClose={onClose} disabled={!ok || (arrival === b.arrival && departure === b.departure && roomId === b.roomId)} onSubmit={async () => {
       const was = b.dueMinor;
-      const now = await post<Booking>(`/hotel/bookings/${b.id}/change`, { arrival, departure, roomId, reprice });
+      const now = await post<Booking>(`/hotel/bookings/${b.id}/change`, { arrival, departure, roomId, reprice }).catch(async e => { await reload(); throw e; });
       await onDone();
       toast(now.dueMinor === was ? 'Stay changed. The price is the same' : `Stay changed. ${money(Math.abs(now.dueMinor - was))} ${now.dueMinor > was ? 'more' : 'less'} to pay`, false, 6000);
     }}>
       <div className="pair"><Field label="Arrives"><input type="date" value={arrival} min={s.today} disabled={b.status === 'in_house'} onChange={e => setArrival(e.target.value)} /></Field><Field label="Leaves"><input data-autofocus type="date" value={departure} min={addDays(arrival || s.today, 1)} onChange={e => setDeparture(e.target.value)} /></Field></div>
-      <Field label="Room"><select value={roomId} onChange={e => setRoom(e.target.value)}><option value={b.roomId}>{b.roomNumber}, {b.roomTypeName} (now)</option>{free?.map(t => <optgroup key={t.roomTypeId} label={t.name}>{t.rooms.filter(r => r.id !== b.roomId).map(r => <option key={r.id} value={r.id}>{r.number}{!r.clean && ' (needs cleaning)'}</option>)}</optgroup>)}</select></Field>
-      {typeOf(roomId) !== b.roomTypeId && <label className="check"><input type="checkbox" checked={reprice} onChange={e => setReprice(e.target.checked)} /> <span>Charge the new room's price. Leave off for a free upgrade.</span></label>}
+      <Field label="Room" hint={taken && `Room ${taken} is taken on some of these nights`}><select value={roomId} onChange={e => { setRoom(e.target.value); setTaken(''); }}><option value={b.roomId}>{b.roomNumber}, {b.roomTypeName} (now)</option>{free?.filter(t => t.rooms.length > 0).map(t => <optgroup key={t.roomTypeId} label={t.name}>{t.rooms.filter(r => r.id !== b.roomId).map(r => <option key={r.id} value={r.id}>{r.number}{!r.clean && ' (needs cleaning)'}</option>)}</optgroup>)}</select></Field>
+      {typeOf(roomId) !== b.roomTypeId && mayPrice && <label className="check"><input type="checkbox" checked={reprice} onChange={e => setReprice(e.target.checked)} /> <span>Charge the new room's price. Turn this off to keep the old price.</span></label>}
+      {change !== undefined && <p className="amount-due"><span>{change === 0 ? 'The price stays the same' : change > 0 ? 'More to pay' : 'Less to pay'}</span>{change !== 0 && <strong>{money(Math.abs(change))}</strong>}</p>}
       {b.status === 'in_house' && roomId !== b.roomId && <p className="muted">Room {b.roomNumber} will be marked for cleaning.</p>}
     </FormDialog>
   );
 }
 
 function CloseDialog({ b, kind, onClose, onDone }: { b: Booking; kind: 'cancel' | 'no-show'; onClose: () => void; onDone: () => Promise<void> }) {
-  const paid = -b.balanceMinor;
+  const paid = 0 - b.balanceMinor, mayPayBack = can('hotel.folio.adjust');
   const [reason, setReason] = useState('');
-  const [keep, setKeep] = useState(moneyInput(kind === 'no-show' ? paid : 0));
-  const [method, setMethod] = useState<'cash' | 'card' | 'bank'>('cash');
+  const [keep, setKeep] = useState(moneyInput(kind === 'no-show' || !mayPayBack ? paid : 0));
+  const [method, setMethod] = useState(lastMethod(b));
   const back = paid - (parseMoney(keep) ?? 0);
   return (
     <FormDialog danger title={kind === 'cancel' ? `Cancel booking #${b.number}?` : 'Guest did not arrive?'} submit={kind === 'cancel' ? 'Cancel booking' : 'Close booking'} dismiss="Keep booking" onClose={onClose} onSubmit={async () => {
@@ -461,13 +506,15 @@ function CloseDialog({ b, kind, onClose, onDone }: { b: Booking; kind: 'cancel' 
     }}>
       <p>Room {b.roomNumber} becomes free for these dates. This cannot be undone.</p>
       <Field label="Reason"><input data-autofocus value={reason} maxLength={200} onChange={e => setReason(e.target.value)} placeholder="e.g. plans changed" /></Field>
-      {paid > 0 && <Field label="Keep from what they paid" hint={`They paid ${money(paid)}. ${back > 0 ? `${money(back)} goes back to them` : 'Nothing goes back'}`}><input inputMode="decimal" value={keep} onChange={e => setKeep(e.target.value)} /></Field>}
-      {paid > 0 && back > 0 && <Segmented label="Pay back by" value={method} options={METHODS} onChange={setMethod} />}
+      {paid > 0 && !mayPayBack && <p>The hotel keeps the {money(paid)} they paid. If any of it should go back, ask a manager to close this booking instead.</p>}
+      {paid > 0 && mayPayBack && <Field label="Keep from what they paid" hint={`They paid ${money(paid)}. ${back > 0 ? `${money(back)} goes back to them` : 'Nothing goes back'}`}><input inputMode="decimal" value={keep} onChange={e => setKeep(e.target.value)} /></Field>}
+      {paid > 0 && back > 0 && <Method label="Pay back by" value={method} onChange={setMethod} back />}
     </FormDialog>
   );
 }
 
 function Bill({ b, hotel }: { b: Booking; hotel: string }) {
+  const left = leftOf(b), total = left - b.entries.reduce((sum, e) => (e.kind === 'payment' || e.kind === 'refund' ? sum + e.amountMinor : sum), 0);
   return createPortal(
     <article className="receipt" style={{ '--w': '120mm' } as CSSProperties}>
       <h1>{getSession()?.tenantName}</h1>
@@ -475,7 +522,8 @@ function Bill({ b, hotel }: { b: Booking; hotel: string }) {
       <table><tbody>
         {b.entries.map(e => <tr key={e.id}><td>{written(e.description)}</td><td>{e.amountMinor < 0 ? '−' : ''}{money(Math.abs(e.amountMinor))}</td></tr>)}
         {b.toComeMinor > 0 && <tr><td>Nights to come</td><td>{money(b.toComeMinor)}</td></tr>}
-        <tr className="sum"><td>{b.dueMinor < 0 ? 'To give back' : 'Left to pay'}</td><td>{money(Math.abs(b.dueMinor))}</td></tr>
+        <tr className="sum"><td>Total</td><td>{money(total)}</td></tr>
+        <tr><td>{left < 0 ? 'To give back' : 'Left to pay'}</td><td>{money(Math.abs(left))}</td></tr>
       </tbody></table>
       <p>Thank you for staying with us</p>
     </article>, document.body);

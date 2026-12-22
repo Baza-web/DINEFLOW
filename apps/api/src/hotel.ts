@@ -16,7 +16,7 @@ export async function hotelRoutes(d: Deps, req: IncomingMessage, res: ServerResp
   const route = `${req.method} ${path}`;
   const bad = (error = 'invalid_input') => { send(res, 400, { error }); return true; };
   const reply = (r: object, created = false) => {
-    if ('error' in r) send(res, r.error === 'not_found' ? 404 : String(r.error).startsWith('invalid_') ? 400 : 409, { error: r.error });
+    if ('error' in r) send(res, r.error === 'not_found' ? 404 : String(r.error).endsWith('_needs_permission') ? 403 : String(r.error).startsWith('invalid_') ? 400 : 409, { error: r.error });
     else send(res, created ? 201 : 200, r);
     return true;
   };
@@ -25,6 +25,7 @@ export async function hotelRoutes(d: Deps, req: IncomingMessage, res: ServerResp
     if ('error' in c) { send(res, c.status, { error: c.error }); return undefined; }
     return c;
   };
+  const allowed = async (permission: string) => !('error' in await authorize(req, MODULE, permission));
   const short = (v: unknown, max: number) => { const s = str(v); return s && s.length <= max ? s : undefined; };
   const outletId = url.searchParams.get('outletId');
 
@@ -154,15 +155,15 @@ export async function hotelRoutes(d: Deps, req: IncomingMessage, res: ServerResp
   const reason = short(b.reason, 200);
 
   if (action === 'check-in') return reply(await H.checkIn(pool, c, id));
-  if (action === 'check-out') return reply(await H.checkOut(pool, c, id));
+  if (action === 'check-out') return reply(await H.checkOut(pool, c, id, { leftOnTime: b.leftOnTime === true }));
   if (action === 'change') {
     if ((b.arrival !== undefined && !isDate(b.arrival)) || (b.departure !== undefined && !isDate(b.departure))) return bad('invalid_dates');
-    return reply(await H.changeBooking(pool, c, id, { roomId: str(b.roomId), arrival: b.arrival as string | undefined, departure: b.departure as string | undefined, reprice: b.reprice === true }));
+    return reply(await H.changeBooking(pool, c, id, { roomId: str(b.roomId), arrival: b.arrival as string | undefined, departure: b.departure as string | undefined, reprice: b.reprice === true, maySetPrice: await allowed('hotel.rate.override') }));
   }
   if (action === 'cancel' || action === 'no-show') {
     const keepMinor = b.keepMinor ?? 0;
     if (!reason || !isMinor(keepMinor)) return bad();
-    return reply(await H.closeBooking(pool, c, id, { status: action === 'cancel' ? 'cancelled' : 'no_show', keepMinor, method, reason }));
+    return reply(await H.closeBooking(pool, c, id, { status: action === 'cancel' ? 'cancelled' : 'no_show', keepMinor, method, reason, mayPayBack: await allowed('hotel.folio.adjust') }));
   }
 
   const idempotencyKey = str(b.idempotencyKey);

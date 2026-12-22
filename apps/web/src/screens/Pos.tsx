@@ -20,9 +20,27 @@ let draftOwner = '';
 const listeners = new Set<() => void>();
 function setDraft(patch: Partial<Draft>) { draft = { ...draft, ...patch }; listeners.forEach(l => l()); }
 const useDraft = () => useSyncExternalStore(l => { listeners.add(l); return () => listeners.delete(l); }, () => draft);
-// Starts an order for a party that has just been seated.
-export function orderFor(s: Seated) { draftOwner = getSession()?.userId ?? ''; chooseOutlet(s.outletId); setDraft({ ...EMPTY, seated: s }); go('pos'); }
-export function orderAt(outletId: string, table: string) { draftOwner = getSession()?.userId ?? ''; chooseOutlet(outletId); setDraft({ ...EMPTY, table }); go('pos'); }
+// Starts an order for a table or a seated party. An unsent order for the same one is carried on with;
+// any other is only thrown away once the person says so. `ask` has to be shown by the caller.
+type Target = { outletId: string; table: string; seated?: Seated };
+export function useStartOrder() {
+  const [next, setNext] = useState<Target | null>(null);
+  const me = getSession()?.userId ?? '';
+  const unsent = draftOwner === me ? Object.values(draft.cart).reduce((s, n) => s + n, 0) : 0;
+  const begin = (t: Target) => { draftOwner = me; chooseOutlet(t.outletId); setDraft({ ...EMPTY, ...(t.seated ? { seated: t.seated } : { table: t.table }) }); go('pos'); };
+  const start = (t: Target) => {
+    if (!unsent) begin(t);
+    else if (t.seated ? draft.seated?.reservationId === t.seated.reservationId : !draft.seated && draft.type === 'dine_in' && draft.table.trim() === t.table) go('pos');
+    else setNext(t);
+  };
+  const from = draft.seated?.table ?? draft.table;
+  const ask = next && (
+    <FormDialog danger title="Discard the unsent order?" submit="Discard and start new" dismiss="Keep it" onClose={() => setNext(null)} onSubmit={async () => begin(next)}>
+      <p>An order of {plural(unsent, 'item')}{from && ` for table ${from}`} has not been sent to the kitchen. Starting one for table {next.table} deletes it.</p>
+    </FormDialog>
+  );
+  return { start, ask };
+}
 
 export function Pos() {
   const me = getSession()?.userId ?? '';

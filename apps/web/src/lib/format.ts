@@ -43,6 +43,7 @@ export const timeOnly = (ms: number) => new Intl.DateTimeFormat(undefined, { tim
 export const day = (iso: string, opts: Intl.DateTimeFormatOptions = { dateStyle: 'medium' }) =>
   new Intl.DateTimeFormat(undefined, { ...opts, timeZone: 'UTC' }).format(new Date(`${iso}T00:00:00Z`));
 export const today = () => day0(Date.now());
+export const minuteOfDay = () => { const [h, m] = new Intl.DateTimeFormat('en-GB', { timeZone: zone(), hour: '2-digit', minute: '2-digit' }).format(Date.now()).split(':').map(Number); return h! * 60 + m!; };
 export const addDays = (iso: string, n: number) => new Date(Date.parse(`${iso}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
 
 export function ago(ms: number, now = Date.now()) {
@@ -72,6 +73,10 @@ const MESSAGES: Record<string, string> = {
   room_not_clean: 'This room still needs cleaning. Mark it clean first, or choose another room.',
   leaving_early: 'The guest is booked for longer. Shorten the stay first, so they are not charged for nights they do not use.',
   bill_not_settled: 'The bill has to be settled before checkout.',
+  orders_unfinished: 'An order signed to this room is still open. Finish or cancel it first.',
+  stayed_past_departure: 'The guest was due to leave earlier. Say whether they left on time, or change the leaving date.',
+  refund_needs_permission: 'Only a manager can pay money back. Keep what was paid, or ask a manager.',
+  price_needs_permission: "That room costs more. Charge the new room's price, or ask a manager for a free upgrade.",
   booking_closed: 'This booking is already finished.',
   already_arrived: 'The guest is already in the hotel, so this booking cannot be cancelled. Shorten the stay and check them out.',
   guest_not_in_house: 'This guest is not checked in.',

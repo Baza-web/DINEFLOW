@@ -159,6 +159,9 @@ export function Dialog({ title, onClose, side, children }: { title: string; onCl
 export function FormDialog({ title, submit, dismiss = 'Cancel', danger, disabled, onClose, onSubmit, children }: { title: string; submit: string; dismiss?: string; danger?: boolean; disabled?: boolean; onClose: () => void; onSubmit: () => Promise<unknown>; children: ReactNode }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const problem = useRef<HTMLDivElement>(null);
+  // Saving disables the button that had the focus, which would leave a keyboard nowhere.
+  useEffect(() => { if (error) problem.current?.focus(); }, [error]);
   async function send(e: FormEvent) {
     e.preventDefault();
     if (busy) return;
@@ -169,7 +172,8 @@ export function FormDialog({ title, submit, dismiss = 'Cancel', danger, disabled
   return (
     <Dialog title={title} onClose={close}>
       <form onSubmit={send}>
-        <div className="form-body">{children}{error && <Notice>{error}</Notice>}</div>
+        <div className="form-body">{children}</div>
+        {error && <div className="form-error" ref={problem} tabIndex={-1}><Notice>{error}</Notice></div>}
         <footer><button type="button" className="ghost" disabled={busy} onClick={close}>{dismiss}</button><button className={danger ? 'danger' : undefined} disabled={busy || disabled}>{busy ? 'Saving…' : submit}</button></footer>
       </form>
     </Dialog>

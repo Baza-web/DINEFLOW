@@ -29,6 +29,10 @@ export async function diningRoutes(d: Deps, req: IncomingMessage, res: ServerRes
   const q = url.searchParams;
   const outletId = q.get('outletId');
 
+  if (route === 'GET /dining/outlets') {
+    const c = await may('dining.reservation.view');
+    return c ? reply(await D.outletsWithTables(pool, c.tenantId)) : true;
+  }
   if (route === 'GET /dining/tables') {
     const c = await may('dining.reservation.view');
     if (!c) return true;

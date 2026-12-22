@@ -18,6 +18,7 @@ const ACCESS: [string, string, [string, string][]][] = [
   ['Franchise', 'franchise', [['franchise.agreement.view', 'See agreements'], ['franchise.royalty.view', 'See royalty statements'], ['franchise.royalty.compute', 'Work out royalties']]],
   ['Business', 'organisation', [['org.outlet.view', 'See outlets'], ['org.brand.view', 'See brands'], ['org.company.view', 'See companies'], ['org.outlet.create', 'Add outlets'], ['org.brand.create', 'Add brands'], ['org.company.create', 'Add companies'], ['iam.user.view', 'See the team'], ['iam.role.view', 'See roles'], ['iam.user.create', 'Add people, reset passwords'], ['iam.user.deactivate', 'Turn access on and off'], ['iam.role.create', 'Create roles'], ['iam.audit.view', 'See the activity log']]],
 ];
+// The first permission after the outlet is what the job is about: without it a preset is not offered.
 const PRESETS: Record<string, string[]> = {
   Cashier: ['org.outlet.view', 'menu.item.view', 'pos.order.view', 'pos.order.create', 'pos.order.status', 'pos.payment.create', 'pos.payment.verify', 'pos.shift.view', 'pos.shift.manage'],
   Kitchen: ['org.outlet.view', 'kds.ticket.view', 'kds.ticket.update'],
@@ -103,7 +104,7 @@ function AddRole({ onClose, onDone }: { onClose: () => void; onDone: () => Promi
   const toggle = (p: string) => setPicked(s => { const n = new Set(s); if (!n.delete(p)) n.add(p); return n; });
   return (
     <FormDialog title="Create a role" submit="Create role" onClose={onClose} onSubmit={async () => { check(name.trim(), 'Enter a name.'); check(picked.size > 0, 'Choose at least one thing this role can do.'); await post('/roles', { name: name.trim(), permissions: [...picked] }); await onDone(); toast(`${name.trim()} role created`); }}>
-      <div><p className="muted">Start from</p><div className="chips">{Object.entries(PRESETS).filter(([, ps]) => ps.some(p => p !== 'org.outlet.view' && offered.has(p))).map(([n, ps]) => <button type="button" key={n} onClick={() => { setName(n); setPicked(new Set(ps.filter(p => offered.has(p)))); }}>{n}</button>)}</div></div>
+      <div><p className="muted">Start from</p><div className="chips">{Object.entries(PRESETS).filter(([, ps]) => offered.has(ps.find(p => p !== 'org.outlet.view')!)).map(([n, ps]) => <button type="button" key={n} onClick={() => { setName(n); setPicked(new Set(ps.filter(p => offered.has(p)))); }}>{n}</button>)}</div></div>
       <Field label="Role name"><input data-autofocus value={name} onChange={e => setName(e.target.value)} /></Field>
       <p className="muted" aria-live="polite">{plural(picked.size, 'thing')} selected</p>
       {groups.map(([label, perms]) => <fieldset key={label}><legend>{label}</legend><div className="checks">{perms.map(([p, text]) => <label className="check" key={p}><input type="checkbox" checked={picked.has(p)} onChange={() => toggle(p)} /> {text}</label>)}</div></fieldset>)}

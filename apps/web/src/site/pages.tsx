@@ -10,8 +10,12 @@ declare const process: { env: Record<string, string | undefined> }; // this runs
 const contact = process.env.SITE_CONTACT_EMAIL;
 const Ask = ({ about }: { about: string }) => (contact ? <a className="cta" href={`mailto:${contact}?subject=${encodeURIComponent(about)}`}>Ask for a demo</a> : <a className="cta" href="/">Sign in</a>);
 
-const Screen = ({ name, alt, phone, first }: { name: string; alt: string; phone?: boolean; first?: boolean }) =>
-  <img className={phone ? 'phone' : 'screen'} src={img(name)} alt={alt} width={phone ? 390 : 1200} height={phone ? 800 : 750} loading={first ? undefined : 'lazy'} fetchPriority={first ? 'high' : undefined} />;
+// A computer screen keeps a readable size on a phone, where it scrolls sideways in its own box.
+const Screen = ({ name, alt, phone, first, height = 750 }: { name: string; alt: string; phone?: boolean; first?: boolean; height?: number }) => {
+  const picture = <img className={phone ? 'phone' : 'screen'} src={img(name)} srcSet={phone ? undefined : `${img(`${name}-1200`)} 1200w, ${img(name)} 2400w`} sizes={phone ? undefined : '(max-width: 820px) 640px, 60vw'}
+    alt={alt} width={phone ? 390 : 1200} height={phone ? 800 : height} loading={first ? undefined : 'lazy'} fetchPriority={first ? 'high' : undefined} />;
+  return phone ? picture : <div className="slide" tabIndex={0} role="group" aria-label="Picture, scrolls sideways on a small screen">{picture}</div>;
+};
 
 function Shell({ page, children }: { page: 'restaurants' | 'hotels'; children: ReactNode }) {
   const link = (id: string, label: string) => <a href={`/${id}`} aria-current={id === page ? 'page' : undefined}>{label}</a>;
@@ -23,8 +27,8 @@ function Shell({ page, children }: { page: 'restaurants' | 'hotels'; children: R
   </>;
 }
 
-const Feature = ({ title, children, picture, flip }: { title: string; children: ReactNode; picture: ReactNode; flip?: boolean }) =>
-  <section className={flip ? 'feature flip' : 'feature'}><div><h2>{title}</h2>{children}</div>{picture}</section>;
+const Feature = ({ title, children, picture, flip, plan }: { title: string; children: ReactNode; picture: ReactNode; flip?: boolean; plan?: string }) =>
+  <section className={flip ? 'feature flip' : 'feature'}><div><h2>{title}</h2>{children}{plan && <p className="plan">{plan}</p>}</div>{picture}</section>;
 const Questions = ({ items }: { items: [string, string][] }) =>
   <section className="questions"><h2>Good to know</h2><dl>{items.map(([q, a]) => <div key={q}><dt>{q}</dt><dd>{a}</dd></div>)}</dl></section>;
 
@@ -32,7 +36,7 @@ const people = (n: number | null) => (n === null ? 'No limit' : String(n));
 const Prices = () => (
   <section className="prices" id="prices">
     <h2>Prices</h2>
-    <p>By the month, for the whole business. Move up when you need more; your menu, sales and history stay where they are.</p>
+    <p>By the month, for the whole business. Move up when you need more; your menu, sales and history stay where they are. Accounts start on the day you move to a plan that has them, with your stock and cash carried in.</p>
     <div className="plans">{PLANS.map(p => (
       <article key={p.name}>
         <h3>{p.name}</h3><p className="for">{p.for}</p>
@@ -47,23 +51,23 @@ const Prices = () => (
 const Restaurants = () => (
   <Shell page="restaurants">
     <section className="hero">
-      <div><h1>From one cart to a whole franchise</h1><p>Take orders, run the kitchen, count the cash and see what you earned. Start with one phone for $9 a month. Keep the same system when you open the tenth outlet.</p><div className="ctas"><Ask about="DINEFLOW for my restaurant" /><a href="#prices">See prices</a></div></div>
+      <div><h1>From one cart to a whole franchise</h1><p>Take orders, run the kitchen, count the cash and see what you sold. Start with one phone for $9 a month. Keep the same system when you open the tenth outlet.</p><div className="ctas"><Ask about="DINEFLOW for my restaurant" /><a href="#prices">See prices</a></div></div>
       <div className="pair-shot"><Screen name="dashboard" first alt="Dashboard of a three-outlet restaurant group: sales today, daily sales chart and a list of what needs attention" /><Screen name="cart-till" phone first alt="The till on a phone: menu tiles for a kottu cart with three items picked, Rs 1,200" /></div>
     </section>
 
-    <Feature title="A cart needs a phone, not a computer" picture={<Screen name="cart-home" phone alt="A kottu cart's dashboard on a phone, with today's sales and the last seven days" />}>
+    <Feature plan="On every plan, from Street" title="A cart needs a phone, not a computer" picture={<Screen name="cart-home" phone alt="A kottu cart's dashboard on a phone, with today's sales and the last seven days" />}>
       <p>Tap what was ordered, take the cash, and the change is worked out for you. At closing time, count the drawer and see at once whether anything is missing.</p>
-      <p>Nothing else is on the screen. Stock, suppliers and accounts appear only when your plan includes them.</p>
+      <p>You see only what a cart needs: the till, orders, the kitchen, the cash drawer and your menu. Stock, suppliers and accounts appear when your plan includes them.</p>
     </Feature>
-    <Feature flip title="Know what every plate costs" picture={<Screen name="stock" alt="Stock list for three outlets with quantities, values and low-stock marks" />}>
-      <p>Give each dish its recipe once. Every sale then takes the ingredients off your stock, so you can see what is running low, what was wasted, and what each dish really earns.</p>
+    <Feature plan="Stock and recipes from the Restaurant plan. Purchasing from Pro." flip title="Know what every plate costs" picture={<Screen name="stock" alt="Stock list for three outlets with quantities, values and low-stock marks" />}>
+      <p>Give each dish its recipe once. When the kitchen starts an order, its ingredients come off your stock, so you can see what is running low, what was wasted, and what the ingredients in each dish cost you.</p>
       <p>Orders to suppliers, deliveries and their bills are in the same place. Nobody can approve a purchase they raised themselves.</p>
     </Feature>
-    <Feature title="Accounts that write themselves" picture={<Screen name="finance" alt="Profit and loss for the month, from sales down to net profit" />}>
-      <p>Each sale, refund, delivery and supplier payment goes into proper double-entry books as it happens. Profit and loss and the balance sheet are ready whenever you look.</p>
-      <p>Every hour, DINEFLOW compares the books with the sales and the stock, and flags it if they ever disagree.</p>
+    <Feature plan="From the Pro plan" title="Accounts that keep up with you" picture={<Screen name="finance" height={900} alt="Profit and loss for the month: sales, cost of food, running costs and net profit" />}>
+      <p>Each sale, refund, delivery and supplier payment goes into proper double-entry books as it happens. You add rent, wages and other costs. Profit and loss and the balance sheet are ready whenever you look.</p>
+      <p>Every hour we compare your books with your sales and stock. If they disagree, our team sees it.</p>
     </Feature>
-    <section className="wide"><h2>For franchise networks</h2><p>Each franchisee runs its own private account. You see only what your agreement covers: sales for the period and the royalty due on them, at one rate or in bands, with a minimum if you set one.</p></section>
+    <section className="wide"><h2>For franchise networks</h2><p>Each franchisee has its own private account and its own plan, Pro or above. You see its total sales for a finished period and the royalty due on them. We set up the rate, the bands and any minimum with you.</p><p className="plan">On the Enterprise plan</p></section>
     <section className="next"><div><h2>Rooms as well as tables?</h2><p>Hotels run bookings, housekeeping and the guest's bill in the same system as the restaurant.</p></div><a className="cta" href="/hotels">DINEFLOW for hotels</a></section>
     <Prices />
     <Questions items={[
@@ -75,7 +79,7 @@ const Restaurants = () => (
   </Shell>
 );
 
-const BILL: [string, string, string][] = [['Room 204', 'Friday night', '32,000'], ['Room 204', 'Saturday night', '32,000'], ['Rooftop Grill', 'Dinner for two, signed to the room', '7,450'], ['Airport transfer', 'Added at the front desk', '9,500']];
+const BILL: [string, string, string][] = [['Room 204', 'Friday night', '32,000'], ['Room 204', 'Saturday night', '32,000'], ['Restaurant order #803', 'Signed to the room', '7,450'], ['Airport transfer', 'Added at the front desk', '9,500']];
 const Hotels = () => (
   <Shell page="hotels">
     <section className="hero">
@@ -87,24 +91,24 @@ const Hotels = () => (
       </figure>
     </section>
 
-    <section className="wide shot"><h2>See every room for the next two weeks</h2><p>Tap an empty night to book it. Weekend prices and high-season prices are applied for you, and a room can never be sold twice for the same night.</p><Screen name="calendar" alt="Room calendar: sixteen rooms in rows, two weeks in columns, with booked and checked-in stays" /></section>
+    <section className="wide shot"><h2>See every room for the next two weeks</h2><p>Tap an empty night to book it. Weekend prices and high-season prices are applied for you, and two bookings can never hold the same room on the same night.</p><Screen name="calendar" alt="Room calendar: a row for each room and a column for each day, with booked and checked-in stays" /></section>
     <Feature title="Housekeeping on their own phone" picture={<Screen name="cleaning" phone alt="Housekeeping list on a phone: rooms to clean, each with a Mark clean button" />}>
-      <p>Checkout marks the room for cleaning. Housekeeping sees the list, empty rooms first, and taps when each is done. The front desk cannot check a guest in to a room that is not ready.</p>
-      <p>Soap, water and other supplies come off your stock with each cleaning, so you see what looking after the rooms costs.</p>
+      <p>Checkout marks the room for cleaning. Housekeeping sees the list, empty rooms first, and taps when each is done. A guest cannot be checked in until the room is marked clean.</p>
+      <p>List the soap, water and other supplies each room type uses, and they come off your stock with each cleaning.</p>
     </Feature>
     <Feature flip title="Tables and reservations too" picture={<Screen name="floor" alt="Restaurant floor: each table with its seats, who is sitting there and what comes next" />}>
-      <p>Take a reservation and the best-fitting free table is chosen for you. Seat the party, and their orders follow them if they change tables.</p>
-      <p>Guests who have been before are found by name, with how many times they have visited.</p>
+      <p>Take a reservation and you are given the smallest table that fits and is free at that time. Seat the party, and the open orders you took for them move too if they change tables.</p>
+      <p>Guests who have been before are found by name, with how many bookings they have come for.</p>
     </Feature>
-    <Feature title="A bill the guest can follow" picture={<Screen name="bill" phone alt="A guest's bill: deposit, nights, restaurant orders and an airport transfer, each with its date" />}>
-      <p>Each night is added after it passes. Meals, laundry and transfers join it as they happen. Leave early, stay longer or move to another room, and the bill is put right.</p>
-      <p>Deposits, room income and refunds are posted to your accounts as you go, and checked against the guest bills every hour.</p>
+    <Feature title="A bill the guest can follow" picture={<Screen name="bill" phone alt="A guest's bill on a phone: each night, restaurant order and payment with its date, then the total and what is left to pay" />}>
+      <p>Each night is added after it passes. Meals, laundry and transfers join it as they happen. When a guest leaves early, stays longer or moves, change the stay and the bill follows.</p>
+      <p>Deposits, room income and refunds are posted to your accounts as you go.</p>
     </Feature>
     <section className="next"><div><h2>The Hotel plan is ${PLANS.find(p => p.name === 'Hotel')!.usd} a month</h2><p>It includes everything restaurants get: till, kitchen, stock, purchasing and accounts.</p></div><a className="cta" href="/restaurants#prices">Compare plans</a></section>
     <Questions items={[
       ['Can guests book on my website?', 'Not yet. Your staff enter bookings, whether they come by phone, email or a travel site.'],
-      ['Does it connect to Booking.com and similar sites?', 'Not yet. Bookings from there are entered by hand and marked with where they came from.'],
-      ['Can I run more than one hotel?', 'Yes. Each has its own rooms, prices and reports, and the accounts cover them all.'],
+      ['Does it connect to Booking.com and similar sites?', 'Not yet. Bookings from there are entered by hand and marked as from an online travel site.'],
+      ['Can I run more than one hotel?', 'Yes, up to 10 hotels and restaurants together on the Hotel plan. Each hotel has its own rooms, prices and occupancy. The accounts cover them all together.'],
       ['Can staff give special prices?', 'Only those whose role allows it. The same goes for taking money off a bill or paying a guest back.'],
     ]} />
   </Shell>

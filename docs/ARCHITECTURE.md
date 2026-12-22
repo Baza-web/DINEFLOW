@@ -280,7 +280,7 @@ Migrations `0009_operations.sql` and `0010_books_agree.sql`.
 **Chosen limits**
 - One person can enter a supplier invoice and also pay it. Separate the roles if that matters.
 - No currency conversion between a franchisor and franchisee.
-- A tenant that held stock or cash before the ledger existed needs an opening journal entry.
+- Moving to a plan with accounts posts the opening entry by itself (§26). Money owed to or by suppliers from before that day is not carried in.
 - Royalty statements have no "paid" step; settlement is a journal entry.
 
 ## 25. Web app structure
@@ -299,7 +299,11 @@ Migrations `0009_operations.sql` and `0010_books_agree.sql`.
 - A booking holds a room for its nights, one `booking_nights` row each, priced by season, then weekend, then the normal rate. A database constraint stops a room being sold twice for a night.
 - Lock order adds booking, room type and room between the order and the cash shift (§24).
 - A guest's bill is a list of entries that are never edited. Before arrival its total sits in 2300, money held for guests; check-in moves it to 1150, owed by guests in house.
-- The server charges passed nights every ten minutes. Each night has a fixed key, so it is charged once.
+- The server charges passed nights every ten minutes. Each night has a fixed key, so it is charged once. A booking that fails does not stop the others.
+- A guest can be paid back only what they have paid. If more was taken off than the stay cost in the end, checkout puts the difference back on the bill.
+- Paying money back, also on a cancellation, needs `hotel.folio.adjust`. Giving a dearer room at the old price needs `hotel.rate.override`.
+- Checkout is refused while an order signed to the room is unfinished, and after the leaving date until someone says whether the guest left on time. Until then the room counts as taken tonight.
+- Whoever changes a room locks its type first, then the room.
 
 | Action | Debit | Credit |
 |---|---|---|
@@ -310,10 +314,10 @@ Migrations `0009_operations.sql` and `0010_books_agree.sql`.
 | Deposit kept on cancellation | 2300 | 4500 |
 | Supplies used cleaning a room | 5150 | 1200 |
 
-**Reservations** (`dining.ts`, `dining-pg.ts`; module `dining`). The smallest free table that fits is chosen; a constraint stops two parties holding one table at overlapping times. Orders belong to the reservation, so they follow the party to another table. Guests are shared with the hotel (`guests-pg.ts`): same name and phone means same guest.
+**Reservations** (`dining.ts`, `dining-pg.ts`; module `dining`). The smallest free table that fits is chosen, leaving out tables where guests are sitting when the party comes now; a constraint stops two parties holding one table at overlapping times. Orders belong to the reservation, so they follow the party to another table. Guests are shared with the hotel (`guests-pg.ts`): same name and phone means same guest.
 
-**Monitor** (`monitor.ts`). Every hour, and on request under Platform > Health, it compares every tenant's books with its sales, stock, cash, suppliers, guest bills and bookings, in one database snapshot. It only reads and reports. `monitor.test.ts` plants each fault and expects it to be named.
+**Monitor** (`monitor.ts`). Every hour, and on request under Platform > Health, it compares every tenant's books with its sales, stock, cash, suppliers, guest bills and bookings, in one database snapshot. It only reads and reports. For a tenant that moved up to a plan with accounts it compares from `subscriptions.books_since`; `changePlan` (`finance.ts`) sets that and posts an opening entry for stock, cash in the drawers and guest bills against 3000. `monitor.test.ts` plants each fault and expects it to be named.
 
 **Demo** (`npm run demo`, `demo.ts`). Builds four businesses through the real API, one day at a time, then runs the monitor. It refuses a database that already has restaurants, and shifts dates in ways only a throwaway database should see.
 
-**Website** (`apps/web/src/site/`). `/restaurants` and `/hotels` are turned into plain HTML at build time and need no JavaScript; `/` stays the app. The pictures are the product showing demo data. Every claim there must be true of the product today.
+**Website** (`apps/web/src/site/`). `/restaurants` and `/hotels` are turned into plain HTML at build time and need no JavaScript; `/` stays the app. The pictures are the product showing demo data. Set `SITE_URL` when building to add canonical addresses and link previews. Every claim there must be true of the product today.

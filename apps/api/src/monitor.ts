@@ -9,12 +9,10 @@ interface Check { code: string; about: string; sql: string }
 
 // Ledger balance of an account per tenant, debits less credits.
 const LEDGER = `ledger AS (SELECT a.tenant_id, a.code, SUM(l.debit_minor - l.credit_minor) AS net FROM journal_lines l JOIN accounts a ON a.id = l.account_id GROUP BY a.tenant_id, a.code)`;
-// When a tenant's plan first included finance. What happened earlier is not in the ledger, so such a
-// tenant needs an opening entry before totals can be compared.
+// When a tenant's books began: at the plan change that turned them on, or else at the first entry.
 // (Sources left out can carry an earlier date than the day they were posted.)
-const BOOKS = `books AS (SELECT s.tenant_id, MIN(e.at) AS since FROM subscriptions s JOIN plan_modules m ON m.plan_id = s.plan_id AND m.module = 'finance' JOIN journal_entries e ON e.tenant_id = s.tenant_id WHERE e.source NOT IN ('manual','reversal','royalty','room_night') GROUP BY s.tenant_id)`;
-const EARLIER = (at: string) => `CASE WHEN ${at} < k.since THEN 'Started before the books, so it needs an opening entry. ' ELSE '' END`;
-const FOLIO = `folio AS (SELECT b.tenant_id, b.id, b.number, b.status, COALESCE(SUM(f.amount_minor), 0) AS balance, MIN(f.at) AS first FROM bookings b LEFT JOIN folio_entries f ON f.booking_id = b.id GROUP BY b.id)`;
+const BOOKS = `books AS (SELECT s.tenant_id, COALESCE(s.books_since, MIN(e.at)) AS since FROM subscriptions s JOIN plan_modules m ON m.plan_id = s.plan_id AND m.module = 'finance' JOIN journal_entries e ON e.tenant_id = s.tenant_id WHERE e.source NOT IN ('manual','reversal','royalty','room_night') GROUP BY s.tenant_id, s.books_since)`;
+const FOLIO = `folio AS (SELECT b.tenant_id, b.id, b.number, b.status, COALESCE(SUM(f.amount_minor), 0) AS balance FROM bookings b LEFT JOIN folio_entries f ON f.booking_id = b.id GROUP BY b.id)`;
 
 // Every query returns one row per fault: tenant_id and a short, readable example.
 const CHECKS: Check[] = [
@@ -27,7 +25,7 @@ const CHECKS: Check[] = [
     WHERE b.qty <> COALESCE(m.qty, 0) OR b.value_minor <> COALESCE(m.value, 0)` },
   { code: 'stock_in_books', about: 'The stock account equals the value of stock on hand', sql: `
     WITH ${LEDGER}, ${BOOKS}, stock AS (SELECT tenant_id, SUM(value_minor) AS value FROM stock_balances GROUP BY tenant_id)
-    SELECT k.tenant_id, ${EARLIER('(SELECT MIN(at) FROM movements WHERE tenant_id = k.tenant_id)')} || 'Books ' || COALESCE(l.net, 0) || ', stock ' || COALESCE(s.value, 0) AS example FROM books k
+    SELECT k.tenant_id, 'Books ' || COALESCE(l.net, 0) || ', stock ' || COALESCE(s.value, 0) AS example FROM books k
     LEFT JOIN ledger l ON l.tenant_id = k.tenant_id AND l.code = '1200' LEFT JOIN stock s ON s.tenant_id = k.tenant_id
     WHERE COALESCE(l.net, 0) <> COALESCE(s.value, 0)` },
   { code: 'sale_not_in_books', about: 'Every payment and refund is in the books for the right amount', sql: `
@@ -38,6 +36,21 @@ const CHECKS: Check[] = [
     FROM money m JOIN books k ON k.tenant_id = m.tenant_id AND m.at >= k.since JOIN orders o ON o.id = m.order_id
     LEFT JOIN journal_entries e ON e.tenant_id = m.tenant_id AND e.source_key = m.key
     WHERE m.amount_minor > 0 AND m.amount_minor IS DISTINCT FROM (SELECT SUM(debit_minor) FROM journal_lines WHERE journal_entry_id = e.id)` },
+  { code: 'supplier_not_in_books', about: 'Every supplier invoice and payment is in the books for the right amount', sql: `
+    WITH ${BOOKS}, due AS (
+      SELECT i.tenant_id, 'invoice:' || i.id AS key, i.total_minor AS amount, i.created_at AS at, i.invoice_number, 'invoice ' AS what FROM supplier_invoices i
+      UNION ALL SELECT p.tenant_id, 'supplier_payment:' || p.id, -p.amount_minor, p.at, i.invoice_number, 'payment of invoice ' FROM supplier_payments p JOIN supplier_invoices i ON i.id = p.invoice_id)
+    SELECT d.tenant_id, 'Supplier ' || d.what || d.invoice_number AS example FROM due d JOIN books k ON k.tenant_id = d.tenant_id AND d.at >= k.since
+    WHERE d.amount IS DISTINCT FROM (SELECT SUM(l.credit_minor - l.debit_minor) FROM journal_entries e JOIN journal_lines l ON l.journal_entry_id = e.id JOIN accounts a ON a.id = l.account_id AND a.code = '2000' WHERE e.tenant_id = d.tenant_id AND e.source_key = d.key)` },
+  { code: 'cash_unexplained', about: 'Cash put in or taken out of a drawer matches the record it was for', sql: `
+    WITH ${BOOKS} SELECT m.tenant_id, replace(m.kind, '_', ' ') || ' of ' || abs(m.amount_minor) AS example
+    FROM cash_movements m LEFT JOIN books k ON k.tenant_id = m.tenant_id AND m.at >= k.since
+    WHERE CASE
+      WHEN m.kind IN ('bank','expense') THEN k.since IS NOT NULL AND abs(m.amount_minor) IS DISTINCT FROM (SELECT SUM(l.debit_minor) FROM journal_entries e JOIN journal_lines l ON l.journal_entry_id = e.id WHERE e.tenant_id = m.tenant_id AND e.source_key = 'cash:' || m.id)
+      WHEN m.kind = 'supplier' THEN NOT EXISTS (SELECT 1 FROM supplier_payments p WHERE p.tenant_id = m.tenant_id AND p.method = 'cash' AND p.at = m.at AND p.amount_minor = -m.amount_minor)
+      WHEN m.kind = 'stock' THEN NOT EXISTS (SELECT 1 FROM movements s WHERE s.tenant_id = m.tenant_id AND s.type = 'receipt' AND s.at = m.at)
+      WHEN m.kind IN ('guest_payment','guest_refund') THEN NOT EXISTS (SELECT 1 FROM folio_entries f WHERE f.tenant_id = m.tenant_id AND f.method = 'cash' AND f.at = m.at AND f.amount_minor = -m.amount_minor)
+      ELSE false END` },
   { code: 'order_overpaid', about: 'No order has more money taken than its total, or more refunded than paid', sql: `
     SELECT o.tenant_id, 'Order #' || o.number AS example FROM orders o
     JOIN LATERAL (SELECT COALESCE(SUM(amount_minor), 0) AS paid FROM payments WHERE order_id = o.id AND status = 'captured') p ON true
@@ -51,8 +64,8 @@ const CHECKS: Check[] = [
     WHERE a.status IN ('booked','seated') AND b.status IN ('booked','seated') AND (tstzrange(a.starts_at, a.ends_at) && tstzrange(b.starts_at, b.ends_at) OR (a.status = 'seated' AND b.status = 'seated'))` },
   { code: 'guest_bills_in_books', about: 'Guest accounts and deposits in the books equal the guest bills', sql: `
     WITH ${LEDGER}, ${BOOKS}, ${FOLIO}, bills AS (
-      SELECT tenant_id, SUM(balance) FILTER (WHERE status <> 'booked') AS owed, SUM(balance) FILTER (WHERE status = 'booked') AS deposits, MIN(first) AS first FROM folio GROUP BY tenant_id)
-    SELECT b.tenant_id, ${EARLIER('b.first')} || 'Books ' || COALESCE(g.net, 0) || ' and ' || COALESCE(d.net, 0) || ', bills ' || COALESCE(b.owed, 0) || ' and ' || COALESCE(b.deposits, 0) AS example
+      SELECT tenant_id, SUM(balance) FILTER (WHERE status <> 'booked') AS owed, SUM(balance) FILTER (WHERE status = 'booked') AS deposits FROM folio GROUP BY tenant_id)
+    SELECT b.tenant_id, 'Books ' || COALESCE(g.net, 0) || ' and ' || COALESCE(d.net, 0) || ', bills ' || COALESCE(b.owed, 0) || ' and ' || COALESCE(b.deposits, 0) AS example
     FROM bills b JOIN books k ON k.tenant_id = b.tenant_id
     LEFT JOIN ledger g ON g.tenant_id = b.tenant_id AND g.code = '1150' LEFT JOIN ledger d ON d.tenant_id = b.tenant_id AND d.code = '2300'
     WHERE COALESCE(g.net, 0) <> COALESCE(b.owed, 0) OR COALESCE(d.net, 0) <> COALESCE(b.deposits, 0)` },
@@ -66,7 +79,9 @@ const CHECKS: Check[] = [
     WHERE s.due <> COALESCE((SELECT SUM(amount_minor) FROM folio_entries f WHERE f.booking_id = s.booking_id AND f.order_id = s.order_id), 0)` },
   { code: 'night_not_charged', about: 'Nights that have passed are on the guest\'s bill', sql: `
     SELECT b.tenant_id, 'Booking #' || b.number || ', night of ' || n.night AS example FROM booking_nights n JOIN bookings b ON b.id = n.booking_id JOIN tenants t ON t.id = b.tenant_id
-    WHERE NOT n.charged AND b.status = 'in_house' AND n.night < (now() AT TIME ZONE t.timezone - interval '3 hours')::date` },
+    WHERE NOT n.charged AND b.status IN ('in_house','checked_out') AND n.night < (now() AT TIME ZONE t.timezone - interval '3 hours')::date
+    UNION ALL SELECT b.tenant_id, 'Booking #' || b.number || ' does not add up' FROM bookings b
+    WHERE COALESCE((SELECT SUM(rate_minor) FROM booking_nights WHERE booking_id = b.id AND charged), 0) <> COALESCE((SELECT SUM(amount_minor) FROM folio_entries WHERE booking_id = b.id AND kind = 'night'), 0)` },
 ];
 
 // Holds a lock for its whole length, so several API instances never run it at once. The result is

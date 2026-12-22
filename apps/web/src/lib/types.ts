@@ -75,8 +75,8 @@ export interface Booking {
   id: string; number: number; outletId: string; roomId: string; roomNumber: string; roomTypeId: string; roomTypeName: string; guest: Guest & { id: string }; guestsCount: number;
   arrival: string; departure: string; status: 'booked' | 'in_house' | 'checked_out' | 'cancelled' | 'no_show'; source: string; note: string | null; closedReason: string | null;
   nights: { night: string; rateMinor: number; charged: boolean }[];
-  entries: { id: string; kind: string; description: string; amountMinor: number; orderId: string | null; at: number }[];
-  balanceMinor: number; toComeMinor: number; dueMinor: number;
+  entries: { id: string; kind: string; description: string; amountMinor: number; method: 'cash' | 'card' | 'bank' | null; orderId: string | null; at: number }[];
+  balanceMinor: number; toComeMinor: number; dueMinor: number; refundableMinor: number;
 }
 export interface FreeType { roomTypeId: string; name: string; sleeps: number; totalMinor: number; nights: { night: string; rateMinor: number }[]; rooms: { id: string; number: string; clean: boolean }[] }
 export interface Occupancy { rooms: number; daily: { date: string; sold: number; revenueMinor: number }[]; sold: number; revenueMinor: number; occupancyBp: number | null; averageRateMinor: number | null; revenuePerRoomMinor: number | null }

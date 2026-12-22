@@ -56,6 +56,19 @@ test('quiet when all is well, and every fault is named', async t => {
   const [table] = [await own('POST', '/dining/tables', { outletId: outlet.id, label: '1', seats: 2 })];
   for (const time of ['12:00', '15:00']) await own('POST', '/dining/reservations', { idempotencyKey: key(), outletId: outlet.id, tableId: table.id, date: plus(1), time, party: 2, guest: { name: 'R' } });
   await chargePastNights(pool);
+
+  const shift = await own('POST', '/shifts', { outletId: outlet.id, openingFloatMinor: 9000 });
+  await own('POST', `/hotel/bookings/${ahead.id}/payments`, { idempotencyKey: key(), method: 'cash', amountMinor: 1000 });
+  await own('POST', '/stock/receipts', { idempotencyKey: key(), outletId: outlet.id, ingredientId: rice.id, qty: 10, totalCostMinor: 100, paidFrom: 'cash' });
+  await own('POST', `/shifts/${shift.id}/cash`, { idempotencyKey: key(), kind: 'expense', amountMinor: 200, reason: 'Ice' });
+  const supplier = await own('POST', '/suppliers', { name: 'Mill' });
+  const buyer = await own('POST', '/roles', { name: 'Buyer', permissions: ['proc.po.view', 'proc.po.create'] });
+  await own('POST', '/users', { email: 'b@h', password: 'buyer-pass-1', roleIds: [buyer.id] });
+  const po = await (await login(tenant.id, 'b@h', 'buyer-pass-1'))('POST', '/purchase-orders', { supplierId: supplier.id, outletId: outlet.id, lines: [{ ingredientId: rice.id, qty: 50, totalMinor: 600 }] });
+  await own('POST', `/purchase-orders/${po.id}/approve`);
+  await own('POST', `/purchase-orders/${po.id}/receive`, { idempotencyKey: key(), lines: [{ ingredientId: rice.id, qty: 50 }] });
+  const invoice = await own('POST', '/supplier-invoices', { purchaseOrderId: po.id, invoiceNumber: 'M1', invoiceDate: today, dueDate: today, totalMinor: 600 });
+  await own('POST', `/supplier-invoices/${invoice.id}/payments`, { idempotencyKey: key(), amountMinor: 250, method: 'cash' });
   assert.deepEqual(await runMonitor(pool), []);
 
   // Faults no route allows, made straight in the database.
@@ -86,6 +99,21 @@ test('quiet when all is well, and every fault is named', async t => {
   await finds('night_not_charged');
   await sql('UPDATE booking_nights SET night = night + 3 WHERE booking_id = $1 AND night = $2', [guest.id, plus(-2)]);
 
+  await sql('UPDATE booking_nights SET charged = true WHERE booking_id = $1 AND night = $2', [guest.id, plus(0)]);
+  await finds('night_not_charged');
+  await sql('UPDATE booking_nights SET charged = false WHERE booking_id = $1 AND night = $2', [guest.id, plus(0)]);
+
+  await sql('ALTER TABLE cash_movements DISABLE TRIGGER USER');
+  for (const kind of ['bank', 'expense', 'supplier', 'stock', 'guest_refund']) {
+    await sql(`INSERT INTO cash_movements (tenant_id, shift_id, kind, amount_minor, reason, by, idempotency_key) VALUES ($1, $2, $3, -7777, 'x', $4, 'x')`, [tenant.id, shift.id, kind, owner]);
+    await finds('cash_unexplained');
+    await sql(`DELETE FROM cash_movements WHERE idempotency_key = 'x'`);
+  }
+  await sql(`INSERT INTO supplier_payments (tenant_id, invoice_id, amount_minor, method, by, idempotency_key) VALUES ($1, $2, 5, 'bank', $3, 'x')`, [tenant.id, invoice.id, owner]);
+  await finds('supplier_not_in_books');
+  await sql('ALTER TABLE supplier_payments DISABLE TRIGGER USER');
+  await sql(`DELETE FROM supplier_payments WHERE idempotency_key = 'x'`);
+
   await sql('ALTER TABLE bookings DROP CONSTRAINT bookings_no_double');
   const later = await book(5, 1);
   await sql(`UPDATE bookings SET room_id = $2, arrival = $3, departure = $4 WHERE id = $1`, [later.id, rooms[0].id, plus(0), plus(1)]);
@@ -105,6 +133,53 @@ test('quiet when all is well, and every fault is named', async t => {
   const seen = await admin('GET', '/platform/monitor');
   assert.equal(seen.runs[0].problems[0].tenant, 'Hotel');
   await assert.rejects(own('GET', '/platform/monitor'), /401/);
+});
+
+test('moving to a plan with accounts opens the books with what the business has', async t => {
+  const server = createApp(pool, 'secret', { loginLimit: 1000 });
+  await new Promise<void>(r => server.listen(0, r));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const call = async (token: string | null, method: string, path: string, body?: object) => {
+    const r = await fetch(base + path, { method, body: body && JSON.stringify(body), headers: token ? { authorization: `Bearer ${token}` } : {} });
+    const data = await r.json() as any;
+    assert.ok(r.ok, `${method} ${path}: ${r.status} ${JSON.stringify(data)}`);
+    return data;
+  };
+  const admin = (await call(null, 'POST', '/auth/login', { tenantId: 'platform', email: 'root@dineflow', password: 'platform-pass' })).token;
+  const { tenant } = await call(admin, 'POST', '/platform/tenants', { name: 'Grows', country: 'LK', currency: 'LKR', timezone: 'Asia/Colombo', planCode: 'restaurant', ownerEmail: 'o@g', ownerPassword: 'owner-pass-1' });
+  const token = (await call(null, 'POST', '/auth/login', { tenantId: tenant.id, email: 'o@g', password: 'owner-pass-1' })).token;
+  const own = (method: string, path: string, body?: object) => call(token, method, path, body);
+  const plan = (planCode: string) => call(admin, 'POST', `/platform/tenants/${tenant.id}/subscription`, { planCode });
+  const books = async () => Object.fromEntries((await own('GET', '/reports/trial-balance')).rows.map((r: any) => [r.code, r.debitMinor - r.creditMinor]));
+  const mine = async () => (await runMonitor(pool))!.filter(p => p.tenantId === tenant.id);
+
+  const outlet = await own('POST', '/outlets', { name: 'Main' });
+  const tea = await own('POST', '/ingredients', { name: 'Tea', unit: 'g' });
+  const cup = await own('POST', '/menu/items', { name: 'Cup', priceMinor: 300 });
+  await own('POST', `/menu/items/${cup.id}/recipe`, { lines: [{ ingredientId: tea.id, qty: 10 }] });
+  await own('POST', '/stock/receipts', { idempotencyKey: key(), outletId: outlet.id, ingredientId: tea.id, qty: 100, totalCostMinor: 1000 });
+  await own('POST', '/shifts', { outletId: outlet.id, openingFloatMinor: 2000 });
+  const sell = async () => {
+    const o = await own('POST', '/orders', { idempotencyKey: key(), outletId: outlet.id, type: 'takeaway', items: [{ itemId: cup.id, qty: 1 }] });
+    await own('POST', `/orders/${o.id}/payments`, { idempotencyKey: key(), amountMinor: 300, method: 'cash' });
+    await own('POST', `/orders/${o.id}/status`, { status: 'completed' });
+  };
+  await sell();
+  await plan('pro');
+  let b = await books();
+  assert.deepEqual([b['1000'], b['1200'], b['3000'], b['4000']], [2300, 900, -3200, 0]);
+  await sell();
+  assert.deepEqual(await mine(), []);
+
+  // Away from accounts and back again: only the difference is carried over.
+  await plan('restaurant');
+  await sell();
+  await plan('pro');
+  b = await books();
+  assert.deepEqual([b['1000'], b['1200'], b['3000'], b['4000']], [2900, 700, -3400, -300]);
+  await sell();
+  assert.deepEqual(await mine(), []);
 });
 
 test('the website quotes the same plans, prices and limits that are sold', async () => {

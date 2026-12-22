@@ -168,12 +168,10 @@ export async function createOrder(
     if (!outlet.rows[0]) return { error: 'invalid_outlet' as const };
     let tableLabel = input.tableLabel ?? null;
     if (input.reservationId) {
-      const seated = await client.query(
-        `SELECT t.label FROM reservations r JOIN dining_tables t ON t.id = r.table_id WHERE r.id = $1 AND r.outlet_id = $2 AND r.status = 'seated'`,
-        [input.reservationId, input.outletId],
-      );
+      // Held, so the party cannot be marked as gone, or moved, while their order is being added.
+      const seated = await client.query(`SELECT table_id FROM reservations WHERE id = $1 AND outlet_id = $2 AND status = 'seated' FOR SHARE`, [input.reservationId, input.outletId]);
       if (!seated.rows[0]) return { error: 'invalid_reservation' as const };
-      tableLabel = seated.rows[0].label;
+      tableLabel = (await client.query('SELECT label FROM dining_tables WHERE id = $1', [seated.rows[0].table_id])).rows[0].label;
     }
 
     const lines: OrderLineRow[] = [];
@@ -425,6 +423,12 @@ export async function listShifts(pool: Db, tenantId: string): Promise<ShiftRow[]
     WHERE s.closed_at IS NULL OR s.id IN (SELECT id FROM cash_shifts ORDER BY opened_at DESC LIMIT 100)
        OR s.id IN (SELECT DISTINCT ON (outlet_id) id FROM cash_shifts WHERE closed_at IS NOT NULL ORDER BY outlet_id, closed_at DESC)
     ORDER BY s.opened_at DESC`)).rows.map(toShift));
+}
+
+export async function cashInDrawers(pool: Db, tenantId: string): Promise<number> {
+  const latest = new Map<string, ShiftRow>();
+  for (const s of await listShifts(pool, tenantId)) if (!latest.has(s.outletId)) latest.set(s.outletId, s); // newest first
+  return [...latest.values()].reduce((sum, s) => sum + (s.countedMinor === null ? s.expectedMinor : s.countedMinor - (s.bankedMinor ?? 0)), 0);
 }
 
 export async function openShift(pool: Db, ctx: { user: F.PgUser; tenantId: string }, outletId: string, floatMinor: number, note: string | null): Promise<ShiftRow | { error: 'shift_already_open' | 'float_differs_from_last_count' }> {

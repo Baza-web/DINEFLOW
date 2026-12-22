@@ -92,6 +92,8 @@ test('seat, order, change table, pay, and only then free the table', async () =>
   const o = (await t.call('POST', '/orders', { ...order, idempotencyKey: key() })).body;
   assert.equal(o.tableLabel, '1');
   const floor = (await t.call('GET', `/dining/tables?outletId=${t.outlet.id}`)).body;
+  await t.call('POST', '/outlets', { name: 'No tables' });
+  assert.deepEqual((await t.call('GET', '/dining/outlets')).body, [t.outlet.id]);
   assert.equal(floor[0].seatedId, r.id);
   assert.equal(floor[0].openOrders, 1);
   const moved = (await act(t, r.id, 'change', { tableId: floor[1].id })).body;
@@ -101,6 +103,37 @@ test('seat, order, change table, pay, and only then free the table', async () =>
   await t.call('POST', `/orders/${o.id}/payments`, { idempotencyKey: key(), method: 'cash', amountMinor: 1000 });
   assert.equal((await act(t, r.id, 'finish')).body.status, 'done');
   assert.equal((await act(t, other.id, 'seat')).status, 200);
+});
+
+test('a table is not finished while any order for it is unpaid, refunded ones included', async () => {
+  const t = await setup('unpaid');
+  const item = (await t.call('POST', '/menu/items', { name: 'Curry', priceMinor: 1000 })).body;
+  const seat = async () => { const r = (await reserve(t, '19:00', 2)).body; await act(t, r.id, 'seat'); return r.id as string; };
+  const order = (reservationId: string) => t.call('POST', '/orders', { idempotencyKey: key(), outletId: t.outlet.id, type: 'dine_in', items: [{ itemId: item.id, qty: 1 }], reservationId });
+  const id = await seat();
+  const o = (await order(id)).body;
+  const p = (await t.call('POST', `/orders/${o.id}/payments`, { idempotencyKey: key(), method: 'cash', amountMinor: 1000 })).body;
+  await t.call('POST', `/orders/${o.id}/refunds`, { idempotencyKey: key(), paymentId: p.id, amountMinor: 1000, reason: 'wrong card' });
+  assert.equal((await act(t, id, 'finish')).body.error, 'orders_not_paid');
+  await t.call('POST', `/orders/${o.id}/status`, { status: 'cancelled' });
+  assert.equal((await act(t, id, 'finish')).status, 200);
+
+  // An order placed just as the table is finished lands before it, which stops the finish, or not at all.
+  for (let i = 0; i < 20; i++) {
+    const r = await seat();
+    const [placed, finished] = await Promise.all([order(r), act(t, r, 'finish')]);
+    assert.equal(placed.status === 201, finished.status !== 200, `${placed.status} and ${finished.status}`);
+    if (placed.status === 201) { await t.call('POST', `/orders/${placed.body.id}/status`, { status: 'cancelled' }); await act(t, r, 'finish'); }
+  }
+});
+
+test('a party coming now is not given a table where walk-in guests are sitting', async () => {
+  const t = await setup('walkin', [['1', 2], ['2', 2]], 'r', 'UTC');
+  const item = (await t.call('POST', '/menu/items', { name: 'Tea', priceMinor: 100 })).body;
+  await t.call('POST', '/orders', { idempotencyKey: key(), outletId: t.outlet.id, type: 'dine_in', tableLabel: '1', items: [{ itemId: item.id, qty: 1 }] });
+  const now = new Date().toISOString();
+  assert.equal((await reserve(t, now.slice(11, 16), 2, { date: now.slice(0, 10), minutes: 60 })).body.table, '2');
+  assert.equal((await reserve(t, '12:00', 2)).body.table, '1');
 });
 
 test('two parties cannot be seated at one table at the same moment', async () => {

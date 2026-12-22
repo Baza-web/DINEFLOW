@@ -43,6 +43,8 @@ section[id] { scroll-margin-top: 40px; }
 .feature.flip > div { order: 2; }
 .feature p, .wide p, .next p, .prices > p { margin-top: 16px; color: var(--muted); }
 .feature .phone { justify-self: center; }
+.feature .plan, .wide .plan { margin-top: 20px; color: var(--accent-text); font-size: 15px; font-weight: 650; }
+.slide { min-width: 0; }
 .wide { border-top: 1px solid var(--line); }
 .wide .screen { margin-top: 40px; }
 .next { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 24px; margin-block: 8px; padding: clamp(28px, 4vw, 52px) !important; border-radius: 18px; background: #fef6e0; }
@@ -65,7 +67,7 @@ section[id] { scroll-margin-top: 40px; }
 .price strong { display: block; color: var(--text); font-size: 34px; font-weight: 800; line-height: 1.2; letter-spacing: -.03em; }
 .plans dl { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; margin: 18px 0; padding: 12px 0; border-block: 1px solid var(--line); font-size: 15px; }
 .plans dt { color: var(--muted); }
-.plans dd { font-weight: 700; }
+.plans dd { font-weight: 700; text-align: right; }
 .plans li { font-size: 15px; line-height: 1.45; }
 .plans li + li { margin-top: 10px; }
 
@@ -93,8 +95,10 @@ footer nav { display: flex; gap: 24px; margin-left: auto; }
   .top nav { order: 3; width: 100%; margin: 0; gap: 24px; }
   .next .cta { width: 100%; }
   footer nav { margin-left: 0; }
-  .shot .screen { width: 720px; max-width: none; }
-  .shot { overflow-x: auto; }
+  .slide { margin-inline: calc(var(--gutter) * -1); padding: 0 var(--gutter) 28px; overflow-x: auto; }
+  .slide .screen { width: 640px; max-width: none; }
+  .pair-shot { display: grid; gap: 28px; padding: 0; }
+  .pair-shot .phone { position: static; justify-self: center; order: -1; width: min(290px, 100%); border-radius: 26px; }
 }
 @media (max-width: 520px) { .plans article { grid-template-columns: minmax(0, 1fr); } .plans ul { grid-column: 1; grid-row: auto; margin-top: 18px; } }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

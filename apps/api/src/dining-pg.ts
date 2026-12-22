@@ -26,13 +26,19 @@ export interface Reservation {
 }
 const get = async (client: pg.PoolClient, id: string): Promise<Reservation> => (await client.query(`${SELECT} WHERE r.id = $1`, [id])).rows[0];
 
+export async function outletsWithTables(db: Db, tenantId: string): Promise<string[]> {
+  return withTenant(db, tenantId, async client => (await client.query('SELECT DISTINCT outlet_id FROM dining_tables WHERE active')).rows.map(r => r.outlet_id));
+}
+
+const OPEN_ORDERS = `(SELECT COUNT(*)::int FROM orders o WHERE o.outlet_id = t.outlet_id AND o.type = 'dine_in' AND lower(o.table_label) = lower(t.label) AND o.status NOT IN ('completed','cancelled'))`;
+
 // The floor as it is now. A table counts as in use when a party is seated at it, or when the till has
 // an unfinished dine-in order for it (guests who walked in).
 export async function floor(db: Db, tenantId: string, outletId: string) {
   return withTenant(db, tenantId, async client => (await client.query(
     `SELECT t.id, t.label, t.area, t.seats, t.active,
             (SELECT r.id FROM reservations r WHERE r.table_id = t.id AND r.status = 'seated' ORDER BY r.starts_at DESC LIMIT 1) AS "seatedId",
-            (SELECT COUNT(*)::int FROM orders o WHERE o.outlet_id = t.outlet_id AND o.type = 'dine_in' AND lower(o.table_label) = lower(t.label) AND o.status NOT IN ('completed','cancelled')) AS "openOrders"
+            ${OPEN_ORDERS} AS "openOrders"
      FROM dining_tables t WHERE t.outlet_id = $1 ORDER BY t.area, length(t.label), t.label`, [outletId])).rows);
 }
 
@@ -59,11 +65,13 @@ interface When { date: string; time: string; minutes: number }
 async function span(client: pg.PoolClient, tenantId: string, w: When): Promise<{ from: Date; to: Date; past: boolean }> {
   return (await client.query(`SELECT s AS "from", s + $4 * interval '1 minute' AS "to", s < now() - interval '30 minutes' AS past FROM (SELECT ${LOCAL_START} AS s) x`, [w.date, w.time, tenantId, w.minutes])).rows[0];
 }
-// Smallest first, so big tables stay free for big parties.
+// Smallest first, so big tables stay free for big parties. For a party coming now, a table where
+// guests are still sitting is not free, whatever the reservations say.
 const freeTables = async (client: pg.PoolClient, q: { outletId: string; from: Date; to: Date; party: number; except?: string }) => (await client.query(
   `SELECT t.id, t.label, t.area, t.seats FROM dining_tables t
    WHERE t.outlet_id = $1 AND t.active AND t.seats >= $4
      AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.table_id = t.id AND r.status IN ('booked','seated') AND r.id IS DISTINCT FROM $5::uuid AND tstzrange(r.starts_at, r.ends_at) && tstzrange($2, $3))
+     AND ($2 > now() + interval '15 minutes' OR (${OPEN_ORDERS} = 0 AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.table_id = t.id AND r.status = 'seated' AND r.id IS DISTINCT FROM $5::uuid)))
    ORDER BY t.seats, length(t.label), t.label`, [q.outletId, q.from, q.to, q.party, q.except ?? null])).rows as { id: string; label: string; area: string; seats: number }[];
 
 export async function free(db: Db, tenantId: string, q: When & { outletId: string; party: number }) {
@@ -131,7 +139,8 @@ export async function move(db: Db, ctx: Ctx, id: string, status: 'seated' | 'don
     if (status === 'done') {
       const owing = (await client.query(
         `SELECT 1 FROM orders o WHERE o.reservation_id = $1 AND o.status NOT IN ('cancelled','completed')
-           AND o.total_minor > (SELECT COALESCE(SUM(p.amount_minor), 0) FROM payments p WHERE p.order_id = o.id AND p.status = 'captured') LIMIT 1`, [id])).rows[0];
+           AND o.total_minor > (SELECT COALESCE(SUM(p.amount_minor), 0) FROM payments p WHERE p.order_id = o.id AND p.status = 'captured')
+                             - (SELECT COALESCE(SUM(f.amount_minor), 0) FROM refunds f WHERE f.order_id = o.id) LIMIT 1`, [id])).rows[0];
       if (owing) return { error: 'orders_not_paid' };
     }
     // Leaving early hands the rest of the time back; the row still needs an end after its start.
