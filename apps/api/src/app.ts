@@ -74,6 +74,9 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
     if (!a || a.resetAt < now) { attempts.set(key, { count: 1, resetAt: now + 60_000 }); return false; }
     return ++a.count > loginLimit;
   };
+  // Only failures count: tills sharing one login must not lock each other out. Clearing the
+  // counter instead would let a same-email user in another tenant reset it between guesses.
+  const attemptSucceeded = (key: string) => { const a = attempts.get(key); if (a) a.count--; };
 
   const send = (res: ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, { 'content-type': 'application/json' });
@@ -154,13 +157,15 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
         if (typeof email !== 'string' || email.length > 254) return send(res, 401, { error: 'invalid_credentials' });
         // Taken before the password is checked, so a password change in the meantime ends this session.
         const startedAt = Date.now();
-        if (tooManyAttempts(`${req.socket.remoteAddress}|${email.toLowerCase()}`)) return send(res, 429, { error: 'too_many_attempts' });
+        const key = `${req.socket.remoteAddress}|${email.toLowerCase()}`;
+        if (tooManyAttempts(key)) return send(res, 429, { error: 'too_many_attempts' });
         // Accept a tenant id, or an exact, unique tenant name (for the login form).
         const scope: string | null | undefined = tenantId === 'platform' ? null : str(tenantId);
         const user = scope !== undefined && str(email) ? await F.findUserForLogin(pool, scope, email) : undefined;
         if (!user || !user.active || typeof password !== 'string' || !F.verifyPassword(password, user.passwordHash)) {
           return send(res, 401, { error: 'invalid_credentials' });
         }
+        attemptSucceeded(key);
         await F.logLogin(pool, user);
         return send(res, 200, await sessionView(user, startedAt));
       }

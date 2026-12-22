@@ -57,6 +57,18 @@ test('login returns what the app needs; refresh keeps the original sign-in time 
   assert.equal((await api(noStart, 'GET', '/users')).status, 401);
 });
 
+test('wrong passwords lock the login for a while; right ones never do', async () => {
+  const t = await setup('limit');
+  const strict = createApp(pool, 'secret', { loginLimit: 3 });
+  await new Promise<void>(r => strict.listen(0, r));
+  const attempt = async (password: string) => (await fetch(`http://127.0.0.1:${(strict.address() as AddressInfo).port}/auth/login`, { method: 'POST', body: JSON.stringify({ tenantId: t.tenantId, email: 'o@limit', password }) })).status;
+  try {
+    for (let i = 0; i < 5; i++) assert.equal(await attempt('owner-pass-1'), 200);
+    assert.deepEqual([await attempt('x'), await attempt('x'), await attempt('owner-pass-1'), await attempt('x')], [401, 401, 200, 401]);
+    assert.equal(await attempt('owner-pass-1'), 429);
+  } finally { strict.close(); }
+});
+
 test('changing a password signs out every other session immediately', async () => {
   const t = await setup('s2');
   const other = (await login(t.tenantId, 'o@s2', 'owner-pass-1')).body.token;
