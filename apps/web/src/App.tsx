@@ -1,5 +1,5 @@
 import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Banknote, BookOpen, Building2, ChefHat, CircleUserRound, Handshake, History, Landmark, LayoutDashboard, Menu as MenuIcon, Package, Plus, ReceiptText, Truck, Users, type LucideIcon } from 'lucide-react';
+import { Armchair, Banknote, BedDouble, BookOpen, Building2, ChefHat, CircleUserRound, Handshake, History, Landmark, LayoutDashboard, Menu as MenuIcon, Package, Plus, ReceiptText, Truck, Users, type LucideIcon } from 'lucide-react';
 import { can, getSession, hasModule, post, renewSession, setSession, useCutOff, useSession, type Session } from './lib/api';
 import { chooseOutlet, loadOutlets, useOutlets, useRoute } from './lib/hooks';
 import { errorText, words } from './lib/format';
@@ -16,6 +16,8 @@ import { Orders } from './screens/Orders';
 import { Platform } from './screens/Platform';
 import { Pos } from './screens/Pos';
 import { Purchasing } from './screens/Purchasing';
+import { Rooms } from './screens/Rooms';
+import { Tables } from './screens/Tables';
 import { Team } from './screens/Team';
 
 interface Screen { id: string; label: string; short?: string; icon: LucideIcon; group: string; module: string; needs: string[]; or?: string[]; show: (parts: string[]) => ReactNode }
@@ -23,16 +25,18 @@ interface Screen { id: string; label: string; short?: string; icon: LucideIcon; 
 // often people need it: a phone's bottom bar takes the first few.
 const SCREENS: Screen[] = [
   { id: 'dashboard', label: 'Dashboard', short: 'Home', icon: LayoutDashboard, group: '', module: 'pos', needs: ['report.sales.view'], show: () => <Dashboard /> },
+  { id: 'rooms', label: 'Rooms', icon: BedDouble, group: 'Guests', module: 'hotel', needs: ['hotel.booking.view'], or: ['hotel.housekeeping.update'], show: p => <Rooms parts={p} /> },
   { id: 'pos', label: 'New order', short: 'Sell', icon: Plus, group: 'Sell', module: 'pos', needs: ['pos.order.create', 'menu.item.view'], show: () => <Pos /> },
   { id: 'orders', label: 'Orders', icon: ReceiptText, group: 'Sell', module: 'pos', needs: ['pos.order.view'], show: p => <Orders parts={p} /> },
   { id: 'kitchen', label: 'Kitchen', icon: ChefHat, group: 'Sell', module: 'pos', needs: ['kds.ticket.view'], show: () => <Kitchen /> },
+  { id: 'tables', label: 'Tables', icon: Armchair, group: 'Guests', module: 'dining', needs: ['dining.reservation.view'], show: p => <Tables parts={p} /> },
   { id: 'cash', label: 'Cash drawer', short: 'Cash', icon: Banknote, group: 'Sell', module: 'pos', needs: ['pos.shift.view'], show: () => <Cash /> },
   { id: 'menu', label: 'Menu', icon: BookOpen, group: 'Manage', module: 'pos', needs: ['menu.item.view'], show: () => <Menu /> },
   { id: 'inventory', label: 'Inventory', icon: Package, group: 'Manage', module: 'inventory', needs: ['inv.stock.view', 'inv.ingredient.view'], show: p => <Inventory parts={p} /> },
   { id: 'purchasing', label: 'Purchasing', icon: Truck, group: 'Manage', module: 'procurement', needs: ['proc.po.view'], show: p => <Purchasing parts={p} /> },
   { id: 'finance', label: 'Finance', icon: Landmark, group: 'Manage', module: 'finance', needs: ['fin.report.view'], or: ['fin.journal.view', 'fin.account.view'], show: p => <Finance parts={p} /> },
   { id: 'team', label: 'Team', icon: Users, group: 'Business', module: 'organisation', needs: ['iam.user.view'], show: p => <Team parts={p} /> },
-  { id: 'organisation', label: 'Organisation', short: 'Outlets', icon: Building2, group: 'Business', module: 'organisation', needs: ['org.outlet.view'], show: () => <Organisation /> },
+  { id: 'organisation', label: 'Organisation', short: 'Outlets', icon: Building2, group: 'Business', module: 'organisation', needs: ['org.outlet.view', 'org.brand.view'], show: () => <Organisation /> },
   { id: 'franchise', label: 'Franchise', icon: Handshake, group: 'Business', module: 'franchise', needs: ['franchise.agreement.view'], show: p => <Franchise parts={p} /> },
   { id: 'activity', label: 'Activity', icon: History, group: 'Business', module: 'organisation', needs: ['iam.audit.view'], show: () => <Activity /> },
 ];

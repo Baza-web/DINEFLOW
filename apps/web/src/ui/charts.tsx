@@ -7,7 +7,8 @@ function niceMax(v: number) {
   return [1, 2, 2.5, 5, 10].map(m => m * p).find(m => m >= v)!;
 }
 
-export function DailySales({ days }: { days: { date: string; salesMinor: number; orders: number }[] }) {
+// `unit` is what is counted beside the money: orders sold, or rooms.
+export function DailySales({ days, unit = 'order' }: { unit?: string; days: { date: string; salesMinor: number; orders: number }[] }) {
   const box = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(0);
   const [active, setActive] = useState<number | null>(null);
@@ -35,7 +36,7 @@ export function DailySales({ days }: { days: { date: string; salesMinor: number;
   return (
     <div className="chart" ref={box} onPointerLeave={() => setActive(null)}>
       {w > 0 && (
-        <svg width={w} height={H} role="group" aria-label="Sales for each day. Use the arrow keys to read each day.">
+        <svg width={w} height={H} role="group" aria-label="Income for each day. Use the arrow keys to read each day.">
           {[...new Set([min, 0, max / 2, max])].map(v => (
             <g key={v}><line x1={left} x2={w} y1={y(v)} y2={y(v)} className={v === 0 ? 'axis' : 'grid'} /><text x={left - 8} y={y(v) + 4} textAnchor="end">{moneyShort(v)}</text></g>
           ))}
@@ -46,7 +47,7 @@ export function DailySales({ days }: { days: { date: string; salesMinor: number;
                 {d.salesMinor !== 0 && <path d={bar(x, d.salesMinor)} className={active === i ? 'bar on' : 'bar'} />}
                 {(days.length - 1 - i) % labelEvery === 0 && <text x={left + (i + .5) * step} y={H - 6} textAnchor="middle">{day(d.date, days.length <= 7 ? { weekday: 'short', day: 'numeric' } : { day: 'numeric', month: 'short' })}</text>}
                 <rect x={left + i * step} y={0} width={step} height={H - bottom} className="hit" tabIndex={i === (active ?? days.length - 1) ? 0 : -1}
-                  role="img" aria-label={`${day(d.date)}: ${money(d.salesMinor)}, ${plural(d.orders, 'order')}`}
+                  role="img" aria-label={`${day(d.date)}: ${money(d.salesMinor)}, ${plural(d.orders, unit)}`}
                   onPointerEnter={() => setActive(i)} onPointerDown={() => setActive(i)} onFocus={() => setActive(i)} onBlur={() => setActive(null)}
                   onKeyDown={e => {
                     const n = e.key === 'ArrowLeft' ? i - 1 : e.key === 'ArrowRight' ? i + 1 : i;
@@ -59,7 +60,7 @@ export function DailySales({ days }: { days: { date: string; salesMinor: number;
           })}
         </svg>
       )}
-      {at && <div className="tip" style={{ left: Math.min(Math.max(left + (active! + .5) * step, 80), w - 80) }} aria-hidden><strong>{money(at.salesMinor)}</strong><span>{plural(at.orders, 'order')} · {day(at.date)}</span></div>}
+      {at && <div className="tip" style={{ left: Math.min(Math.max(left + (active! + .5) * step, 80), w - 80) }} aria-hidden><strong>{money(at.salesMinor)}</strong><span>{plural(at.orders, unit)} · {day(at.date)}</span></div>}
     </div>
   );
 }

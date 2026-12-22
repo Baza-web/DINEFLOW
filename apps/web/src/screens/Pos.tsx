@@ -22,6 +22,7 @@ function setDraft(patch: Partial<Draft>) { draft = { ...draft, ...patch }; liste
 const useDraft = () => useSyncExternalStore(l => { listeners.add(l); return () => listeners.delete(l); }, () => draft);
 // Starts an order for a party that has just been seated.
 export function orderFor(s: Seated) { draftOwner = getSession()?.userId ?? ''; chooseOutlet(s.outletId); setDraft({ ...EMPTY, seated: s }); go('pos'); }
+export function orderAt(outletId: string, table: string) { draftOwner = getSession()?.userId ?? ''; chooseOutlet(outletId); setDraft({ ...EMPTY, table }); go('pos'); }
 
 export function Pos() {
   const me = getSession()?.userId ?? '';

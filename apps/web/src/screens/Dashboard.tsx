@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { Banknote, CheckCircle2, ChevronRight, Circle, ClipboardCheck, CreditCard, FileWarning, PackageOpen, ReceiptText, type LucideIcon } from 'lucide-react';
-import { api, can, getSession } from '../lib/api';
-import { count, day, money, plural, words } from '../lib/format';
+import { api, can, getSession, hasModule } from '../lib/api';
+import { addDays, count, day, money, percent, plural, words } from '../lib/format';
 import { useLoad, useOutlets } from '../lib/hooks';
-import type { Dashboard as Data, MenuItem } from '../lib/types';
+import type { Dashboard as Data, MenuItem, Occupancy } from '../lib/types';
 import { DailySales, RankedBars } from '../ui/charts';
 import { Loading, Page, Segmented, Stat, Table } from '../ui/ui';
 
@@ -28,6 +28,7 @@ export function Dashboard() {
         <Stat label={`Orders, ${days} days`} value={count(d.current.orders)} now={d.current.orders} before={d.previous.orders} />
         <Stat label="Average order" value={d.current.averageOrderMinor === null ? '–' : money(d.current.averageOrderMinor)} now={d.current.averageOrderMinor} before={d.previous.averageOrderMinor} />
       </div>
+      {hasModule('hotel') && can('hotel.booking.view') && <RoomStats outletId={outletId} today={d.today} days={Number(days)} />}
       <div className="split">
         <section className="card">
           <header className="card-head">
@@ -52,6 +53,21 @@ export function Dashboard() {
         </section>
       </div>
     </Page>
+  );
+}
+
+// Room income is counted by the night, not when the guest pays, so it stands apart from the sales above.
+function RoomStats({ outletId, today, days }: { outletId: string; today: string; days: number }) {
+  const { data: r } = useLoad(() => api<Occupancy>('GET', `/hotel/report?from=${addDays(today, 1 - days)}&to=${today}${outletId ? `&outletId=${outletId}` : ''}`), [outletId, today, days], 60_000);
+  if (!r?.rooms) return null;
+  const tonight = r.daily.at(-1)!;
+  return (
+    <div className="stats">
+      <Stat label="Rooms sold tonight" value={`${tonight.sold} of ${r.rooms}`} note={<a href="#/rooms">See rooms</a>} />
+      <Stat label={`Room income, ${days} nights`} value={money(r.revenueMinor)} />
+      <Stat label={`Occupancy, ${days} nights`} value={percent(Math.round((r.occupancyBp ?? 0) / 10) * 10)} />
+      <Stat label="Average price a night" value={r.averageRateMinor === null ? '–' : money(r.averageRateMinor)} />
+    </div>
   );
 }
 

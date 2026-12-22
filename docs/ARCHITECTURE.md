@@ -290,3 +290,30 @@ Migrations `0009_operations.sql` and `0010_books_agree.sql`.
 - Below 860 px the sidebar becomes a bottom bar and each table row becomes a labelled card.
 - Error codes from the API are turned into sentences in one place, `errorText` in `lib/format.ts`. A new code needs a line there.
 - The look follows "UI/UX design direction" in `CLAUDE.md`.
+
+## 26. Hotel, reservations, plans, monitor, demo and website
+
+**Plans** (replaces the three-tier list in §19): Street $9, Restaurant $49, Pro $199, Hotel $599, Enterprise $1,500, in `DEFAULT_PLANS`. Prices are only shown; nothing is charged.
+
+**Hotel** (`hotel.ts`, `hotel-pg.ts`, migration 0011; module `hotel`)
+- A booking holds a room for its nights, one `booking_nights` row each, priced by season, then weekend, then the normal rate. A database constraint stops a room being sold twice for a night.
+- Lock order adds booking, room type and room between the order and the cash shift (§24).
+- A guest's bill is a list of entries that are never edited. Before arrival its total sits in 2300, money held for guests; check-in moves it to 1150, owed by guests in house.
+- The server charges passed nights every ten minutes. Each night has a fixed key, so it is charged once.
+
+| Action | Debit | Credit |
+|---|---|---|
+| Room night / extra charge | 1150 | 4300 / 4400 |
+| Restaurant order signed to the room | 1150 | 4000 |
+| Money taken off the bill | 4100 | 1150 |
+| Guest pays in cash / card / bank transfer | 1000 / 1010 / 1020 | 1150, or 2300 before arrival |
+| Deposit kept on cancellation | 2300 | 4500 |
+| Supplies used cleaning a room | 5150 | 1200 |
+
+**Reservations** (`dining.ts`, `dining-pg.ts`; module `dining`). The smallest free table that fits is chosen; a constraint stops two parties holding one table at overlapping times. Orders belong to the reservation, so they follow the party to another table. Guests are shared with the hotel (`guests-pg.ts`): same name and phone means same guest.
+
+**Monitor** (`monitor.ts`). Every hour, and on request under Platform > Health, it compares every tenant's books with its sales, stock, cash, suppliers, guest bills and bookings, in one database snapshot. It only reads and reports. `monitor.test.ts` plants each fault and expects it to be named.
+
+**Demo** (`npm run demo`, `demo.ts`). Builds four businesses through the real API, one day at a time, then runs the monitor. It refuses a database that already has restaurants, and shifts dates in ways only a throwaway database should see.
+
+**Website** (`apps/web/src/site/`). `/restaurants` and `/hotels` are turned into plain HTML at build time and need no JavaScript; `/` stays the app. The pictures are the product showing demo data. Every claim there must be true of the product today.

@@ -235,4 +235,14 @@ test('hotel data and actions stay inside the plan, the role and the tenant', asy
   const desk = await login(a.tenantId, 'desk@a', 'desk-pass-1');
   assert.equal((await api(desk, 'POST', `/hotel/bookings/${booking.id}/adjustments`, { idempotencyKey: key(), amountMinor: 1, reason: 'x' })).status, 403);
   assert.equal((await api(desk, 'POST', '/hotel/bookings', { idempotencyKey: key(), outletId: a.outlet.id, roomTypeId: a.typeId, arrival: a.today, departure: plus(a.today, 1), guest: { name: 'X' }, guestsCount: 1, rateMinor: 1 })).status, 403);
+
+  const cleaning = (await a.call('POST', '/roles', { name: 'Cleaning', permissions: ['hotel.housekeeping.update'] })).body;
+  await a.call('POST', '/users', { email: 'clean@a', password: 'clean-pass-1', roleIds: [cleaning.id] });
+  const cleaner = await login(a.tenantId, 'clean@a', 'clean-pass-1');
+  const seen = await api(cleaner, 'GET', '/hotel/setup');
+  assert.equal(seen.body.rooms.length, 2);
+  assert.ok(!JSON.stringify(seen.body).includes('Ama'), 'housekeeping sees rooms, not guests');
+  assert.equal((await api(cleaner, 'GET', `/hotel/bookings/${booking.id}`)).status, 403);
+  assert.equal((await api(cleaner, 'GET', '/guests?q=Ama')).status, 402, 'refused; this plan has no reservations module to allow it through either');
+  assert.equal((await api(cleaner, 'POST', `/hotel/rooms/${booking.roomId}/housekeeping`, { status: 'dirty' })).status, 200);
 });

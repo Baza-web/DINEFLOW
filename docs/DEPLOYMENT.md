@@ -25,6 +25,7 @@ Run one instance. The sign-in limit is kept in memory, so each extra instance wo
 ## 2. Web app on Vercel
 1. Vercel → New Project → import this repo, **Root Directory** `apps/web`.
 2. Environment variable: `VITE_API_URL=https://erpdineflow.baza-boutique.com`.
+   Optional: `SITE_CONTACT_EMAIL` shows an "Ask for a demo" button on the website pages. The address becomes public.
 3. Domains → add `dineflow.baza-boutique.com` and create the DNS record Vercel shows.
 4. `CORS_ORIGIN` on the API must be exactly `https://dineflow.baza-boutique.com`.
 
@@ -43,6 +44,15 @@ cd apps/web && npm ci && npm run dev
 ```
 
 A database that was migrated by hand before `npm run migrate` existed: run `node scripts/migrate.mjs --baseline 0008` once, naming the last migration it already has.
+
+## Demo data
+Fills an **empty, throwaway** database with a cart, a restaurant group, a hotel and a franchisee, by default 35 days of trading. Never use it on a database that will hold real business.
+```
+DATABASE_URL=... PLATFORM_ADMIN_EMAIL=... PLATFORM_ADMIN_PASSWORD=... DEMO_PASSWORD=... npm run demo [days]
+```
+
+## Website
+The web app also serves `/restaurants` and `/hotels`. They go public with the first Vercel deployment, so confirm the prices in `apps/web/src/site/plans.ts` and `apps/api/src/seed.ts` first.
 
 ## Tests
 `npm test` gives every test file its own temporary database, because plans are shared by all tenants and the files define them differently. The database role needs `CREATEDB` and must not be a superuser. `npm run test:nodb` runs against the database in `DATABASE_URL` instead: quicker, but files can disturb each other.

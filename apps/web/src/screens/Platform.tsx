@@ -1,42 +1,69 @@
-import { useState } from 'react';
-import { Plus, Store, Trash2 } from 'lucide-react';
+import { useState, type ReactNode } from 'react';
+import { AlertTriangle, CheckCircle2, Plus, RefreshCw, Store, Trash2 } from 'lucide-react';
 import { api, post } from '../lib/api';
-import { count, decimals, parseMoney, words } from '../lib/format';
-import { useLoad } from '../lib/hooks';
-import type { Tenant } from '../lib/types';
-import { Badge, check, Empty, Field, FormDialog, Loading, Page, SearchBox, Segmented, Stat, Table, toast } from '../ui/ui';
+import { ago, count, dateTime, decimals, parseMoney, plural, words } from '../lib/format';
+import { useLoad, useRoute } from '../lib/hooks';
+import type { Monitor, Plan, Tenant } from '../lib/types';
+import { Badge, check, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, Stat, Table, Tabs, toast, useAct } from '../ui/ui';
 
-const PLANS: [string, string][] = [['street', 'Street'], ['pro', 'Pro'], ['enterprise', 'Enterprise']];
 const STATUSES = ['trial', 'active', 'payment_pending', 'past_due', 'grace', 'suspended', 'cancelled', 'expired'];
 const WORKING = new Set(['trial', 'active', 'grace']);
 
+const price = (p: Plan) => (p.priceUsdCents === null ? 'Not for sale' : `$${count(p.priceUsdCents / 100)} a month`);
+
 export function Platform() {
-  const { data, error, reload } = useLoad(() => api<Tenant[]>('GET', '/platform/tenants'), []);
+  const tab = useRoute().parts[1] === 'health' ? 'health' : 'restaurants';
+  const { data, error, reload } = useLoad(async () => { const [tenants, plans] = await Promise.all([api<Tenant[]>('GET', '/platform/tenants'), api<Plan[]>('GET', '/platform/plans')]); return { tenants, plans }; }, []);
   const [search, setSearch] = useState('');
   const [doing, setDoing] = useState<'new' | 'franchise' | Tenant | null>(null);
-  const rows = (data ?? []).filter(t => `${t.name} ${t.country}`.toLowerCase().includes(search.trim().toLowerCase())).reverse();
+  const tabs = <Tabs base="platform" current={tab} items={[['restaurants', 'Restaurants'], ['health', 'Health']]} />;
+  if (tab === 'health') return <Health tabs={tabs} />;
+  if (!data) return <Page title="Restaurants">{tabs}<Loading error={error} retry={reload} /></Page>;
+  const { tenants, plans } = data;
+  const rows = tenants.filter(t => `${t.name} ${t.country}`.toLowerCase().includes(search.trim().toLowerCase())).reverse();
   return (
-    <Page title="Restaurants" sub="Every restaurant group on DINEFLOW" actions={<>
-      {data && data.length > 1 && <button className="ghost" onClick={() => setDoing('franchise')}>New franchise agreement</button>}
+    <Page title="Restaurants" sub="Every restaurant and hotel on DINEFLOW" actions={<>
+      {tenants.length > 1 && <button className="ghost" onClick={() => setDoing('franchise')}>New franchise agreement</button>}
       <button onClick={() => setDoing('new')}><Plus aria-hidden /> Add restaurant</button>
     </>}>
-      {!data ? <Loading error={error} retry={reload} /> : data.length === 0 ? <Empty icon={Store} title="No restaurants yet">Add the first one and give its owner their sign-in details.</Empty> : <>
-        <div className="stats"><Stat label="Restaurants" value={count(data.length)} />{PLANS.map(([c, l]) => <Stat key={c} label={l} value={count(data.filter(t => t.plan === c).length)} />)}<Stat label="Not working" value={count(data.filter(t => !WORKING.has(t.status)).length)} /></div>
+      {tabs}
+      {tenants.length === 0 ? <Empty icon={Store} title="No restaurants yet">Add the first one and give its owner their sign-in details.</Empty> : <>
+        <div className="stats">{plans.map(p => <Stat key={p.code} label={p.name} value={count(tenants.filter(t => t.plan === p.code).length)} note={price(p)} />)}<Stat label="Not working" value={count(tenants.filter(t => !WORKING.has(t.status)).length)} /></div>
         <div className="toolbar"><SearchBox label="Search by name or country" value={search} onChange={setSearch} /></div>
         <Table caption="Restaurants" rows={rows} rowKey={t => t.id} onOpen={setDoing} cols={[
-          { head: 'Restaurant', cell: t => t.name }, { head: 'Plan', cell: t => PLANS.find(p => p[0] === t.plan)?.[1] ?? t.plan ?? '–' },
+          { head: 'Restaurant', cell: t => t.name }, { head: 'Plan', cell: t => plans.find(p => p.code === t.plan)?.name ?? t.plan ?? '–' },
           { head: 'Status', cell: t => <Badge tone={t.status === 'active' ? 'ok' : WORKING.has(t.status) ? 'info' : 'bad'}>{words(t.status)}</Badge> },
           { head: 'Country', cell: t => t.country }, { head: 'Currency', cell: t => t.currency }, { head: 'Time zone', cell: t => t.timezone },
         ]} />
       </>}
-      {doing === 'new' && <NewTenant onClose={() => setDoing(null)} onDone={reload} />}
-      {doing === 'franchise' && <NewAgreement tenants={data!} onClose={() => setDoing(null)} />}
-      {doing && typeof doing === 'object' && <EditTenant t={doing} onClose={() => setDoing(null)} onDone={reload} />}
+      {doing === 'new' && <NewTenant plans={plans} onClose={() => setDoing(null)} onDone={reload} />}
+      {doing === 'franchise' && <NewAgreement tenants={tenants} onClose={() => setDoing(null)} />}
+      {doing && typeof doing === 'object' && <EditTenant t={doing} plans={plans} onClose={() => setDoing(null)} onDone={reload} />}
     </Page>
   );
 }
 
-function NewTenant({ onClose, onDone }: { onClose: () => void; onDone: () => Promise<void> }) {
+// What the hourly monitor found. It reports and never changes anything.
+function Health({ tabs }: { tabs: ReactNode }) {
+  const { data, error, reload } = useLoad(() => api<Monitor>('GET', '/platform/monitor'), [], 60_000);
+  const { busy, act } = useAct();
+  const last = data?.runs[0];
+  const about = (code: string) => data?.checks.find(c => c.code === code)?.about ?? words(code);
+  return (
+    <Page title="Health" sub="Every hour, sales, stock, bookings and guest bills are compared with the books of every restaurant" actions={<button className="ghost" disabled={busy} onClick={() => act(async () => { await api('POST', '/platform/monitor'); await reload(); }, 'Checked')}><RefreshCw aria-hidden /> {busy ? 'Checking…' : 'Check now'}</button>}>
+      {tabs}
+      {!data ? <Loading error={error} retry={reload} /> : !last ? <Empty icon={RefreshCw} title="Not checked yet">The first check runs when the server starts.</Empty> : <>
+        {Date.now() - last.at > 2 * 3_600_000 && <Notice>The last check was {ago(last.at)}. It should run every hour, so the server's background work may have stopped.</Notice>}
+        <div className="stats"><Stat label="Problems now" value={count(last.problems.length)} /><Stat label="Restaurants checked" value={count(last.tenants)} note={plural(last.checks, 'check')} /><Stat label="Last check" value={ago(last.at)} note={`Took ${last.tookMs < 1000 ? 'under a second' : plural(Math.round(last.tookMs / 1000), 'second')}`} /></div>
+        {last.problems.length > 0 && <section className="group"><h2>To look into</h2><Table caption="Problems" rows={last.problems} rowKey={p => p.check + p.tenantId} cols={[{ head: 'Restaurant', cell: p => p.tenant }, { head: 'This should hold, but does not', cell: p => about(p.check) }, { head: 'Example', cell: p => p.example }, { head: 'Found', num: true, cell: p => count(p.count) }]} /></section>}
+        <section className="group"><h2>What is checked</h2><ul className="checked card">{data.checks.map(c => { const bad = last.problems.some(p => p.check === c.code); return <li key={c.code} className={bad ? 'bad' : undefined}>{bad ? <AlertTriangle aria-label="Problem" /> : <CheckCircle2 aria-label="Fine" />}{c.about}</li>; })}</ul></section>
+        <section className="group"><h2>Earlier checks</h2><Table caption="Earlier checks" rows={data.runs.slice(1, 13)} rowKey={r => String(r.at)} cols={[{ head: 'When', cell: r => dateTime(r.at) }, { head: 'Result', cell: r => (r.problems.length ? <Badge tone="bad">{plural(r.problems.length, 'problem')}</Badge> : <Badge tone="ok">All fine</Badge>) }, { head: 'Restaurants', num: true, cell: r => count(r.tenants) }]} /></section>
+      </>}
+    </Page>
+  );
+}
+
+function NewTenant({ plans, onClose, onDone }: { plans: Plan[]; onClose: () => void; onDone: () => Promise<void> }) {
   const [f, setF] = useState({ name: '', country: '', currency: '', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, planCode: 'street', ownerEmail: '', ownerPassword: '' });
   const bind = (k: keyof typeof f) => ({ value: f[k], onChange: (e: { target: { value: string } }) => setF(s => ({ ...s, [k]: e.target.value })) });
   return (
@@ -48,7 +75,7 @@ function NewTenant({ onClose, onDone }: { onClose: () => void; onDone: () => Pro
       await post('/platform/tenants', { ...f, name: f.name.trim(), ownerEmail: f.ownerEmail.trim(), country, currency }); await onDone(); toast(`${f.name.trim()} is ready to use`);
     }}>
       <Field label="Restaurant group name" hint="The owner types this name to sign in"><input data-autofocus {...bind('name')} /></Field>
-      <Field label="Plan"><select {...bind('planCode')}>{PLANS.map(([c, l]) => <option key={c} value={c}>{l}</option>)}</select></Field>
+      <Field label="Plan"><select {...bind('planCode')}>{plans.map(p => <option key={p.code} value={p.code}>{p.name}, {price(p)}</option>)}</select></Field>
       <div className="pair"><Field label="Country"><input maxLength={2} placeholder="LK" {...bind('country')} /></Field><Field label="Currency"><input maxLength={3} placeholder="LKR" {...bind('currency')} /></Field></div>
       <Field label="Time zone" hint="Decides when a business day starts"><select {...bind('timezone')}>{[...new Set([f.timezone, ...Intl.supportedValuesOf('timeZone')])].map(z => <option key={z}>{z}</option>)}</select></Field>
       <Field label="Owner's email"><input type="email" autoComplete="off" {...bind('ownerEmail')} /></Field>
@@ -57,7 +84,7 @@ function NewTenant({ onClose, onDone }: { onClose: () => void; onDone: () => Pro
   );
 }
 
-function EditTenant({ t, onClose, onDone }: { t: Tenant; onClose: () => void; onDone: () => Promise<void> }) {
+function EditTenant({ t, plans, onClose, onDone }: { t: Tenant; plans: Plan[]; onClose: () => void; onDone: () => Promise<void> }) {
   const [plan, setPlan] = useState(t.plan ?? '');
   const [status, setStatus] = useState(t.status);
   const stops = WORKING.has(t.status) && !WORKING.has(status);
@@ -67,7 +94,7 @@ function EditTenant({ t, onClose, onDone }: { t: Tenant; onClose: () => void; on
       if (status !== t.status) await post(`/platform/tenants/${t.id}/status`, { status });
       await onDone(); toast('Changes saved');
     }}>
-      <Field label="Plan"><select value={plan} onChange={e => setPlan(e.target.value)}>{PLANS.map(([c, l]) => <option key={c} value={c}>{l}</option>)}</select></Field>
+      <Field label="Plan"><select value={plan} onChange={e => setPlan(e.target.value)}>{plans.map(p => <option key={p.code} value={p.code}>{p.name}, {price(p)}</option>)}</select></Field>
       <Field label="Status"><select value={status} onChange={e => setStatus(e.target.value)}>{STATUSES.map(s => <option key={s} value={s}>{words(s)}</option>)}</select></Field>
       {stops && <p>Everyone at {t.name} loses access straight away. Their data is kept.</p>}
       <p className="muted">Account ID {t.id}</p>

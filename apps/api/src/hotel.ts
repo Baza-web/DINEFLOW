@@ -40,7 +40,9 @@ export async function hotelRoutes(d: Deps, req: IncomingMessage, res: ServerResp
 
   // ---------- Rooms ----------
   if (route === 'GET /hotel/setup') {
-    const c = await may('hotel.booking.view');
+    // Housekeeping needs the rooms, but not who is in them.
+    const seen = await authorize(req, MODULE, 'hotel.booking.view');
+    const c = 'error' in seen ? await may('hotel.housekeeping.update') : seen;
     return c ? reply(await H.setup(pool, c.tenantId, outletId)) : true;
   }
 

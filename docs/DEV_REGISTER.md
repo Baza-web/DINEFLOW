@@ -20,6 +20,11 @@ Statuses: Not Started · Partially Implemented · Tested · Requires Configurati
 | Purchasing | Suppliers, orders with second-person approval, part deliveries, invoices matched to deliveries, supplier payments | Tested |
 | Finance | Double-entry ledger with automatic posting, profit and loss, balance sheet, journal, expenses, reversals | Tested |
 | Franchise | Flat and banded royalties with a minimum, booked by both sides | Tested |
+| Hotel | Room types, seasonal and weekend prices, bookings, check-in and out, moves and longer stays, guest bills, orders signed to the room, housekeeping with supplies, occupancy | Tested |
+| Reservations | Tables by area, best-fitting free table, seat, move, no-show, returning guests | Tested |
+| Monitor | Hourly check of every tenant's books, stock, cash and bookings | Tested |
+| Demo data | A cart, a restaurant group, a hotel and a franchisee (`npm run demo`) | Partially Implemented (run by hand; checked by the monitor) |
+| Website | `/restaurants` and `/hotels`, with prices | Requires Owner Approval (not published) |
 | Dashboard | Sales by day, best sellers, payment types, outlets, things needing attention | Tested |
 | Web app | A screen for each area above, on desktop and phone | Partially Implemented (no automated web tests) |
 | Delivery pipeline | CI on every push; Docker image; Render and Vercel configuration | Requires Configuration (accounts: G2) |
@@ -31,13 +36,14 @@ Statuses: Not Started · Partially Implemented · Tested · Requires Configurati
 | Card gateways, subscription billing | Provider accounts (G3) |
 | WhatsApp, SMS, email, delivery platforms, AI features | Credentials (G4) |
 | Tax and VAT, payroll | Rules confirmed by a professional in each country (G5) |
-| Plan prices | Owner decision (G7) |
-| Modifiers, combos, table plan, offline till | – |
-| Employees and HR, shifts and rotas, reservations, loyalty, online ordering | – |
+| Middle plan prices ($49, $199, $599) | Owner decision (G7); $9 and $1,500 are set |
+| Online room booking, booking sites (OTA), door locks | Provider accounts (G4) |
+| Modifiers, combos, offline till | – |
+| Employees and HR, shifts and rotas, loyalty, online ordering | – |
 | Batches and expiry dates, production and central kitchen | – |
 | Bank reconciliation, period close, several currencies in one tenant | – |
 | Access limited to one outlet or brand per user | – |
-| Multi-factor sign-in, monitoring, automated web tests | – |
+| Multi-factor sign-in, alerts from the monitor by message, automated web tests | – |
 | Franchise: ending an agreement, marking a statement paid, currency conversion | – |
 
 Known limits of what is built are listed at the end of `ARCHITECTURE.md` §24.

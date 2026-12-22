@@ -41,7 +41,7 @@ export function Login() {
         <label className="check"><input type="checkbox" checked={keep} onChange={e => setKeep(e.target.checked)} /> <span>Stay signed in on this device. Leave it off on a shared one.</span></label>
         {error && <Notice>{error}</Notice>}
         <button className="big" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
-        <p className="muted">Forgot your password? Ask your manager to reset it.</p>
+        <p className="muted">Forgot your password? Ask your manager to reset it.<br />New here? <a href="/restaurants">See what DINEFLOW does</a></p>
       </form>
     </main>
   );

@@ -13,13 +13,18 @@ const ACCESS: [string, string, [string, string][]][] = [
   ['Inventory', 'inventory', [['inv.stock.view', 'See stock'], ['inv.ingredient.view', 'See ingredients and recipes'], ['inv.ingredient.create', 'Add ingredients'], ['inv.stock.receive', 'Receive stock'], ['inv.stock.adjust', 'Record waste'], ['inv.stock.count', 'Count stock'], ['inv.stock.transfer', 'Transfer between outlets'], ['inv.recipe.set', 'Edit recipes'], ['report.food_cost.view', 'See food cost']]],
   ['Purchasing', 'procurement', [['proc.po.view', 'See purchase orders'], ['proc.supplier.view', 'See suppliers'], ['proc.supplier.manage', 'Add suppliers'], ['proc.po.create', 'Raise purchase orders'], ['proc.po.approve', "Approve others' purchase orders"], ['proc.po.receive', 'Receive goods'], ['proc.po.cancel', 'Cancel purchase orders'], ['proc.invoice.view', 'See supplier invoices'], ['proc.invoice.create', 'Enter supplier invoices'], ['proc.invoice.pay', 'Pay supplier invoices']]],
   ['Finance', 'finance', [['fin.report.view', 'See financial reports'], ['fin.account.view', 'See accounts'], ['fin.journal.view', 'See the journal'], ['fin.journal.post', 'Record expenses and entries'], ['fin.journal.reverse', 'Reverse entries'], ['fin.account.manage', 'Add accounts']]],
+  ['Rooms', 'hotel', [['hotel.booking.view', 'See bookings and guest bills'], ['hotel.booking.manage', 'Book, check in, check out, cancel'], ['hotel.folio.charge', 'Add charges to a guest bill'], ['hotel.folio.payment', 'Take payments from guests'], ['hotel.folio.adjust', 'Take money off bills, pay guests back'], ['hotel.rate.override', 'Give special prices'], ['hotel.housekeeping.update', 'Mark rooms clean'], ['hotel.room.manage', 'Set up rooms and prices']]],
+  ['Tables', 'dining', [['dining.reservation.view', 'See tables and reservations'], ['dining.reservation.manage', 'Take reservations, seat guests'], ['dining.table.manage', 'Set up tables']]],
   ['Franchise', 'franchise', [['franchise.agreement.view', 'See agreements'], ['franchise.royalty.view', 'See royalty statements'], ['franchise.royalty.compute', 'Work out royalties']]],
   ['Business', 'organisation', [['org.outlet.view', 'See outlets'], ['org.brand.view', 'See brands'], ['org.company.view', 'See companies'], ['org.outlet.create', 'Add outlets'], ['org.brand.create', 'Add brands'], ['org.company.create', 'Add companies'], ['iam.user.view', 'See the team'], ['iam.role.view', 'See roles'], ['iam.user.create', 'Add people, reset passwords'], ['iam.user.deactivate', 'Turn access on and off'], ['iam.role.create', 'Create roles'], ['iam.audit.view', 'See the activity log']]],
 ];
 const PRESETS: Record<string, string[]> = {
   Cashier: ['org.outlet.view', 'menu.item.view', 'pos.order.view', 'pos.order.create', 'pos.order.status', 'pos.payment.create', 'pos.payment.verify', 'pos.shift.view', 'pos.shift.manage'],
   Kitchen: ['org.outlet.view', 'kds.ticket.view', 'kds.ticket.update'],
-  Manager: [...ACCESS[0]![2], ...ACCESS[1]![2], ...ACCESS[2]![2], ...ACCESS[3]![2]].map(p => p[0]).concat('org.outlet.view', 'iam.user.view', 'iam.role.view', 'iam.user.create', 'iam.user.deactivate'),
+  Manager: [...ACCESS[0]![2], ...ACCESS[1]![2], ...ACCESS[2]![2], ...ACCESS[3]![2], ...ACCESS[5]![2], ...ACCESS[6]![2]].map(p => p[0]).concat('org.outlet.view', 'iam.user.view', 'iam.role.view', 'iam.user.create', 'iam.user.deactivate'),
+  'Front desk': ['org.outlet.view', 'hotel.booking.view', 'hotel.booking.manage', 'hotel.folio.charge', 'hotel.folio.payment', 'hotel.housekeeping.update', 'dining.reservation.view', 'dining.reservation.manage', 'pos.order.view', 'pos.shift.view', 'pos.shift.manage'],
+  Housekeeping: ['org.outlet.view', 'hotel.housekeeping.update'],
+  Waiter: ['org.outlet.view', 'menu.item.view', 'pos.order.view', 'pos.order.create', 'pos.order.status', 'dining.reservation.view', 'dining.reservation.manage'],
   Accountant: ['org.outlet.view', 'report.sales.view', 'proc.po.view', 'proc.supplier.view', 'proc.invoice.view', 'proc.invoice.create', 'proc.invoice.pay', 'inv.ingredient.view', 'pos.shift.view', ...ACCESS[4]![2].map(p => p[0])],
 };
 
@@ -98,7 +103,7 @@ function AddRole({ onClose, onDone }: { onClose: () => void; onDone: () => Promi
   const toggle = (p: string) => setPicked(s => { const n = new Set(s); if (!n.delete(p)) n.add(p); return n; });
   return (
     <FormDialog title="Create a role" submit="Create role" onClose={onClose} onSubmit={async () => { check(name.trim(), 'Enter a name.'); check(picked.size > 0, 'Choose at least one thing this role can do.'); await post('/roles', { name: name.trim(), permissions: [...picked] }); await onDone(); toast(`${name.trim()} role created`); }}>
-      <div><p className="muted">Start from</p><div className="chips">{Object.entries(PRESETS).map(([n, ps]) => <button type="button" key={n} onClick={() => { setName(n); setPicked(new Set(ps.filter(p => offered.has(p)))); }}>{n}</button>)}</div></div>
+      <div><p className="muted">Start from</p><div className="chips">{Object.entries(PRESETS).filter(([, ps]) => ps.some(p => p !== 'org.outlet.view' && offered.has(p))).map(([n, ps]) => <button type="button" key={n} onClick={() => { setName(n); setPicked(new Set(ps.filter(p => offered.has(p)))); }}>{n}</button>)}</div></div>
       <Field label="Role name"><input data-autofocus value={name} onChange={e => setName(e.target.value)} /></Field>
       <p className="muted" aria-live="polite">{plural(picked.size, 'thing')} selected</p>
       {groups.map(([label, perms]) => <fieldset key={label}><legend>{label}</legend><div className="checks">{perms.map(([p, text]) => <label className="check" key={p}><input type="checkbox" checked={picked.has(p)} onChange={() => toggle(p)} /> {text}</label>)}</div></fieldset>)}

@@ -65,3 +65,29 @@ export interface RoyaltyStatement {
   id: string; agreementId: string; periodStart: string; periodEnd: string; grossSalesMinor: number; computedRoyaltyMinor: number; royaltyDueMinor: number;
   status: 'computed' | 'invoiced' | 'paid'; role: 'franchisor' | 'franchisee';
 }
+
+// ---------- Hotel ----------
+export interface RoomType { id: string; outletId: string; name: string; sleeps: number; rateMinor: number; weekendRateMinor: number | null; supplies: { ingredientId: string; qty: number }[]; rates: { id: string; name: string; firstNight: string; lastNight: string; rateMinor: number }[] }
+export interface Room { id: string; outletId: string; roomTypeId: string; number: string; housekeeping: 'clean' | 'dirty'; inService: boolean; occupied: boolean }
+export interface HotelSetup { today: string; types: RoomType[]; rooms: Room[] }
+export interface Guest { id?: string; name: string; phone?: string | null; email?: string | null }
+export interface Booking {
+  id: string; number: number; outletId: string; roomId: string; roomNumber: string; roomTypeId: string; roomTypeName: string; guest: Guest & { id: string }; guestsCount: number;
+  arrival: string; departure: string; status: 'booked' | 'in_house' | 'checked_out' | 'cancelled' | 'no_show'; source: string; note: string | null; closedReason: string | null;
+  nights: { night: string; rateMinor: number; charged: boolean }[];
+  entries: { id: string; kind: string; description: string; amountMinor: number; orderId: string | null; at: number }[];
+  balanceMinor: number; toComeMinor: number; dueMinor: number;
+}
+export interface FreeType { roomTypeId: string; name: string; sleeps: number; totalMinor: number; nights: { night: string; rateMinor: number }[]; rooms: { id: string; number: string; clean: boolean }[] }
+export interface Occupancy { rooms: number; daily: { date: string; sold: number; revenueMinor: number }[]; sold: number; revenueMinor: number; occupancyBp: number | null; averageRateMinor: number | null; revenuePerRoomMinor: number | null }
+
+// ---------- Tables ----------
+export interface DiningTable { id: string; label: string; area: string; seats: number; active: boolean; seatedId: string | null; openOrders: number }
+export interface Reservation {
+  id: string; outletId: string; tableId: string; table: string; seats: number; party: number; status: 'booked' | 'seated' | 'done' | 'cancelled' | 'no_show'; note: string | null;
+  guest: Guest & { id: string }; date: string; time: string; minutes: number; orders: { id: string; number: number; status: string; totalMinor: number }[];
+}
+
+// ---------- Platform ----------
+export interface Plan { code: string; name: string; priceUsdCents: number | null; modules: string[]; limits: Record<string, number> }
+export interface Monitor { checks: { code: string; about: string }[]; runs: { at: number; tookMs: number; tenants: number; checks: number; problems: { check: string; tenantId: string; tenant: string; count: number; example: string }[] }[] }

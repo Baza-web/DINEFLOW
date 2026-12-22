@@ -5,13 +5,15 @@ Read `docs/ARCHITECTURE.md` and `docs/DEV_REGISTER.md` first for the full techni
 ## Who's asking
 The person directing this build identifies themselves as **Basith**. They will handle creating/providing the real platform-admin login for the admin panel themselves — don't invent or seed a production admin account as if it were real.
 
-## Product direction (set 2026-12-03)
-DINEFLOW OS is explicitly meant to serve the **full range** of restaurant businesses on one platform, tiered by plan, not by separate products:
+## Product direction (set 2026-12-03, widened 2026-12-22)
+DINEFLOW covers dining **and** hotels: carts and food courts, restaurants, franchise networks, 5-star hotels with rooms, bookings and housekeeping, and table reservations. The idea that ties it together: a hotel guest eats in the restaurant, signs it to the room and pays once at checkout. Plans run from **$9 a month (cart) to $1,500 (franchise enterprise)**; both ends are Basith's. The middle prices ($49 Restaurant, $199 Pro, $599 Hotel) are proposals Basith has not confirmed. Basith also asked for demo data, a monitor that checks the logic, and a website with hotels as its second page.
+
+One platform, tiered by plan, not by separate products:
 - **Street** — single-outlet, informal vendors (Basith's own example: a roadside chai wala). Full tenant, just the sales/ordering core — no inventory/procurement/finance complexity forced on them.
 - **Pro** — real multi-outlet restaurant businesses. Full operational stack.
 - **Enterprise** — multi-million-dollar franchise networks. No limits; franchise-specific tooling (royalty engine, etc.) targets this tier first.
 
-This is implemented as plan data (`apps/api/src/seed.ts`'s `DEFAULT_PLANS`), not separate code paths — see `docs/ARCHITECTURE.md` §19 for the verified implementation.
+This is implemented as plan data (`apps/api/src/seed.ts`'s `DEFAULT_PLANS`), not separate code paths — see `docs/ARCHITECTURE.md` §19 and §26. The website's copy of the plans is `apps/web/src/site/plans.ts`; a test keeps the two equal.
 
 **Open question for Basith**: asked to "get the logic from gem SaaS" for this tiering — never clarified what that refers to (possibly "gym SaaS," unconfirmed). The tier structure built so far comes from this project's own SaaS-pricing research, not that reference. Ask again if it resurfaces.
 
