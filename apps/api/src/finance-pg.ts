@@ -32,17 +32,23 @@ const DEFAULT_COA: [string, string, AccountType][] = [
   ['1010', 'Card & online clearing', 'asset'],
   ['1020', 'Bank', 'asset'],
   ['1100', 'Royalties receivable', 'asset'],
+  ['1150', 'Guest accounts', 'asset'],
   ['1200', 'Inventory', 'asset'],
   ['2000', 'Accounts payable', 'liability'],
   ['2100', 'Goods received not invoiced', 'liability'],
   ['2200', 'Royalties payable', 'liability'],
+  ['2300', 'Guest deposits', 'liability'],
   ['3000', "Owner's equity", 'equity'],
   ['4000', 'Food & beverage sales', 'revenue'],
   ['4100', 'Refunds & allowances', 'revenue'], // contra-revenue: normally carries a debit balance
   ['4200', 'Royalty income', 'revenue'],
+  ['4300', 'Room sales', 'revenue'],
+  ['4400', 'Other guest charges', 'revenue'],
+  ['4500', 'Cancellation charges', 'revenue'],
   ['5000', 'Cost of goods sold', 'expense'],
   ['5050', 'Supplier price differences', 'expense'],
   ['5100', 'Stock waste & count variance', 'expense'],
+  ['5150', 'Room supplies used', 'expense'],
   ['5200', 'Cash over & short', 'expense'],
   ['6000', 'Wages & salaries', 'expense'],
   ['6100', 'Rent', 'expense'],
@@ -248,7 +254,7 @@ export async function profitAndLoss(pool: Db, tenantId: string, from: string, to
   return withTenant(pool, tenantId, async client => {
     const rows = (await accountTotals(client, tenantId, from, to)).filter(r => r.amountMinor !== 0);
     const revenue = rows.filter(r => r.type === 'revenue');
-    // 50xx-51xx are the costs of the food itself; every other expense is a running cost.
+    // 50xx-51xx are what was used up to make the sale (food, room supplies); every other expense is a running cost.
     const isCostOfSales = (r: StatementRow) => r.type === 'expense' && /^5[01]/.test(r.code);
     const costOfSales = rows.filter(isCostOfSales);
     const expenses = rows.filter(r => r.type === 'expense' && !isCostOfSales(r));

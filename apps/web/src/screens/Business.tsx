@@ -38,7 +38,7 @@ export function Organisation() {
             { head: 'Outlets', num: true, cell: c => data.outlets.filter(o => o.companyId === c.id).length },
           ]} /></>}
       </>}
-      {adding && data && <AddPart kind={adding} parents={adding === 'brand' ? data.companies : adding === 'outlet' ? data.brands : []} onClose={() => setAdding(null)} onDone={async () => { await Promise.all([reload(), loadOutlets()]); }} />}
+      {adding && data && <AddPart kind={adding} parents={adding === 'brand' ? data.companies : adding === 'outlet' ? data.brands : []} onClose={() => setAdding(null)} onDone={async () => { await Promise.all([reload(), loadOutlets().catch(() => {})]); }} />}
     </Page>
   );
 }
@@ -53,7 +53,7 @@ function AddPart({ kind, parents, onClose, onDone }: { kind: Kind; parents: { id
       await post({ outlet: '/outlets', brand: '/brands', company: '/companies' }[kind], { name: name.trim(), ...(parent && (kind === 'brand' ? { companyId: parent } : { brandId: parent })) });
       await onDone(); toast(`${name.trim()} added`);
     }}>
-      <Field label="Name"><input autoFocus value={name} onChange={e => setName(e.target.value)} /></Field>
+      <Field label="Name"><input data-autofocus value={name} onChange={e => setName(e.target.value)} /></Field>
       {parents.length > 0 && <Field label={kind === 'brand' ? 'Company' : 'Brand (optional)'}><select value={parent} onChange={e => setParent(e.target.value)}><option value="">{kind === 'brand' ? 'Choose…' : 'None'}</option>{parents.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></Field>}
     </FormDialog>
   );

@@ -19,7 +19,7 @@ export interface OrderRow {
   // Money held for this order: captured payments less refunds. pendingMinor is not yet confirmed.
   paidMinor: number; pendingMinor: number;
 }
-export interface OrderPayment { id: string; method: string; amountMinor: number; refundedMinor: number; status: 'pending' | 'captured' | 'voided'; createdAt: number }
+export interface OrderPayment { id: string; method: string; amountMinor: number; refundedMinor: number; status: 'pending' | 'captured' | 'voided'; bookingId: string | null; createdAt: number }
 export interface TicketRow { id: string; tenantId: string; orderId: string; outletId: string; station: string; status: string; lines: OrderLineRow[]; orderNumber: number; orderType: string; tableLabel: string | null; note: string | null; createdAt: number }
 export interface PaymentRow { id: string; tenantId: string; orderId: string; method: string; amountMinor: number; status: 'pending' | 'captured' | 'voided'; idempotencyKey: string }
 
@@ -105,12 +105,12 @@ async function viewsOf(client: pg.PoolClient, orders: any[]): Promise<OrderRow[]
   const lines = Map.groupBy((await client.query('SELECT order_id, item_id, name, unit_price_minor, qty, station FROM order_lines WHERE order_id = ANY($1) ORDER BY id', ids)).rows, r => r.order_id as string);
   const history = Map.groupBy((await client.query('SELECT order_id, status, by, at FROM order_status_history WHERE order_id = ANY($1) ORDER BY id', ids)).rows, r => r.order_id as string);
   const payments = Map.groupBy((await client.query(
-    `SELECT p.order_id, p.id, p.method, p.amount_minor, p.status, p.created_at,
+    `SELECT p.order_id, p.id, p.method, p.amount_minor, p.status, p.booking_id, p.created_at,
             COALESCE((SELECT SUM(r.amount_minor) FROM refunds r WHERE r.payment_id = p.id), 0) AS refunded_minor
      FROM payments p WHERE p.order_id = ANY($1) ORDER BY p.created_at, p.id`, ids)).rows, r => r.order_id as string);
   return orders.map(o => {
     const own: OrderPayment[] = (payments.get(o.id) ?? []).map(p => ({
-      id: p.id, method: p.method, amountMinor: Number(p.amount_minor), refundedMinor: Number(p.refunded_minor), status: p.status, createdAt: ms(p.created_at),
+      id: p.id, method: p.method, amountMinor: Number(p.amount_minor), refundedMinor: Number(p.refunded_minor), status: p.status, bookingId: p.booking_id, createdAt: ms(p.created_at),
     }));
     const total = (status: string) => own.reduce((s, p) => (p.status === status ? s + p.amountMinor - p.refundedMinor : s), 0);
     return {
@@ -148,11 +148,11 @@ export async function lockOrder(pool: Db, tenantId: string, id: string): Promise
 }
 
 // The most recent `limit` orders, oldest first. `open` leaves out completed and cancelled ones.
-export async function listOrders(pool: Db, tenantId: string, opts: { open: boolean; limit: number }): Promise<OrderRow[]> {
+export async function listOrders(pool: Db, tenantId: string, opts: { open: boolean; limit: number; number?: number }): Promise<OrderRow[]> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(
-      `SELECT * FROM orders WHERE NOT $1 OR status NOT IN ('completed','cancelled') ORDER BY number DESC LIMIT $2`,
-      [opts.open, opts.limit],
+      `SELECT * FROM orders WHERE (NOT $1 OR status NOT IN ('completed','cancelled')) AND ($3::bigint IS NULL OR number = $3) ORDER BY number DESC LIMIT $2`,
+      [opts.open, opts.limit, opts.number ?? null],
     );
     return viewsOf(client, r.rows.reverse());
   });
@@ -161,11 +161,20 @@ export async function listOrders(pool: Db, tenantId: string, opts: { open: boole
 export async function createOrder(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
-  input: { idempotencyKey: string; outletId: string; type: string; items: { itemId: string; qty: number }[]; tableLabel?: string; note?: string; discount?: { amountMinor: number; reason: string } },
-): Promise<OrderRow | { error: 'invalid_outlet' | 'invalid_item' | 'discount_exceeds_total' }> {
+  input: { idempotencyKey: string; outletId: string; type: string; items: { itemId: string; qty: number }[]; tableLabel?: string; note?: string; reservationId?: string; discount?: { amountMinor: number; reason: string } },
+): Promise<OrderRow | { error: 'invalid_outlet' | 'invalid_reservation' | 'invalid_item' | 'discount_exceeds_total' }> {
   return withTenant(pool, ctx.tenantId, async client => {
     const outlet = await client.query('SELECT id FROM outlets WHERE id = $1', [input.outletId]);
     if (!outlet.rows[0]) return { error: 'invalid_outlet' as const };
+    let tableLabel = input.tableLabel ?? null;
+    if (input.reservationId) {
+      const seated = await client.query(
+        `SELECT t.label FROM reservations r JOIN dining_tables t ON t.id = r.table_id WHERE r.id = $1 AND r.outlet_id = $2 AND r.status = 'seated'`,
+        [input.reservationId, input.outletId],
+      );
+      if (!seated.rows[0]) return { error: 'invalid_reservation' as const };
+      tableLabel = seated.rows[0].label;
+    }
 
     const lines: OrderLineRow[] = [];
     for (const raw of input.items) {
@@ -186,9 +195,9 @@ export async function createOrder(
     const number = Number(seq.rows[0].number);
 
     const o = await client.query(
-      `INSERT INTO orders (tenant_id, number, outlet_id, type, idempotency_key, subtotal_minor, discount_minor, discount_reason, total_minor, table_label, note, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'new') RETURNING *`,
-      [ctx.tenantId, number, input.outletId, input.type, input.idempotencyKey, subtotalMinor, discountMinor, input.discount?.reason ?? null, subtotalMinor - discountMinor, input.tableLabel ?? null, input.note ?? null],
+      `INSERT INTO orders (tenant_id, number, outlet_id, type, idempotency_key, subtotal_minor, discount_minor, discount_reason, total_minor, table_label, note, reservation_id, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'new') RETURNING *`,
+      [ctx.tenantId, number, input.outletId, input.type, input.idempotencyKey, subtotalMinor, discountMinor, input.discount?.reason ?? null, subtotalMinor - discountMinor, tableLabel, input.note ?? null, input.reservationId ?? null],
     );
     const orderId = o.rows[0].id;
 
@@ -265,14 +274,14 @@ export async function findPaymentByIdempotencyKey(pool: Db, tenantId: string, ke
   });
 }
 
-export async function createPayment(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { orderId: string; outletId: string; method: string; amountMinor: number; idempotencyKey: string; status: 'pending' | 'captured' }): Promise<PaymentRow> {
+export async function createPayment(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { orderId: string; outletId: string; method: string; amountMinor: number; idempotencyKey: string; status: 'pending' | 'captured'; bookingId?: string }): Promise<PaymentRow> {
   return withTenant(pool, ctx.tenantId, async client => {
     const shift = await lockOpenShift(client, input.outletId);
     const r = await client.query(
-      `INSERT INTO payments (tenant_id, order_id, method, amount_minor, status, idempotency_key, shift_id, captured_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7, CASE WHEN $5 = 'captured' THEN now() END)
+      `INSERT INTO payments (tenant_id, order_id, method, amount_minor, status, idempotency_key, shift_id, booking_id, captured_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8, CASE WHEN $5 = 'captured' THEN now() END)
        RETURNING id, tenant_id AS "tenantId", order_id AS "orderId", method, amount_minor AS "amountMinor", status, idempotency_key AS "idempotencyKey"`,
-      [ctx.tenantId, input.orderId, input.method, input.amountMinor, input.status, input.idempotencyKey, shift],
+      [ctx.tenantId, input.orderId, input.method, input.amountMinor, input.status, input.idempotencyKey, shift, input.bookingId ?? null],
     );
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'payment.create', entity: 'payment', entityId: r.rows[0].id });
     return { ...r.rows[0], amountMinor: Number(r.rows[0].amountMinor) };
@@ -332,7 +341,7 @@ export interface ShiftRow {
   closedBy: string | null; closedAt: number | null; expectedMinor: number; countedMinor: number | null; varianceMinor: number | null; note: string | null;
   openingNote: string | null; bankedMinor: number | null; movements: { kind: CashKind; amountMinor: number; reason: string; at: number }[];
 }
-export type CashKind = 'bank' | 'expense' | 'to_safe' | 'from_safe' | 'supplier' | 'stock';
+export type CashKind = 'bank' | 'expense' | 'to_safe' | 'from_safe' | 'supplier' | 'stock' | 'guest_payment' | 'guest_refund';
 
 // Cash that should be in the drawer: the opening float, plus cash taken less cash refunded, plus or
 // minus anything else put in or taken out.
@@ -363,7 +372,7 @@ async function lockOpenShift(client: pg.PoolClient, outletId: string): Promise<s
 }
 
 async function insertCashMovement(client: pg.PoolClient, ctx: { user: F.PgUser; tenantId: string }, m: { shiftId: string; kind: CashKind; amountMinor: number; reason: string; idempotencyKey?: string }): Promise<string> {
-  const signed = m.kind === 'from_safe' ? m.amountMinor : -m.amountMinor;
+  const signed = m.kind === 'from_safe' || m.kind === 'guest_payment' ? m.amountMinor : -m.amountMinor;
   return (await client.query(
     'INSERT INTO cash_movements (tenant_id, shift_id, kind, amount_minor, reason, by, idempotency_key) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id',
     [ctx.tenantId, m.shiftId, m.kind, signed, m.reason, ctx.user.id, m.idempotencyKey ?? null],
@@ -386,6 +395,12 @@ export async function payFromDrawer(
   });
 }
 
+// Cash from (or back to) a hotel guest. With no drawer open it is recorded without one, as for an order.
+export async function guestCash(client: pg.PoolClient, ctx: { user: F.PgUser; tenantId: string }, m: { outletId: string; kind: 'guest_payment' | 'guest_refund'; amountMinor: number; reason: string }) {
+  const shiftId = await lockOpenShift(client, m.outletId);
+  if (shiftId) await insertCashMovement(client, ctx, { ...m, shiftId });
+}
+
 export async function moveCash(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
@@ -403,8 +418,13 @@ export async function moveCash(
   });
 }
 
+// The latest 100, plus every open drawer and each outlet's last count however old, which the next
+// opening is checked against.
 export async function listShifts(pool: Db, tenantId: string): Promise<ShiftRow[]> {
-  return withTenant(pool, tenantId, async client => (await client.query(`${SHIFT_SELECT} ORDER BY s.opened_at DESC LIMIT 100`)).rows.map(toShift));
+  return withTenant(pool, tenantId, async client => (await client.query(`${SHIFT_SELECT}
+    WHERE s.closed_at IS NULL OR s.id IN (SELECT id FROM cash_shifts ORDER BY opened_at DESC LIMIT 100)
+       OR s.id IN (SELECT DISTINCT ON (outlet_id) id FROM cash_shifts WHERE closed_at IS NOT NULL ORDER BY outlet_id, closed_at DESC)
+    ORDER BY s.opened_at DESC`)).rows.map(toShift));
 }
 
 export async function openShift(pool: Db, ctx: { user: F.PgUser; tenantId: string }, outletId: string, floatMinor: number, note: string | null): Promise<ShiftRow | { error: 'shift_already_open' | 'float_differs_from_last_count' }> {

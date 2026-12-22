@@ -56,15 +56,15 @@ export function Dashboard() {
 }
 
 function Attention({ a }: { a: Data['attention'] }) {
-  const rows: [number | null, string, string, LucideIcon][] = [
-    [a.openOrders, plural(a.openOrders, 'open order'), 'orders/open', ReceiptText],
-    [a.pendingPayments, `${plural(a.pendingPayments, 'payment')} to confirm`, 'orders/open', CreditCard],
-    [a.lowStock, `${plural(a.lowStock ?? 0, 'ingredient')} running low`, 'inventory/stock?low=1', PackageOpen],
-    [a.ordersToApprove, `${plural(a.ordersToApprove ?? 0, 'purchase order')} to approve`, 'purchasing/orders', ClipboardCheck],
-    [a.overdueInvoices, `${plural(a.overdueInvoices ?? 0, 'supplier invoice')} overdue`, 'purchasing/invoices', FileWarning],
-    [a.openShifts, `${plural(a.openShifts ?? 0, 'cash drawer')} open`, 'cash', Banknote],
+  const rows: [number | null, string, string, LucideIcon, string][] = [
+    [a.openOrders, plural(a.openOrders, 'open order'), 'orders/open', ReceiptText, 'pos.order.view'],
+    [a.pendingPayments, `${plural(a.pendingPayments, 'payment')} to confirm`, 'orders/open', CreditCard, 'pos.order.view'],
+    [a.lowStock, `${plural(a.lowStock ?? 0, 'ingredient')} running low`, 'inventory/stock?low=1', PackageOpen, 'inv.ingredient.view'],
+    [a.ordersToApprove, `${plural(a.ordersToApprove ?? 0, 'purchase order')} to approve`, 'purchasing/orders', ClipboardCheck, 'proc.po.view'],
+    [a.overdueInvoices, `${plural(a.overdueInvoices ?? 0, 'supplier invoice')} overdue`, 'purchasing/invoices', FileWarning, 'proc.po.view'],
+    [a.openShifts, `${plural(a.openShifts ?? 0, 'cash drawer')} open`, 'cash', Banknote, 'pos.shift.view'],
   ];
-  const due = rows.filter(r => r[0]);
+  const due = rows.filter(r => r[0] && can(r[4]));
   return (
     <section className="card">
       <h2>Needs attention</h2>

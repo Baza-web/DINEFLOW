@@ -73,7 +73,7 @@ function AddPerson({ roles, onClose, onDone }: { roles: Role[]; onClose: () => v
       check(/^\S+@\S+\.\S+$/.test(email.trim()), 'Enter an email address.'); check(role, 'Choose a role.'); check(password.length >= 8, 'Use a password of at least 8 characters.');
       await post('/users', { email: email.trim(), password, roleIds: [role] }); await onDone(); toast(`${email.trim()} can now sign in`);
     }}>
-      <Field label="Email" hint="They sign in with this. No email is sent."><input autoFocus type="email" autoComplete="off" value={email} onChange={e => setEmail(e.target.value)} /></Field>
+      <Field label="Email" hint="They sign in with this. No email is sent."><input data-autofocus type="email" autoComplete="off" value={email} onChange={e => setEmail(e.target.value)} /></Field>
       <Field label="Role" hint={roles.length < 2 && 'Only the owner role exists. Create a role first to give narrower access.'}><select value={role} onChange={e => setRole(e.target.value)}><option value="">Choose…</option>{roles.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</select></Field>
       <Field label="First password" hint="At least 8 characters. Ask them to change it after signing in."><input type="password" autoComplete="new-password" value={password} onChange={e => setPassword(e.target.value)} /></Field>
     </FormDialog>
@@ -85,7 +85,7 @@ function ResetPassword({ user, onClose }: { user: User; onClose: () => void }) {
   return (
     <FormDialog title="Reset password" submit="Reset password" onClose={onClose} onSubmit={async () => { check(password.length >= 8, 'Use a password of at least 8 characters.'); await post(`/users/${user.id}/password`, { password }); toast('Password reset'); }}>
       <p>{user.email} is signed out everywhere and uses this password next time.</p>
-      <Field label="New password" hint="At least 8 characters"><input autoFocus type="password" autoComplete="new-password" value={password} onChange={e => setPassword(e.target.value)} /></Field>
+      <Field label="New password" hint="At least 8 characters"><input data-autofocus type="password" autoComplete="new-password" value={password} onChange={e => setPassword(e.target.value)} /></Field>
     </FormDialog>
   );
 }
@@ -99,7 +99,7 @@ function AddRole({ onClose, onDone }: { onClose: () => void; onDone: () => Promi
   return (
     <FormDialog title="Create a role" submit="Create role" onClose={onClose} onSubmit={async () => { check(name.trim(), 'Enter a name.'); check(picked.size > 0, 'Choose at least one thing this role can do.'); await post('/roles', { name: name.trim(), permissions: [...picked] }); await onDone(); toast(`${name.trim()} role created`); }}>
       <div><p className="muted">Start from</p><div className="chips">{Object.entries(PRESETS).map(([n, ps]) => <button type="button" key={n} onClick={() => { setName(n); setPicked(new Set(ps.filter(p => offered.has(p)))); }}>{n}</button>)}</div></div>
-      <Field label="Role name"><input autoFocus value={name} onChange={e => setName(e.target.value)} /></Field>
+      <Field label="Role name"><input data-autofocus value={name} onChange={e => setName(e.target.value)} /></Field>
       <p className="muted" aria-live="polite">{plural(picked.size, 'thing')} selected</p>
       {groups.map(([label, perms]) => <fieldset key={label}><legend>{label}</legend><div className="checks">{perms.map(([p, text]) => <label className="check" key={p}><input type="checkbox" checked={picked.has(p)} onChange={() => toggle(p)} /> {text}</label>)}</div></fieldset>)}
     </FormDialog>

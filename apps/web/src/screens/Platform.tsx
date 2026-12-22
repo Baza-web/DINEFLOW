@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Plus, Store, Trash2 } from 'lucide-react';
 import { api, post } from '../lib/api';
-import { count, parseMoney, words } from '../lib/format';
+import { count, decimals, parseMoney, words } from '../lib/format';
 import { useLoad } from '../lib/hooks';
 import type { Tenant } from '../lib/types';
 import { Badge, check, Empty, Field, FormDialog, Loading, Page, SearchBox, Segmented, Stat, Table, toast } from '../ui/ui';
@@ -47,7 +47,7 @@ function NewTenant({ onClose, onDone }: { onClose: () => void; onDone: () => Pro
       check(/^\S+@\S+\.\S+$/.test(f.ownerEmail.trim()), "Enter the owner's email address."); check(f.ownerPassword.length >= 8, 'Use a password of at least 8 characters.');
       await post('/platform/tenants', { ...f, name: f.name.trim(), ownerEmail: f.ownerEmail.trim(), country, currency }); await onDone(); toast(`${f.name.trim()} is ready to use`);
     }}>
-      <Field label="Restaurant group name" hint="The owner types this name to sign in"><input autoFocus {...bind('name')} /></Field>
+      <Field label="Restaurant group name" hint="The owner types this name to sign in"><input data-autofocus {...bind('name')} /></Field>
       <Field label="Plan"><select {...bind('planCode')}>{PLANS.map(([c, l]) => <option key={c} value={c}>{l}</option>)}</select></Field>
       <div className="pair"><Field label="Country"><input maxLength={2} placeholder="LK" {...bind('country')} /></Field><Field label="Currency"><input maxLength={3} placeholder="LKR" {...bind('currency')} /></Field></div>
       <Field label="Time zone" hint="Decides when a business day starts"><select {...bind('timezone')}>{[...new Set([f.timezone, ...Intl.supportedValuesOf('timeZone')])].map(z => <option key={z}>{z}</option>)}</select></Field>
@@ -83,6 +83,7 @@ function NewAgreement({ tenants, onClose }: { tenants: Tenant[]; onClose: () => 
   const [tiers, setTiers] = useState([{ to: '', rate: '6' }, { to: '', rate: '4' }]);
   const [minimum, setMinimum] = useState('');
   const bp = (v: string) => check(/^\d{1,3}(\.\d{1,2})?$/.test(v.trim()) && Number(v) <= 100 && Math.round(Number(v) * 100), 'Enter each rate as a percentage, for example 5 or 4.5.');
+  const places = decimals(tenants.find(t => t.id === franchisor)?.currency);
   const pick = (label: string, v: string, set: (v: string) => void) => <Field label={label}><select value={v} onChange={e => set(e.target.value)}><option value="">Choose…</option>{tenants.map(t => <option key={t.id} value={t.id}>{t.name} ({t.currency})</option>)}</select></Field>;
   return (
     <FormDialog title="New franchise agreement" submit="Create agreement" onClose={onClose} onSubmit={async () => {
@@ -90,13 +91,13 @@ function NewAgreement({ tenants, onClose }: { tenants: Tenant[]; onClose: () => 
       let from = 0;
       const terms = model === 'flat' ? { flatRateBp: bp(rate) } : { tiers: tiers.map((t, i) => {
         const last = i === tiers.length - 1;
-        const to = last ? undefined : check(parseMoney(t.to), 'Enter where each band ends.');
+        const to = last ? undefined : check(parseMoney(t.to, places), 'Enter where each band ends.');
         check(last || to! > from, 'Each band must end higher than the one before.');
         const tier = { salesFromMinor: from, ...(to === undefined ? {} : { salesToMinor: to }), rateBp: bp(t.rate) };
         from = to ?? from;
         return tier;
       }) };
-      await post('/franchise/agreements', { franchisorTenantId: franchisor, franchiseeTenantId: franchisee, royaltyModel: model, ...terms, ...(minimum.trim() ? { minimumGuaranteedMinor: check(parseMoney(minimum), 'Enter the minimum as an amount.') } : {}) });
+      await post('/franchise/agreements', { franchisorTenantId: franchisor, franchiseeTenantId: franchisee, royaltyModel: model, ...terms, ...(minimum.trim() ? { minimumGuaranteedMinor: check(parseMoney(minimum, places), 'Enter the minimum as an amount.') } : {}) });
       toast('Agreement created');
     }}>
       {pick('Franchisor (receives the royalty)', franchisor, setFranchisor)}{pick('Franchisee (pays it)', franchisee, setFranchisee)}

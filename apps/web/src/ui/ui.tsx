@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, Search, X, type LucideIcon } from 'lucide-react';
 import { errorText, percent } from '../lib/format';
 
@@ -25,13 +25,15 @@ export function Toasts() {
   );
 }
 
-// Runs a one-click action: blocks double clicks and reports the outcome.
+// Runs a one-click action and reports the outcome. Stays busy for a moment afterwards, because the next
+// step's button often appears in the same place and a double tap would press that too.
+const SETTLE_MS = 700;
 export function useAct() {
   const [busy, setBusy] = useState(false);
   const act = async (fn: () => Promise<unknown>, done?: string) => {
     if (busy) return;
     setBusy(true);
-    try { await fn(); if (done) toast(done); } catch (e) { toast(errorText(e), true); } finally { setBusy(false); }
+    try { await fn(); if (done) toast(done); await new Promise(r => setTimeout(r, SETTLE_MS)); } catch (e) { toast(errorText(e), true); } finally { setBusy(false); }
   };
   return { busy, act };
 }
@@ -127,16 +129,23 @@ export function Field({ label, hint, children }: { label: string; hint?: ReactNo
   return <label className="field"><span>{label}</span>{children}{hint && <small>{hint}</small>}</label>;
 }
 
-// A native modal dialog: focus is kept inside, Escape closes it, focus returns afterwards.
+// A native modal dialog: focus is kept inside, Escape closes only the top one, and focus goes back to
+// whatever opened it. The browser moves focus when it opens, so the first field is marked with
+// `data-autofocus` instead of React's autoFocus, which runs too early.
 export function Dialog({ title, onClose, side, children }: { title: string; onClose: () => void; side?: boolean; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const d = ref.current!;
-    if (!d.open) d.showModal(); raise();
-    return () => d.close();
+    const opener = document.activeElement as HTMLElement | null;
+    if (!d.open) d.showModal();
+    raise();
+    const first = d.querySelector<HTMLElement>('[data-autofocus]');
+    first?.focus();
+    if (first instanceof HTMLInputElement) first.select();
+    return () => { d.close(); if (opener?.isConnected) opener.focus({ preventScroll: true }); };
   }, []);
   return (
-    <dialog ref={ref} className={side ? 'side' : undefined} aria-label={title} onCancel={e => { e.preventDefault(); onClose(); }} onMouseDown={e => { if (side && e.target === ref.current) onClose(); }}>
+    <dialog ref={ref} className={side ? 'side' : undefined} aria-label={title} onCancel={e => { if (e.target !== ref.current) return; e.preventDefault(); onClose(); }} onMouseDown={e => { if (side && e.target === ref.current) onClose(); }}>
       <div className="dialog-body">
         <header><h2>{title}</h2><button type="button" className="icon" aria-label="Close" onClick={onClose}><X aria-hidden /></button></header>
         {children}
@@ -144,21 +153,24 @@ export function Dialog({ title, onClose, side, children }: { title: string; onCl
     </dialog>
   );
 }
-// `onSubmit` may throw a plain Error with a sentence to show, or let an API error through.
-export function FormDialog({ title, submit, danger, disabled, onClose, onSubmit, children }: { title: string; submit: string; danger?: boolean; disabled?: boolean; onClose: () => void; onSubmit: () => Promise<unknown>; children: ReactNode }) {
+// `onSubmit` may throw a plain Error with a sentence to show, or let an API error through. It returns
+// 'handled' when it has already closed the dialog. Nothing closes it while it is saving: the save
+// would go through regardless, unseen.
+export function FormDialog({ title, submit, dismiss = 'Cancel', danger, disabled, onClose, onSubmit, children }: { title: string; submit: string; dismiss?: string; danger?: boolean; disabled?: boolean; onClose: () => void; onSubmit: () => Promise<unknown>; children: ReactNode }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   async function send(e: FormEvent) {
     e.preventDefault();
     if (busy) return;
     setBusy(true); setError('');
-    try { await onSubmit(); onClose(); } catch (err) { setError(errorText(err)); setBusy(false); }
+    try { if (await onSubmit() !== 'handled') onClose(); } catch (err) { setError(errorText(err)); setBusy(false); }
   }
+  const close = () => { if (!busy) onClose(); };
   return (
-    <Dialog title={title} onClose={onClose}>
+    <Dialog title={title} onClose={close}>
       <form onSubmit={send}>
         <div className="form-body">{children}{error && <Notice>{error}</Notice>}</div>
-        <footer><button type="button" className="ghost" onClick={onClose}>Cancel</button><button className={danger ? 'danger' : undefined} disabled={busy || disabled}>{busy ? 'Saving…' : submit}</button></footer>
+        <footer><button type="button" className="ghost" disabled={busy} onClick={close}>{dismiss}</button><button className={danger ? 'danger' : undefined} disabled={busy || disabled}>{busy ? 'Saving…' : submit}</button></footer>
       </form>
     </Dialog>
   );

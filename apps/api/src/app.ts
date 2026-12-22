@@ -7,6 +7,7 @@ import { procurementRoutes } from './procurement.ts';
 import { restaurantRoutes } from './restaurant.ts';
 import { reportRoutes } from './reports.ts';
 import { franchiseRoutes } from './franchise.ts';
+import { hotelRoutes } from './hotel.ts';
 import * as F from './foundation.ts';
 import { isCountry, isCurrency } from './validate.ts';
 
@@ -31,14 +32,18 @@ export const OWNER_PERMISSIONS = [
   // regardless of permissions held), not by withholding this permission from one side - same
   // pattern as every other module's owner getting the full set of its own tenant's permissions.
   'franchise.agreement.view', 'franchise.royalty.view', 'franchise.royalty.compute',
+  'hotel.booking.view', 'hotel.booking.manage', 'hotel.rate.override', 'hotel.room.manage', 'hotel.housekeeping.update',
+  'hotel.folio.charge', 'hotel.folio.payment', 'hotel.folio.adjust',
+  'dining.reservation.view', 'dining.reservation.manage', 'dining.table.manage',
 ];
 
 type Ctx = { user: F.PgUser; tenantId: string };
 type Denied = { status: number; error: string };
 
-// Tokens are short-lived so that access changes bite quickly; an app in use renews its own, up
-// to one long working day after the person signed in.
-const TOKEN_SECONDS = 900;
+// Every request re-checks the account and its permissions, so turning someone off works at once
+// whatever the token says. A token outlasts a phone left in a pocket for a few hours; an app in use
+// renews its own, up to one long working day after the person signed in.
+const TOKEN_SECONDS = 8 * 3600;
 const SESSION_SECONDS = 16 * 3600;
 const MIN_PASSWORD = 8;
 
@@ -367,6 +372,7 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
       if (await financeRoutes(deps, req, res, url)) return;
       if (await reportRoutes(deps, req, res, url)) return;
       if (await franchiseRoutes(deps, req, res, url.pathname)) return;
+      if (await hotelRoutes(deps, req, res, url)) return;
 
       send(res, 404, { error: 'not_found' });
     } catch (e) {

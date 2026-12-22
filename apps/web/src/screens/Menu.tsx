@@ -63,7 +63,7 @@ function ItemDialog({ item, menu, onClose, onDone }: { item: MenuItem | null; me
       }
       await onDone(); toast(item ? 'Changes saved' : `${details.name} added`);
     }}>
-      <Field label="Name"><input autoFocus value={name} disabled={!canEdit} onChange={e => setName(e.target.value)} /></Field>
+      <Field label="Name"><input data-autofocus value={name} disabled={!canEdit} onChange={e => setName(e.target.value)} /></Field>
       <div className="pair">
         <Field label="Category" hint="Groups items on the till"><input list="categories" value={category} maxLength={40} disabled={!canEdit} onChange={e => setCategory(e.target.value)} placeholder="e.g. Mains" /></Field>
         <Field label="Price" hint={item && 'Past orders keep their old price'}><input inputMode="decimal" value={price} disabled={!canPrice} onChange={e => setPrice(e.target.value)} /></Field>

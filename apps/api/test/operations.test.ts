@@ -539,3 +539,17 @@ test('only manual entries can be reversed, and an expense can be dated to the da
   assert.equal((await rent('2099-01-01')).body.error, 'date_in_future');
   assert.equal((await rent('2020-02-30')).status, 400);
 });
+
+test('a paid order can be handed over in one step, and still uses its stock', async () => {
+  const t = await setup('one-step');
+  const beef = await ingredient(t);
+  await receive(t, beef.id, 10, 1000);
+  await api(t.owner, 'POST', `/menu/items/${t.burger.id}/recipe`, { lines: [{ ingredientId: beef.id, qty: 2 }] });
+  const o = (await order(t)).body;
+  assert.equal((await status(t, o.id, 'completed')).body.error, 'order_not_fully_paid');
+  await pay(t, o.id, 1000);
+  assert.equal((await status(t, o.id, 'completed')).body.status, 'completed');
+  assert.equal(await bal(t, '5000'), 200);
+  assert.equal((await api(t.owner, 'GET', '/kds/tickets')).body.length, 0);
+  assert.equal((await api(t.owner, 'GET', `/orders?number=${o.number}`)).body[0].id, o.id);
+});

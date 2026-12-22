@@ -1,9 +1,9 @@
 import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Banknote, BookOpen, Building2, ChefHat, CircleUserRound, Handshake, History, Landmark, LayoutDashboard, Menu as MenuIcon, Package, Plus, ReceiptText, Truck, Users, type LucideIcon } from 'lucide-react';
-import { can, getSession, hasModule, post, renewSession, setSession, useSession, type Session } from './lib/api';
+import { can, getSession, hasModule, post, renewSession, setSession, useCutOff, useSession, type Session } from './lib/api';
 import { chooseOutlet, loadOutlets, useOutlets, useRoute } from './lib/hooks';
 import { errorText, words } from './lib/format';
-import { check, Dialog, Field, FormDialog, Notice, Page, Toasts, toast } from './ui/ui';
+import { check, Dialog, Field, FormDialog, Loading, Notice, Page, Toasts, toast } from './ui/ui';
 import { Activity, Franchise, Organisation } from './screens/Business';
 import { Cash } from './screens/Cash';
 import { Dashboard } from './screens/Dashboard';
@@ -18,7 +18,7 @@ import { Pos } from './screens/Pos';
 import { Purchasing } from './screens/Purchasing';
 import { Team } from './screens/Team';
 
-interface Screen { id: string; label: string; short?: string; icon: LucideIcon; group: string; module: string; needs: string[]; show: (parts: string[]) => ReactNode }
+interface Screen { id: string; label: string; short?: string; icon: LucideIcon; group: string; module: string; needs: string[]; or?: string[]; show: (parts: string[]) => ReactNode }
 // A screen appears only when the plan includes its module AND the role allows it. Listed by how
 // often people need it: a phone's bottom bar takes the first few.
 const SCREENS: Screen[] = [
@@ -30,7 +30,7 @@ const SCREENS: Screen[] = [
   { id: 'menu', label: 'Menu', icon: BookOpen, group: 'Manage', module: 'pos', needs: ['menu.item.view'], show: () => <Menu /> },
   { id: 'inventory', label: 'Inventory', icon: Package, group: 'Manage', module: 'inventory', needs: ['inv.stock.view', 'inv.ingredient.view'], show: p => <Inventory parts={p} /> },
   { id: 'purchasing', label: 'Purchasing', icon: Truck, group: 'Manage', module: 'procurement', needs: ['proc.po.view'], show: p => <Purchasing parts={p} /> },
-  { id: 'finance', label: 'Finance', icon: Landmark, group: 'Manage', module: 'finance', needs: ['fin.report.view'], show: p => <Finance parts={p} /> },
+  { id: 'finance', label: 'Finance', icon: Landmark, group: 'Manage', module: 'finance', needs: ['fin.report.view'], or: ['fin.journal.view', 'fin.account.view'], show: p => <Finance parts={p} /> },
   { id: 'team', label: 'Team', icon: Users, group: 'Business', module: 'organisation', needs: ['iam.user.view'], show: p => <Team parts={p} /> },
   { id: 'organisation', label: 'Organisation', short: 'Outlets', icon: Building2, group: 'Business', module: 'organisation', needs: ['org.outlet.view'], show: () => <Organisation /> },
   { id: 'franchise', label: 'Franchise', icon: Handshake, group: 'Business', module: 'franchise', needs: ['franchise.agreement.view'], show: p => <Franchise parts={p} /> },
@@ -54,13 +54,14 @@ export default function App() {
 function Workspace({ session }: { session: Session }) {
   const { parts } = useRoute();
   const { outlets } = useOutlets();
+  const cutOff = useCutOff();
   const [ready, setReady] = useState(false);
   const [problem, setProblem] = useState('');
   const [sheet, setSheet] = useState<'more' | 'account' | null>(null);
   const load = () => { setProblem(''); loadOutlets().then(() => setReady(true), e => setProblem(errorText(e))); };
   useEffect(load, []);
 
-  const screens = SCREENS.filter(s => hasModule(s.module) && s.needs.every(can));
+  const screens = SCREENS.filter(s => hasModule(s.module) && (s.needs.every(can) || !!s.or?.every(can)));
   const screen = parts[0] ? screens.find(s => s.id === parts[0]) : screens[0];
   const main = useRef<HTMLElement>(null);
   const shown = useRef(screen?.id);
@@ -96,8 +97,9 @@ function Workspace({ session }: { session: Session }) {
         <button className="icon" aria-label="Account" onClick={() => setSheet('account')}><CircleUserRound aria-hidden /></button>
       </header>
       <main ref={main} tabIndex={-1}>
+        {cutOff && ready && <Notice>No connection to the server. What you see may be out of date, and nothing new is saved until it is back.</Notice>}
         {problem ? <Notice>{problem} <button className="link" onClick={load}>Try again</button></Notice>
-          : !ready ? null
+          : !ready ? <Loading retry={load} />
             : screen ? <Guard key={screen.id}>{screen.show(parts.slice(1))}</Guard>
               : screens.length === 0 ? <Page title="No access yet"><p>Your role does not include anything here. Ask the account owner to give you a role.</p></Page>
                 : <Page title="Not available"><p>That page does not exist, or your role or plan does not include it. <a href={`#/${screens[0]!.id}`}>Go to {screens[0]!.label}</a></p></Page>}
@@ -151,7 +153,7 @@ function ChangePassword({ onClose }: { onClose: () => void }) {
       toast('Password changed. Other devices are signed out');
     }}>
       <input type="hidden" autoComplete="username" value={getSession()?.email ?? ''} readOnly />
-      <Field label="Current password"><input autoFocus type="password" autoComplete="current-password" value={current} onChange={e => setCurrent(e.target.value)} /></Field>
+      <Field label="Current password"><input data-autofocus type="password" autoComplete="current-password" value={current} onChange={e => setCurrent(e.target.value)} /></Field>
       <Field label="New password" hint="At least 8 characters"><input type="password" autoComplete="new-password" value={next} onChange={e => setNext(e.target.value)} /></Field>
     </FormDialog>
   );

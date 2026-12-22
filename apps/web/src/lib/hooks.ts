@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type DependencyList } from 'react';
-import { api, can } from './api';
+import { api, can, getSession } from './api';
 import { errorText } from './format';
 import type { Outlet } from './types';
 
@@ -9,15 +9,19 @@ export function useLoad<T>(load: () => Promise<T>, deps: DependencyList, pollMs?
   const [data, setData] = useState<T>();
   const [error, setError] = useState<string>();
   const latest = useRef(0);
+  const loadedBy = useRef<unknown>(undefined);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const fn = useCallback(load, deps);
   const reload = useCallback(async () => {
     const run = ++latest.current;
     try {
       const d = await fn();
-      if (run === latest.current) { setData(d); setError(undefined); }
+      if (run === latest.current) { loadedBy.current = fn; setData(d); setError(undefined); }
     } catch (e) {
-      if (run === latest.current) setError(errorText(e));
+      if (run !== latest.current) return;
+      setError(errorText(e));
+      // What is on screen answers an earlier question (another outlet or period), so it must go.
+      if (loadedBy.current !== fn) setData(undefined);
     }
   }, [fn]);
   useEffect(() => {
@@ -32,17 +36,18 @@ export function useLoad<T>(load: () => Promise<T>, deps: DependencyList, pollMs?
 }
 
 // One key per distinct request, so pressing a button again after a dropped connection can
-// never record the same order or payment twice.
-export function useOnceKey(payload: string) {
-  const ref = useRef({ payload: '', key: '' });
-  return {
-    key: () => {
-      if (!ref.current.key || ref.current.payload !== payload) ref.current = { payload, key: crypto.randomUUID() };
-      return ref.current.key;
-    },
-    done: () => { ref.current = { payload: '', key: '' }; },
-  };
+// never record the same order or payment twice. Keys outlive the form for a few minutes, because
+// closing it and typing the same thing again is also a retry.
+const KEY_LIFE_MS = 10 * 60_000;
+const keys = new Map<string, { key: string; until: number }>();
+export function onceKey(payload: string) {
+  const known = keys.get(payload);
+  if (known && known.until > Date.now()) return known.key;
+  const key = crypto.randomUUID();
+  keys.set(payload, { key, until: Date.now() + KEY_LIFE_MS });
+  return key;
 }
+export const useOnceKey = (payload: string) => ({ key: () => onceKey(payload), done: () => { keys.delete(payload); } });
 
 // ---------- Address bar: #/screen/part?query ----------
 const onHash = (l: () => void) => { window.addEventListener('hashchange', l); return () => window.removeEventListener('hashchange', l); };
@@ -52,6 +57,8 @@ export function useRoute() {
   return { parts: path.split('/').filter(Boolean), query: new URLSearchParams(query) };
 }
 export const go = (path: string) => { location.hash = `#/${path}`; };
+// For closing something: Back then leaves the screen instead of opening it again.
+export const goBackTo = (path: string) => { location.replace(`#/${path}`); };
 
 // ---------- Chosen outlet: '' means all of them ----------
 const OUTLET_KEY = 'dineflow.outlet';
@@ -63,7 +70,10 @@ export function chooseOutlet(id: string) {
   outletListeners.forEach(l => l());
 }
 let known: Outlet[] = [];
+let knownTo: string | undefined;
 export async function loadOutlets() {
+  // The last person's outlets must not show, even for a moment, to the next.
+  if (knownTo !== getSession()?.userId) { knownTo = getSession()?.userId; known = []; outletListeners.forEach(l => l()); }
   known = can('org.outlet.view') ? await api<Outlet[]>('GET', '/outlets') : [];
   outletListeners.forEach(l => l());
 }

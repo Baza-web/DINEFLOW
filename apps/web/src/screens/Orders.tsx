@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Plus, Printer, ReceiptText } from 'lucide-react';
-import { api, can, getSession, post } from '../lib/api';
-import { ago, dateTime, money, moneyInput, orderType, parseMoney, timeOnly, words } from '../lib/format';
-import { go, useLoad, useOnceKey, useOutlets } from '../lib/hooks';
+import { api, can, getSession, hasModule, post } from '../lib/api';
+import { ago, dateTime, minorPerUnit, money, moneyInput, orderType, parseMoney, timeOnly, words } from '../lib/format';
+import { go, goBackTo, onceKey, useLoad, useOnceKey, useOutlets } from '../lib/hooks';
 import type { Order, OrderPayment, OrderStatus } from '../lib/types';
 import { Badge, check, Dialog, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, Table, Tabs, toast, useAct } from '../ui/ui';
 import { DiscountDialog } from './Pos';
@@ -23,15 +23,18 @@ export function Orders({ parts }: { parts: string[] }) {
   const view = parts[0] === 'all' ? 'all' : 'open';
   const { outletId } = useOutlets();
   const [search, setSearch] = useState('');
-  const { data, error, reload } = useLoad(() => api<Order[]>('GET', view === 'open' ? '/orders?open=true' : '/orders'), [view], 8000);
   const q = search.trim().toLowerCase().replace(/^#/, '');
-  const rows = [...(data ?? [])].reverse().filter(o => (!outletId || o.outletId === outletId) && (!q || String(o.number) === q || (o.tableLabel ?? '').toLowerCase().includes(q) || o.lines.some(l => l.name.toLowerCase().includes(q))));
+  const { data, error, reload } = useLoad(() => api<Order[]>('GET', view === 'open' ? '/orders?open=true' : '/orders'), [view], 8000);
+  // The list holds the latest orders only; an older one is looked up by its number.
+  const older = view === 'all' && /^\d{1,9}$/.test(q) && data && !data.some(o => String(o.number) === q) ? q : '';
+  const { data: found } = useLoad(() => (older ? api<Order[]>('GET', `/orders?number=${older}`) : Promise.resolve([])), [older]);
+  const rows = [...(older && found ? found : []), ...(data ?? [])].reverse().filter(o => (!outletId || o.outletId === outletId) && (!q || String(o.number) === q || (o.tableLabel ?? '').toLowerCase().includes(q) || o.lines.some(l => l.name.toLowerCase().includes(q))));
 
   return (
     <Page title="Orders" actions={can('pos.order.create') && <a className="button" href="#/pos"><Plus aria-hidden /> New order</a>}>
       <Tabs base="orders" current={view} items={[['open', 'Open'], ['all', 'All']]} />
       {!data ? <Loading error={error} retry={reload} /> : <>
-        <div className="toolbar"><SearchBox label="Order number, table or item" value={search} onChange={setSearch} />{view === 'all' && data.length === 200 && <span className="muted">Latest 200 orders</span>}</div>
+        <div className="toolbar"><SearchBox label="Order number, table or item" value={search} onChange={setSearch} />{view === 'all' && data.length === 200 && <span className="muted">Latest 200 orders. Search a number to find an older one</span>}</div>
         {rows.length === 0 ? <Empty icon={ReceiptText} title={q ? 'No matching orders' : view === 'open' ? 'No open orders' : 'No orders yet'}>{!q && 'New orders appear here as soon as they are placed.'}</Empty> : (
           <Table caption="Orders" rows={rows} rowKey={o => o.id} onOpen={o => go(`orders/${view}/${o.id}`)} cols={[
             { head: 'Order', cell: o => `#${o.number}` },
@@ -44,7 +47,7 @@ export function Orders({ parts }: { parts: string[] }) {
           ]} />
         )}
       </>}
-      {parts[1] && <OrderPanel key={parts[1]} id={parts[1]} onClose={() => go(`orders/${view}`)} onChange={reload} />}
+      {parts[1] && <OrderPanel key={parts[1]} id={parts[1]} onClose={() => goBackTo(`orders/${view}`)} onChange={reload} />}
     </Page>
   );
 }
@@ -76,7 +79,7 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
         {o.payments.length > 0 && <section><h3>Payments</h3><ul className="pays">
           {o.payments.map(p => (
             <li key={p.id}>
-              <div><span>{words(p.method)} · {money(p.amountMinor)}</span><small>{p.status === 'pending' ? 'Waiting for confirmation' : p.status === 'voided' ? 'Cancelled, not charged' : timeOnly(p.createdAt)}{p.refundedMinor > 0 && ` · ${money(p.refundedMinor)} refunded`}</small></div>
+              <div><span>{p.method === 'room' ? 'Room bill' : words(p.method)} · {money(p.amountMinor)}</span><small>{p.status === 'pending' ? 'Waiting for confirmation' : p.status === 'voided' ? 'Cancelled, not charged' : timeOnly(p.createdAt)}{p.refundedMinor > 0 && ` · ${money(p.refundedMinor)} refunded`}</small></div>
               {p.status === 'pending' && can('pos.payment.verify') && <button className="ghost" disabled={busy} onClick={() => act(async () => { try { await post(`/payments/${p.id}/verify`); } finally { await refresh(); } }, 'Payment confirmed')}>Money received</button>}
               {p.status === 'pending' && can('pos.payment.verify') && <button className="ghost" disabled={busy} onClick={() => act(async () => { try { await post(`/payments/${p.id}/void`); } finally { await refresh(); } }, 'Payment dropped. Take it another way')}>Declined</button>}
               {p.status === 'captured' && p.refundedMinor < p.amountMinor && can('pos.payment.refund') && <button className="ghost" onClick={() => setRefunding(p)}>Refund</button>}
@@ -94,7 +97,7 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
           {isOpen(o) && canMove && <button className="ghost bad" onClick={() => setSub('cancel')}>Cancel order</button>}
         </div>
       </footer>
-      {sub === 'pay' && <PayDialog order={o} onClose={() => setSub(null)} onPaid={() => { setSub(null); void refresh(); }} />}
+      {sub === 'pay' && <PayDialog title={`Payment for order #${o.number}`} due={owed(o)} order={o} onClose={() => setSub(null)} onPaid={() => { setSub(null); void refresh(); }} />}
       {sub === 'discount' && <DiscountDialog subtotalMinor={o.subtotalMinor} onClose={() => setSub(null)} onApply={async d => { await post(`/orders/${id}/discount`, { amountMinor: d.minor, reason: d.reason }); await refresh(); toast('Discount applied'); }} />}
       {sub === 'cancel' && <FormDialog danger title={`Cancel order #${o.number}?`} submit="Cancel order" onClose={() => setSub(null)} disabled={o.paidMinor > 0} onSubmit={async () => { await post(`/orders/${id}/status`, { status: 'cancelled' }); await refresh(); toast(`Order #${o.number} cancelled`); }}>
         {o.paidMinor > 0 ? <p>The customer has paid {money(o.paidMinor)}. Refund it first, then cancel the order.</p> : <p>The kitchen will stop seeing it. {o.status !== 'new' && 'Food already made is recorded as waste. '}This cannot be undone.</p>}
@@ -105,37 +108,52 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
   );
 }
 
-export function PayDialog({ order, onClose, onPaid }: { order: Order; onClose: () => void; onPaid: (o: Order) => void }) {
-  const due = owed(order);
-  const [method, setMethod] = useState<'cash' | 'card'>('cash');
+interface InHouse { bookingId: string; roomNumber: string; guestName: string; outletName: string }
+
+// `order` is an order already placed, or a function that places it. On the till the order is created
+// only when the payment is, so leaving this dialog leaves nothing behind. `onClose` is given the order
+// if it was placed and then could not be paid.
+export function PayDialog({ title, due, order, onClose, onPaid }: { title: string; due: number; order: Order | (() => Promise<Order>); onClose: (sent?: Order) => void; onPaid: (o: Order, paid: boolean, change?: number) => void }) {
+  const hotel = hasModule('hotel');
+  const { data: rooms } = useLoad(() => (hotel ? api<InHouse[]>('GET', '/hotel/in-house') : Promise.resolve([])), []);
+  const [method, setMethod] = useState<'cash' | 'card' | 'room'>('cash');
   const [amount, setAmount] = useState(moneyInput(due));
   const [given, setGiven] = useState('');
+  const [bookingId, setBooking] = useState('');
+  const [sent, setSent] = useState<Order>();
   const amountMinor = parseMoney(amount);
   const givenMinor = given.trim() ? parseMoney(given) : undefined;
   const change = amountMinor !== undefined && givenMinor !== undefined ? givenMinor - amountMinor : undefined;
-  const once = useOnceKey(`${order.id}|${method}|${amountMinor}`);
   // The next round sums a customer is likely to hand over.
-  const notes = [...new Set([100, 500, 1000, 5000].map(n => Math.ceil(due / (n * 100)) * n * 100))].filter(n => n > due).slice(0, 3);
+  const unit = minorPerUnit();
+  const notes = [...new Set([100, 500, 1000, 5000].map(n => Math.ceil(due / (n * unit)) * n * unit))].filter(n => n > due).slice(0, 3);
+  const attempt = useRef(crypto.randomUUID());
   return (
-    <FormDialog title={`Payment for order #${order.number}`} submit={method === 'cash' ? 'Cash received' : 'Record card payment'} onClose={onClose} onSubmit={async () => {
-      const minor = check(amountMinor || undefined, 'Enter an amount, for example 1500.00.');
+    <FormDialog title={title} submit={{ cash: 'Cash received', card: 'Record card payment', room: 'Charge to room' }[method]} onClose={() => onClose(sent)} onSubmit={async () => {
+      const minor = check(amountMinor || undefined, `Enter an amount, for example ${moneyInput(1500 * unit)}.`);
       check(minor <= due, `Only ${money(due)} is owed.`);
-      check(given.trim() === '' || givenMinor !== undefined, 'Enter the cash given as an amount, for example 2000.00.');
-      check(method === 'card' || change === undefined || change >= 0, 'The cash given is less than the amount.');
-      await post(`/orders/${order.id}/payments`, { idempotencyKey: once.key(), method, amountMinor: minor });
-      once.done();
+      check(method !== 'cash' || given.trim() === '' || givenMinor !== undefined, `Enter the cash given as an amount, for example ${moneyInput(2000 * unit)}.`);
+      check(method !== 'cash' || change === undefined || change >= 0, 'The cash given is less than the amount.');
+      check(method !== 'room' || bookingId, 'Choose the room to charge.');
+      const o = typeof order === 'function' ? await order() : order;
+      setSent(typeof order === 'function' ? o : undefined);
+      const payment = `${attempt.current}|${o.id}|${method}|${minor}|${bookingId}`;
+      await post(`/orders/${o.id}/payments`, { idempotencyKey: onceKey(payment), method, amountMinor: minor, ...(method === 'room' && { bookingId }) });
       if (method === 'cash' && change) toast(`Paid. Give ${money(change)} change`, false, 10000);
-      else toast(method === 'cash' ? 'Paid in cash' : 'Card payment recorded. Confirm it once the money arrives');
-      onPaid(order);
+      else toast({ cash: 'Paid in cash', card: 'Card payment recorded. Confirm it once the money arrives', room: `Added to the bill for room ${rooms?.find(r => r.bookingId === bookingId)?.roomNumber}` }[method]);
+      onPaid(o, method !== 'card' && minor === due, method === 'cash' ? change : undefined);
+      return 'handled';
     }}>
       <p className="amount-due"><span>To pay</span><strong>{money(due)}</strong></p>
-      <Segmented label="Payment method" value={method} options={[['cash', 'Cash'], ['card', 'Card']]} onChange={setMethod} />
+      <Segmented label="Payment method" value={method} options={[['cash', 'Cash'], ['card', 'Card'], ...(hotel ? [['room', 'Room'] as ['room', string]] : [])]} onChange={setMethod} />
       <Field label="Amount to pay now" hint="Lower it to split the bill"><input inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
-      {method === 'cash' ? <>
-        <Field label="Cash given (optional)"><input autoFocus inputMode="decimal" value={given} onChange={e => setGiven(e.target.value)} placeholder={moneyInput(due)} /></Field>
+      {method === 'cash' && <>
+        <Field label="Cash given (optional)"><input data-autofocus inputMode="decimal" value={given} onChange={e => setGiven(e.target.value)} placeholder={moneyInput(due)} /></Field>
         {notes.length > 0 && <div className="chips">{notes.map(n => <button type="button" key={n} onClick={() => setGiven(moneyInput(n))}>{money(n)}</button>)}</div>}
         {change !== undefined && change > 0 && <p className="amount-due change"><span>Change</span><strong>{money(change)}</strong></p>}
-      </> : <p className="muted">Take the card on your own terminal. The order shows as paid once someone confirms the money was received.</p>}
+      </>}
+      {method === 'card' && <p className="muted">Take the card on your own terminal. The order shows as paid once someone confirms the money was received.</p>}
+      {method === 'room' && (rooms?.length ? <Field label="Room" hint="The guest pays it with their room when they leave"><select value={bookingId} onChange={e => setBooking(e.target.value)}><option value="">Choose…</option>{rooms.map(r => <option key={r.bookingId} value={r.bookingId}>{r.roomNumber}, {r.guestName}</option>)}</select></Field> : <p className="muted">No guests are checked in.</p>)}
     </FormDialog>
   );
 }
@@ -145,6 +163,7 @@ function RefundDialog({ order, payment, onClose, onDone }: { order: Order; payme
   const [amount, setAmount] = useState(moneyInput(left));
   const [reason, setReason] = useState('');
   const [offBill, setOffBill] = useState(true);
+  const before = useRef(order.discountMinor);
   // Without this, an unfinished order would show the refund as money still owed and could not be completed.
   const canTakeOff = isOpen(order) && can('pos.order.discount') && (parseMoney(amount) ?? 0) < order.paidMinor;
   const once = useOnceKey(`${payment.id}|${amount}|${reason}|${payment.refundedMinor}`);
@@ -153,14 +172,15 @@ function RefundDialog({ order, payment, onClose, onDone }: { order: Order; payme
       const amountMinor = check(parseMoney(amount) || undefined, 'Enter an amount, for example 500.00.');
       check(amountMinor <= left, `At most ${money(left)} can be refunded.`);
       await post(`/orders/${order.id}/refunds`, { idempotencyKey: once.key(), paymentId: payment.id, amountMinor, reason: check(reason.trim(), 'Say why, so it can be checked later.') });
+      // Until this has worked too, pressing Refund again must repeat the same refund, not make another.
+      if (canTakeOff && offBill) await post(`/orders/${order.id}/discount`, { amountMinor: before.current + amountMinor, reason: reason.trim() });
       once.done();
-      if (canTakeOff && offBill) await post(`/orders/${order.id}/discount`, { amountMinor: order.discountMinor + amountMinor, reason: reason.trim() });
       await onDone(); toast(`${money(amountMinor)} refunded`);
     }}>
-      <Field label="Amount" hint={`Up to ${money(left)}`}><input autoFocus inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
+      <Field label="Amount" hint={`Up to ${money(left)}`}><input data-autofocus inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
       <Field label="Reason"><input value={reason} maxLength={100} onChange={e => setReason(e.target.value)} placeholder="e.g. wrong dish" /></Field>
       {canTakeOff && <label className="check"><input type="checkbox" checked={offBill} onChange={e => setOffBill(e.target.checked)} /> <span>Take it off the bill too, so the customer does not owe it again</span></label>}
-      <p className="muted">{payment.method === 'cash' ? 'Give this back from the cash drawer.' : 'This records the refund. Send the money back on your card terminal.'}</p>
+      <p className="muted">{payment.method === 'cash' ? 'Give this back from the cash drawer.' : payment.method === 'room' ? 'This comes off the guest\'s room bill.' : 'This records the refund. Send the money back on your card terminal.'}</p>
     </FormDialog>
   );
 }
@@ -175,7 +195,7 @@ function Receipt({ o, outlet }: { o: Order; outlet: string }) {
         {o.lines.map(l => <tr key={l.itemId}><td>{l.qty} × {l.name}</td><td>{money(l.unitPriceMinor * l.qty)}</td></tr>)}
         {o.discountMinor > 0 && <tr><td>Discount</td><td>−{money(o.discountMinor)}</td></tr>}
         <tr className="sum"><td>Total</td><td>{money(o.totalMinor)}</td></tr>
-        {o.payments.filter(p => p.status === 'captured').map(p => <tr key={p.id}><td>Paid, {p.method}</td><td>{money(p.amountMinor)}</td></tr>)}
+        {o.payments.filter(p => p.status === 'captured').map(p => <tr key={p.id}><td>{p.method === 'room' ? 'Signed to room' : `Paid, ${p.method}`}</td><td>{money(p.amountMinor)}</td></tr>)}
         {o.payments.some(p => p.refundedMinor > 0) && <tr><td>Refunded</td><td>−{money(o.payments.reduce((s, p) => s + p.refundedMinor, 0))}</td></tr>}
         {owed(o) > 0 && <tr><td>To pay</td><td>{money(owed(o))}</td></tr>}
       </tbody></table>

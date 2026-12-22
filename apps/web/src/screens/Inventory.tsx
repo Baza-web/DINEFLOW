@@ -129,7 +129,7 @@ function IngredientDialog({ onClose, onDone }: { onClose: () => void; onDone: ()
       await post('/ingredients', { name: check(name.trim(), 'Enter a name.'), unit, reorderLevel: level.trim() ? check(parseWhole(level), 'Enter the low level as a whole number.') : 0 });
       onDone(); toast(`${name.trim()} added`);
     }}>
-      <Field label="Name"><input autoFocus value={name} onChange={e => setName(e.target.value)} /></Field>
+      <Field label="Name"><input data-autofocus value={name} onChange={e => setName(e.target.value)} /></Field>
       <div className="pair">
         <Field label="Measured in"><select value={unit} onChange={e => setUnit(e.target.value)}>{UNITS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></Field>
         <Field label="Warn when down to" hint="Leave empty for no warning"><input inputMode="numeric" value={level} onChange={e => setLevel(e.target.value)} /></Field>
@@ -169,6 +169,6 @@ function FoodCostTab() {
       <Stat label="Order value" value={money(r.revenueMinor)} /><Stat label="Ingredient cost" value={money(r.costMinor)} /><Stat label="Left after ingredients" value={money(r.grossProfitMinor)} />
     </div>
     {r.itemsWithoutRecipe.length > 0 && <Notice tone="info">These items have no recipe, so their cost is missing here: {r.itemsWithoutRecipe.join(', ')}. <a href="#/menu">Add recipes in Menu</a></Notice>}
-    <p className="muted">Orders the kitchen has started and nobody cancelled, less refunds, at the average cost of the ingredients when they were used.</p>
+    <p className="muted">All outlets together. Orders the kitchen has started and nobody cancelled, less refunds, at the average cost of the ingredients when they were used.</p>
   </>;
 }

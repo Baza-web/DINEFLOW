@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type pg from 'pg';
 import { autoPost } from './finance.ts';
 import { consumeOrder } from './inventory.ts';
+import { addToRoomBill } from './hotel-pg.ts';
 import * as F from './foundation.ts';
 import type { PgUser } from './foundation.ts';
 import * as RPG from './restaurant-pg.ts';
@@ -28,8 +29,9 @@ const fail = (failStatus: number, error: string): Failure => ({ failStatus, erro
 
 const MODULE = 'pos';
 const ORDER_TRANSITIONS: Record<string, string[]> = {
-  new: ['preparing', 'cancelled'],
-  preparing: ['ready', 'cancelled'],
+  // Straight to completed: a stall that hands the food over as it takes the money.
+  new: ['preparing', 'completed', 'cancelled'],
+  preparing: ['ready', 'completed', 'cancelled'],
   ready: ['completed', 'cancelled'],
   completed: [],
   cancelled: [],
@@ -40,9 +42,10 @@ const ORDER_TYPES = new Set(['dine_in', 'takeaway', 'delivery', 'pickup']);
 // part of cash on hand, so moving money to or from it changes nothing in the books.
 const CASH_ACCOUNTS: Record<string, string | null> = { bank: '1020', expense: '6900', to_safe: null, from_safe: null };
 
-const cashOrClearing = (method: string) => (method === 'cash' ? '1000' : '1010');
-const postSale = (pool: Db, p: RPG.PaymentRow, by: string) =>
-  autoPost(pool, p.tenantId, `Sale payment (${p.method})`, 'payment', `payment:${p.id}`, by, [[cashOrClearing(p.method), 'dr', p.amountMinor], ['4000', 'cr', p.amountMinor]]);
+// Where the money for a payment sits: the drawer, the card company, or the guest's room bill.
+const heldIn = (method: string, bookingId?: string | null) => (bookingId ? '1150' : method === 'cash' ? '1000' : '1010');
+const postSale = (pool: Db, p: RPG.PaymentRow, by: string, bookingId?: string) =>
+  autoPost(pool, p.tenantId, `Sale payment (${p.method})`, 'payment', `payment:${p.id}`, by, [[heldIn(p.method, bookingId), 'dr', p.amountMinor], ['4000', 'cr', p.amountMinor]]);
 
 export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {
   const { pool, authorize, send, readJson, str } = d;
@@ -131,7 +134,7 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
       discount = { amountMinor: b.discountMinor, reason };
     }
     try {
-      const order = await RPG.createOrder(pool, c, { idempotencyKey: key, outletId: String(b.outletId), type, items, tableLabel, note, discount });
+      const order = await RPG.createOrder(pool, c, { idempotencyKey: key, outletId: String(b.outletId), type, items, tableLabel, note, reservationId: str(b.reservationId), discount });
       if ('error' in order) { send(res, 400, { error: order.error }); return true; }
       send(res, 201, order);
     } catch (e) {
@@ -148,8 +151,9 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     if ('error' in c) return deny(c);
     const q = new URL(req.url ?? '/', 'http://x').searchParams;
     const limit = Number(q.get('limit') ?? 200);
-    if (!Number.isInteger(limit) || limit < 1 || limit > 500) { send(res, 400, { error: 'invalid_input' }); return true; }
-    send(res, 200, await RPG.listOrders(pool, c.tenantId, { open: q.get('open') === 'true', limit }));
+    const number = q.get('number');
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500 || (number !== null && !/^\d{1,15}$/.test(number))) { send(res, 400, { error: 'invalid_input' }); return true; }
+    send(res, 200, await RPG.listOrders(pool, c.tenantId, { open: q.get('open') === 'true', limit, number: number === null ? undefined : Number(number) }));
     return true;
   }
 
@@ -181,8 +185,8 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
           await autoPost(tx, c.tenantId, `Food wasted on cancelled order #${o.number}`, 'order_waste', `order_waste:${o.id}`, c.user.id, [['5100', 'dr', cost], ['5000', 'cr', cost]]);
         }
         await RPG.appendOrderStatus(tx, c.tenantId, o.id, next, c.user.id);
-        if (next === 'preparing' || next === 'ready') await RPG.advanceTickets(tx, c.tenantId, o.id, next);
-        if (next === 'preparing') await consumeOrder(tx, c.tenantId, o.id, c.user.id);
+        if (next !== 'cancelled') await RPG.advanceTickets(tx, c.tenantId, o.id, next === 'preparing' ? next : 'ready');
+        if (next === 'preparing' || next === 'completed') await consumeOrder(tx, c.tenantId, o.id, c.user.id);
         await F.logEvent(tx, c.tenantId, { userId: c.user.id, action: `order.${next}`, entity: 'order', entityId: o.id });
         return (await RPG.getOrder(tx, c.tenantId, o.id))!;
       });
@@ -215,7 +219,8 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
       const key = str(b.idempotencyKey);
       const method = str(b.method);
       const { amountMinor } = b;
-      if (!key || !method || !isPosInt(amountMinor)) { send(res, 400, { error: 'invalid_input' }); return true; }
+      const bookingId = str(b.bookingId);
+      if (!key || !method || !isPosInt(amountMinor) || (method === 'room') !== (bookingId !== undefined)) { send(res, 400, { error: 'invalid_input' }); return true; }
       const r = await withTenant(pool, c.tenantId, async (tx): Promise<{ payment: RPG.PaymentRow; created: boolean } | Failure> => {
         const o = await RPG.lockOrder(tx, c.tenantId, id);
         if (!o) return fail(404, 'not_found');
@@ -223,9 +228,14 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
         if (dup) return dup.orderId === o.id ? { payment: dup, created: false } : fail(409, 'conflict');
         if (o.status === 'cancelled') return fail(409, 'order_cancelled');
         if (o.paidMinor + o.pendingMinor + amountMinor > o.totalMinor) return fail(409, 'exceeds_outstanding');
-        // Only cash is captured at once; anything else stays pending until a verified confirmation.
-        const payment = await RPG.createPayment(tx, c, { orderId: o.id, outletId: o.outletId, method, amountMinor, idempotencyKey: key, status: method === 'cash' ? 'captured' : 'pending' });
-        if (payment.status === 'captured') await postSale(tx, payment, c.user.id);
+        if (bookingId) {
+          const signed = await addToRoomBill(tx, c, bookingId, { id: o.id, number: o.number }, amountMinor);
+          if (signed) return fail(409, signed.error);
+        }
+        // Cash is captured at once and so is a bill signed to a room; anything else stays pending
+        // until a verified confirmation.
+        const payment = await RPG.createPayment(tx, c, { orderId: o.id, outletId: o.outletId, method, amountMinor, idempotencyKey: key, bookingId, status: method === 'cash' || bookingId ? 'captured' : 'pending' });
+        if (payment.status === 'captured') await postSale(tx, payment, c.user.id, bookingId);
         return { payment, created: true };
       });
       if ('error' in r) return reply(res, 200, r);
@@ -247,8 +257,12 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
         if (usedFor) return usedFor === paymentId ? o : fail(409, 'conflict');
         if (payment.status !== 'captured') return fail(409, 'payment_not_captured');
         if (amountMinor > payment.amountMinor - payment.refundedMinor) return fail(409, 'exceeds_refundable');
+        if (payment.bookingId) {
+          const taken = await addToRoomBill(tx, c, payment.bookingId, { id: o.id, number: o.number }, -amountMinor);
+          if (taken) return fail(409, taken.error);
+        }
         const refundId = await RPG.createRefund(tx, c, { orderId: o.id, outletId: o.outletId, paymentId, amountMinor, reason, idempotencyKey: key });
-        await autoPost(tx, c.tenantId, `Refund on order #${o.number}: ${reason}`, 'refund', `refund:${refundId}`, c.user.id, [['4100', 'dr', amountMinor], [cashOrClearing(payment.method), 'cr', amountMinor]]);
+        await autoPost(tx, c.tenantId, `Refund on order #${o.number}: ${reason}`, 'refund', `refund:${refundId}`, c.user.id, [['4100', 'dr', amountMinor], [heldIn(payment.method, payment.bookingId), 'cr', amountMinor]]);
         return (await RPG.getOrder(tx, c.tenantId, o.id))!;
       });
       return reply(res, 201, r);

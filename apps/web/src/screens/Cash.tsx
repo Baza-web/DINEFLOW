@@ -6,7 +6,7 @@ import { useLoad, useOnceKey, useOutlets } from '../lib/hooks';
 import type { Outlet, Shift } from '../lib/types';
 import { Badge, check, Empty, Field, FormDialog, Loading, Page, Segmented, Table, toast } from '../ui/ui';
 
-const KINDS: Record<string, string> = { bank: 'Banked', expense: 'Small expense', to_safe: 'Put in the safe', from_safe: 'From the safe', supplier: 'Paid to a supplier', stock: 'Bought stock' };
+const KINDS: Record<string, string> = { bank: 'Banked', expense: 'Small expense', to_safe: 'Put in the safe', from_safe: 'From the safe', supplier: 'Paid to a supplier', stock: 'Bought stock', guest_payment: 'Hotel guest paid', guest_refund: 'Paid back to hotel guest' };
 const variance = (v: number) => (v === 0 ? <Badge tone="ok">Exact</Badge> : <Badge tone={v < 0 ? 'bad' : 'warn'}>{money(Math.abs(v))} {v < 0 ? 'short' : 'over'}</Badge>);
 
 export function Cash() {
@@ -20,6 +20,7 @@ export function Cash() {
   const closed = data.filter(s => s.closedAt && (!outletId || s.outletId === outletId));
   return (
     <Page title="Cash drawer" sub="Count the drawer at the start and end of each shift. Cash taken while it is open is tracked for you.">
+      {!outlets.length && <Empty icon={Banknote} title="No outlets to show">{can('org.outlet.view') ? 'Add an outlet first. Each one has its own drawer.' : 'Ask the account owner to add “See outlets” to your role.'}</Empty>}
       <div className="cards">
         {outlets.filter(o => !outletId || o.id === outletId).map(o => {
           const s = data.find(x => x.outletId === o.id && !x.closedAt);
@@ -43,9 +44,9 @@ export function Cash() {
       <h2 className="gap">Past shifts</h2>
       {closed.length === 0 ? <Empty icon={Banknote} title="No closed shifts yet">Each count is kept here with any difference.</Empty> : (
         <Table caption="Past shifts" rows={closed} rowKey={s => s.id} cols={[
-          { head: 'Closed', cell: s => dateTime(s.closedAt!) }, { head: 'Outlet', cell: s => nameOf(s.outletId) }, { head: 'Closed by', cell: s => s.closedBy },
+          { head: 'Closed', cell: s => dateTime(s.closedAt!) }, { head: 'Outlet', cell: s => nameOf(s.outletId) }, { head: 'Closed by', cell: s => <span className="clip" title={s.closedBy ?? undefined}>{s.closedBy}</span> },
           { head: 'Expected', num: true, cell: s => money(s.expectedMinor) }, { head: 'Counted', num: true, cell: s => money(s.countedMinor!) },
-          { head: 'Difference', cell: s => variance(s.varianceMinor!) }, { head: 'Banked', num: true, cell: s => (s.bankedMinor ? money(s.bankedMinor) : '–') }, { head: 'Note', cell: s => [s.openingNote, s.note].filter(Boolean).join('. ') || '–' },
+          { head: 'Difference', cell: s => variance(s.varianceMinor!) }, { head: 'Banked', num: true, cell: s => (s.bankedMinor ? money(s.bankedMinor) : '–') }, { head: 'Note', cell: s => { const n = [s.openingNote, s.note].filter(Boolean).join('. '); return n ? <span className="clip" title={n}>{n}</span> : '–'; } },
         ]} />
       )}
       {moving && <MoveDialog shift={moving} onClose={() => setMoving(null)} onDone={reload} />}
@@ -66,7 +67,7 @@ function OpenDialog({ outlet, last, onClose, onDone }: { outlet: Outlet; last?: 
       await post('/shifts', { outletId: outlet.id, openingFloatMinor: check(parseMoney(amount), 'Enter the cash in the drawer, for example 5000.00. Enter 0 if it is empty.'), note: differs ? check(note.trim(), `Last time ${money(left)} was left in the drawer. Say why it is different now.`) : undefined });
       await onDone(); toast('Cash drawer opened');
     }}>
-      <Field label="Cash in the drawer now" hint={left === undefined ? 'The change you start the shift with' : `${money(left)} was left in it last time`}><input autoFocus inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
+      <Field label="Cash in the drawer now" hint={left === undefined ? 'The change you start the shift with' : `${money(left)} was left in it last time`}><input data-autofocus inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
       {differs && <Field label="Why is it different?"><input value={note} maxLength={200} onChange={e => setNote(e.target.value)} placeholder="e.g. took 1,000 for change" /></Field>}
     </FormDialog>
   );
@@ -87,7 +88,7 @@ function CloseDialog({ shift, onClose, onDone }: { shift: Shift; onClose: () => 
       toast(v === 0 ? 'Drawer closed. The count was exact' : `Drawer closed, ${money(Math.abs(v))} ${v < 0 ? 'short' : 'over'}`);
     }}>
       <p>Count all the cash in the drawer, including the change you started with. You will see any difference after closing.</p>
-      <Field label="Cash counted"><input autoFocus inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
+      <Field label="Cash counted"><input data-autofocus inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
       <Field label="Going to the bank (optional)" hint="The rest stays in the drawer for next time"><input inputMode="decimal" value={banked} onChange={e => setBanked(e.target.value)} /></Field>
       <Field label="Note (optional)"><input value={note} maxLength={200} onChange={e => setNote(e.target.value)} /></Field>
     </FormDialog>
@@ -106,7 +107,7 @@ function MoveDialog({ shift, onClose, onDone }: { shift: Shift; onClose: () => v
       once.done(); await onDone(); toast('Cash recorded');
     }}>
       <Segmented label="What for" value={kind} onChange={setKind} options={[['expense', 'Small expense'], ['bank', 'To the bank'], ['to_safe', 'To the safe'], ['from_safe', 'From the safe']]} />
-      <Field label="Amount"><input autoFocus inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
+      <Field label="Amount"><input data-autofocus inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
       <Field label={kind === 'expense' ? 'Spent on' : 'Note (optional)'}><input value={reason} maxLength={200} onChange={e => setReason(e.target.value)} placeholder={kind === 'expense' ? 'e.g. gas cylinder' : undefined} /></Field>
       <p className="muted">{kind === 'expense' ? 'Recorded as an operating expense.' : kind === 'bank' ? 'Moves it from cash to bank in your accounts.' : 'It still counts as your cash, just not in the drawer.'} Paying a supplier? Do that from their invoice.</p>
     </FormDialog>

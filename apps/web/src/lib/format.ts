@@ -3,35 +3,46 @@ import { ApiError, getSession } from './api';
 const currency = () => getSession()?.currency ?? 'USD';
 const zone = () => getSession()?.timezone;
 
-// Amounts are whole minor units: 1/100 of the currency unit.
+// Amounts are typed with a decimal point, so they are shown with one too, even where the browser's
+// language would use a comma.
+const NUMBERS = new Intl.NumberFormat().formatToParts(1.5).some(p => p.type === 'decimal' && p.value === '.') ? undefined : 'en';
+
+// Amounts are whole minor units: cents for most currencies, fils (1/1000) for some, none for yen.
+export const decimals = (code = currency()) => new Intl.NumberFormat('en', { style: 'currency', currency: code }).resolvedOptions().maximumFractionDigits ?? 2;
+export const minorPerUnit = () => 10 ** decimals();
 export const money = (minor: number) =>
-  new Intl.NumberFormat(undefined, { style: 'currency', currency: currency(), currencyDisplay: 'narrowSymbol', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(minor / 100);
+  new Intl.NumberFormat(NUMBERS, { style: 'currency', currency: currency(), currencyDisplay: 'narrowSymbol' }).format(minor / minorPerUnit());
 export const moneyShort = (minor: number) =>
-  new Intl.NumberFormat(undefined, { style: 'currency', currency: currency(), currencyDisplay: 'narrowSymbol', notation: 'compact', maximumFractionDigits: 1 }).format(minor / 100);
-export const count = (n: number) => new Intl.NumberFormat().format(n);
+  new Intl.NumberFormat(NUMBERS, { style: 'currency', currency: currency(), currencyDisplay: 'narrowSymbol', notation: 'compact', minimumFractionDigits: 0, maximumFractionDigits: 1 }).format(minor / minorPerUnit());
+export const count = (n: number) => new Intl.NumberFormat(NUMBERS).format(n);
 export const percent = (bp: number) => `${bp / 100}%`;
 export const plural = (n: number, one: string, many = `${one}s`) => `${count(n)} ${n === 1 ? one : many}`;
 
-// "1,250.50" -> 125050. Undefined when it is not a plain amount with at most two decimals.
-export function parseMoney(v: string): number | undefined {
-  const s = v.replace(/[,\s]/g, '');
-  if (!/^\d+(\.\d{1,2})?$/.test(s)) return undefined;
-  const [whole, frac = ''] = s.split('.');
-  const minor = Number(whole) * 100 + Number(frac.padEnd(2, '0'));
+// Commas count only as thousands separators ("1,250" or "1,25,000"). "12,50" is refused rather than
+// read as 1250, because the person almost certainly meant twelve and a half.
+const plain = (v: string) => { const s = v.replace(/\s/g, ''); return /^\d+(\.\d+)?$/.test(s) ? s : /^\d{1,3}(,\d{2,3})*,\d{3}(\.\d+)?$/.test(s) ? s.replaceAll(',', '') : undefined; };
+
+// "1,250.50" -> 125050. Undefined when it is not a plain amount the currency can hold.
+export function parseMoney(v: string, places = decimals()): number | undefined {
+  const [whole, frac = ''] = plain(v)?.split('.') ?? [];
+  if (whole === undefined || frac.length > places) return undefined;
+  const minor = Number(whole + frac.padEnd(places, '0'));
   return Number.isSafeInteger(minor) ? minor : undefined;
 }
 export const parseWhole = (v: string): number | undefined => {
-  const s = v.replace(/[,\s]/g, '');
-  return /^\d+$/.test(s) && Number.isSafeInteger(Number(s)) ? Number(s) : undefined;
+  const n = Number(plain(v) ?? NaN);
+  return Number.isSafeInteger(n) && !v.includes('.') ? n : undefined;
 };
-export const moneyInput = (minor: number) => (minor / 100).toFixed(2);
+export const moneyInput = (minor: number) => (minor / minorPerUnit()).toFixed(decimals());
 
-export const dateTime = (ms: number) => new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: zone() }).format(ms);
+// The year shows only when it is not this one.
+export const dateTime = (ms: number) => new Intl.DateTimeFormat(undefined, { year: day0(ms).slice(0, 4) === today().slice(0, 4) ? undefined : 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: zone() }).format(ms);
+const day0 = (ms: number) => new Intl.DateTimeFormat('en-CA', { timeZone: zone() }).format(ms);
 export const timeOnly = (ms: number) => new Intl.DateTimeFormat(undefined, { timeStyle: 'short', timeZone: zone() }).format(ms);
 // A calendar day (YYYY-MM-DD) has no time zone, so it is formatted as UTC to avoid shifting it.
 export const day = (iso: string, opts: Intl.DateTimeFormatOptions = { dateStyle: 'medium' }) =>
   new Intl.DateTimeFormat(undefined, { ...opts, timeZone: 'UTC' }).format(new Date(`${iso}T00:00:00Z`));
-export const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: zone() }).format(new Date());
+export const today = () => day0(Date.now());
 export const addDays = (iso: string, n: number) => new Date(Date.parse(`${iso}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
 
 export function ago(ms: number, now = Date.now()) {
@@ -102,5 +113,5 @@ const MESSAGES: Record<string, string> = {
 };
 export const errorText = (e: unknown) =>
   e instanceof ApiError ? MESSAGES[e.message] ?? `${words(e.message)}.`
-    : e instanceof TypeError ? 'Could not reach the server. Check your connection and try again.'
+    : e instanceof TypeError || (e instanceof DOMException && e.name === 'TimeoutError') ? 'Could not reach the server. Check your connection and try again.'
       : e instanceof Error ? e.message : 'Something went wrong.';

@@ -13,6 +13,7 @@ export function Login() {
   const [group, setGroup] = useState(remembered);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [keep, setKeep] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -24,7 +25,7 @@ export function Login() {
     try {
       const s = await post<Session>('/auth/login', { tenantId: group.trim(), email: email.trim(), password });
       try { localStorage.setItem(GROUP_KEY, group.trim()); } catch { /* not remembered */ }
-      setSession(s);
+      setSession(s, { keep });
     } catch (err) { setError(errorText(err)); setBusy(false); }
   }
 
@@ -37,6 +38,7 @@ export function Login() {
         <Field label="Restaurant group" hint="The name your business was set up with"><input autoFocus={!group} autoComplete="organization" value={group} onChange={e => setGroup(e.target.value)} /></Field>
         <Field label="Email"><input autoFocus={!!group} type="email" autoComplete="username" value={email} onChange={e => setEmail(e.target.value)} /></Field>
         <Field label="Password"><input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></Field>
+        <label className="check"><input type="checkbox" checked={keep} onChange={e => setKeep(e.target.checked)} /> <span>Stay signed in on this device. Leave it off on a shared one.</span></label>
         {error && <Notice>{error}</Notice>}
         <button className="big" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
         <p className="muted">Forgot your password? Ask your manager to reset it.</p>

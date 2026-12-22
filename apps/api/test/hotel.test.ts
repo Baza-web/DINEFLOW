@@ -1,0 +1,238 @@
+// Hotel: rooms are never sold twice, the guest's bill and the ledger always agree, and a restaurant
+// bill signed to a room is paid once, at checkout.
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { createApp } from '../src/app.ts';
+import { createPool, withTenant } from '../src/db.ts';
+import * as F from '../src/foundation.ts';
+import { chargePastNights } from '../src/hotel-pg.ts';
+
+const pool = createPool(process.env.DATABASE_URL ?? 'postgresql://dineflow:dineflow_dev@localhost:5432/dineflow_dev');
+let server: Server;
+let base: string;
+
+before(async () => {
+  await F.seedPlans(pool, [
+    { code: 'hotel', name: 'hotel', modules: ['organisation', 'pos', 'inventory', 'finance', 'hotel'], limits: {} },
+    { code: 'pro', name: 'pro', modules: ['organisation', 'pos'], limits: {} },
+  ]);
+  await F.seedPlatformAdmin(pool, 'root@dineflow', 'platform-pass', ['platform.tenant.manage']);
+  server = createApp(pool, 'secret', { loginLimit: 1000 });
+  await new Promise<void>(r => server.listen(0, r));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+after(() => { server.close(); });
+
+const api = async (token: string | null, method: string, path: string, body?: object) => {
+  const r = await fetch(base + path, { method, body: body && JSON.stringify(body), headers: token ? { authorization: `Bearer ${token}` } : {} });
+  return { status: r.status, body: (await r.json()) as any };
+};
+const login = async (tenantId: string, email: string, password: string) => (await api(null, 'POST', '/auth/login', { tenantId, email, password })).body.token as string;
+let n = 0;
+const key = () => `k${++n}`;
+const plus = (iso: string, days: number) => new Date(Date.parse(iso) + days * 86_400_000).toISOString().slice(0, 10);
+
+async function setup(name: string, rooms = ['101', '102'], planCode = 'hotel') {
+  const admin = await login('platform', 'root@dineflow', 'platform-pass');
+  const r = await api(admin, 'POST', '/platform/tenants', { name, country: 'LK', currency: 'LKR', timezone: 'Asia/Colombo', planCode, ownerEmail: `o@${name}`, ownerPassword: 'owner-pass-1' });
+  const tenantId = r.body.tenant.id as string;
+  const owner = await login(tenantId, `o@${name}`, 'owner-pass-1');
+  const outlet = (await api(owner, 'POST', '/outlets', { name: 'Beach Hotel' })).body;
+  const call = (method: string, path: string, body?: object) => api(owner, method, path, body);
+  if (planCode !== 'hotel') return { tenantId, owner, outlet, call, typeId: '', today: '' };
+  const typeId = (await call('POST', '/hotel/room-types', { outletId: outlet.id, name: 'Deluxe', sleeps: 2, rateMinor: 10000 })).body.id as string;
+  assert.equal((await call('POST', '/hotel/rooms', { roomTypeId: typeId, numbers: rooms })).status, 201);
+  return { tenantId, owner, outlet, call, typeId, today: (await call('GET', '/hotel/setup')).body.today as string };
+}
+type T = Awaited<ReturnType<typeof setup>>;
+const book = (t: T, from: number, nights: number, extra: object = {}) => t.call('POST', '/hotel/bookings', {
+  idempotencyKey: key(), outletId: t.outlet.id, roomTypeId: t.typeId, arrival: plus(t.today, from), departure: plus(t.today, from + nights), guest: { name: 'Ama Perera', phone: '0771234567' }, guestsCount: 2, ...extra });
+const act = (t: T, id: string, what: string, body: object = {}) => t.call('POST', `/hotel/bookings/${id}/${what}`, body);
+const pay = (t: T, id: string, amountMinor: number, method = 'cash', idempotencyKey = key()) => act(t, id, 'payments', { idempotencyKey, amountMinor, method });
+async function balances(t: T): Promise<Record<string, number>> {
+  const tb = (await t.call('GET', '/reports/trial-balance')).body;
+  assert.equal(tb.balanced, true);
+  return Object.fromEntries(tb.rows.map((r: any) => [r.code, r.debitMinor - r.creditMinor]));
+}
+// Moves a stay into the past, as if the days had gone by.
+const daysPass = (t: T, id: string, days: number) => withTenant(pool, t.tenantId, async c => {
+  await c.query('UPDATE bookings SET arrival = arrival - $2::int, departure = departure - $2::int WHERE id = $1', [id, days]);
+  const nights = (await c.query('DELETE FROM booking_nights WHERE booking_id = $1 RETURNING *', [id])).rows;
+  for (const x of nights) await c.query('INSERT INTO booking_nights (tenant_id, booking_id, night, rate_minor, charged) VALUES ($1,$2,$3::date - $4::int,$5,$6)', [x.tenant_id, id, x.night, days, x.rate_minor, x.charged]);
+});
+
+test('the last room can be sold only once, however many people try at the same moment', async () => {
+  const t = await setup('race', ['1', '2', '3']);
+  const rs = await Promise.all(Array.from({ length: 10 }, () => book(t, 5, 2)));
+  assert.deepEqual(rs.map(r => r.status).sort(), [201, 201, 201, 409, 409, 409, 409, 409, 409, 409]);
+  assert.equal(new Set(rs.filter(r => r.status === 201).map(r => r.body.roomNumber)).size, 3);
+  assert.ok(rs.filter(r => r.status === 409).every(r => r.body.error === 'room_not_available'));
+  // The departure day is free for the next arrival.
+  assert.equal((await book(t, 7, 1)).status, 201);
+});
+
+test('the same booking request sent twice makes one booking', async () => {
+  const t = await setup('twice');
+  const idempotencyKey = key();
+  const rs = await Promise.all([1, 2, 3].map(() => book(t, 1, 1, { idempotencyKey })));
+  assert.deepEqual(rs.map(r => r.status).sort(), [200, 200, 201]);
+  assert.equal(new Set(rs.map(r => r.body.id)).size, 1);
+});
+
+test('nights are priced by season, then weekend, then the normal rate', async () => {
+  const t = await setup('rates');
+  const friday = Array.from({ length: 7 }, (_, i) => i + 1).find(i => new Date(plus(t.today, i)).getUTCDay() === 5)!;
+  await t.call('POST', `/hotel/room-types/${t.typeId}`, { name: 'Deluxe', sleeps: 2, rateMinor: 10000, weekendRateMinor: 15000 });
+  const season = { roomTypeId: t.typeId, name: 'Festival', firstNight: plus(t.today, friday + 1), lastNight: plus(t.today, friday + 1), rateMinor: 30000 };
+  assert.equal((await t.call('POST', '/hotel/rates', season)).status, 201);
+  assert.equal((await t.call('POST', '/hotel/rates', season)).body.error, 'rate_dates_overlap');
+  const b = (await book(t, friday, 3)).body; // Fri, Sat (festival), Sun
+  assert.deepEqual(b.nights.map((x: any) => x.rateMinor), [15000, 30000, 10000]);
+  assert.equal(b.dueMinor, 55000);
+});
+
+test('deposit, restaurant bill signed to the room, nights and checkout all meet in one bill', async () => {
+  const t = await setup('stay');
+  await t.call('POST', '/shifts', { outletId: t.outlet.id, openingFloatMinor: 1000 });
+  const b = (await book(t, 0, 2)).body;
+  const depositKey = key();
+  assert.equal((await pay(t, b.id, 5000, 'cash', depositKey)).status, 201);
+  assert.equal((await pay(t, b.id, 5000, 'cash', depositKey)).body.dueMinor, 15000);
+  assert.equal((await balances(t))['2300'], -5000);
+
+  assert.equal((await act(t, b.id, 'check-in')).body.status, 'in_house');
+  let bal = await balances(t);
+  assert.equal(bal['2300'], 0);
+  assert.equal(bal['1150'], -5000);
+
+  const item = (await t.call('POST', '/menu/items', { name: 'Dinner', priceMinor: 3000 })).body;
+  const order = (await t.call('POST', '/orders', { idempotencyKey: key(), outletId: t.outlet.id, type: 'dine_in', items: [{ itemId: item.id, qty: 1 }] })).body;
+  const roomKey = key();
+  const signed = await Promise.all([1, 2].map(() => t.call('POST', `/orders/${order.id}/payments`, { idempotencyKey: roomKey, method: 'room', bookingId: b.id, amountMinor: 3000 })));
+  assert.deepEqual(signed.map(r => r.status).sort(), [200, 201]);
+  bal = await balances(t);
+  assert.equal(bal['4000'], -3000);
+  assert.equal(bal['1150'], -2000);
+  assert.equal(bal['1010'], 0);
+
+  // One dish was wrong: the refund comes off the room bill, not out of the drawer.
+  const paid = (await t.call('GET', `/orders/${order.id}`)).body.payments[0];
+  assert.equal((await t.call('POST', `/orders/${order.id}/refunds`, { idempotencyKey: key(), paymentId: paid.id, amountMinor: 500, reason: 'cold' })).status, 201);
+  assert.equal((await act(t, b.id, 'charges', { idempotencyKey: key(), description: 'Laundry', amountMinor: 700 })).status, 201);
+
+  assert.equal((await act(t, b.id, 'check-out')).body.error, 'leaving_early');
+  await daysPass(t, b.id, 2);
+  assert.equal(await chargePastNights(pool), 2);
+  assert.equal(await chargePastNights(pool), 0);
+  assert.equal((await act(t, b.id, 'check-out')).body.error, 'bill_not_settled');
+  const due = (await t.call('GET', `/hotel/bookings/${b.id}`)).body.dueMinor;
+  assert.equal(due, 20000 + 3000 - 500 + 700 - 5000);
+  assert.equal((await pay(t, b.id, due + 1, 'card')).body.error, 'exceeds_outstanding');
+  assert.equal((await pay(t, b.id, due, 'card')).status, 201);
+  assert.equal((await act(t, b.id, 'check-out')).body.status, 'checked_out');
+
+  bal = await balances(t);
+  assert.equal(bal['1150'], 0);
+  assert.equal(bal['4300'], -20000);
+  assert.equal(bal['4400'], -700);
+  assert.equal(bal['4100'], 500);
+  const shift = (await t.call('GET', '/shifts')).body[0];
+  assert.equal(shift.expectedMinor, 6000); // the float and the cash deposit
+  assert.equal((await t.call('POST', `/orders/${order.id}/refunds`, { idempotencyKey: key(), paymentId: paid.id, amountMinor: 500, reason: 'late' })).body.error, 'guest_checked_out');
+  assert.equal((await act(t, b.id, 'refunds', { idempotencyKey: key(), method: 'card', amountMinor: 500, reason: 'late complaint' })).body.balanceMinor, 0);
+  assert.equal((await t.call('GET', '/hotel/setup')).body.rooms.find((r: any) => r.id === b.roomId).housekeeping, 'dirty');
+});
+
+test('checking in needs a clean, empty room on the right day', async () => {
+  const t = await setup('arrive', ['1']);
+  const early = (await book(t, 1, 1)).body;
+  assert.equal((await act(t, early.id, 'check-in')).body.error, 'not_arrival_day');
+  const b = (await book(t, 0, 1)).body;
+  await t.call('POST', `/hotel/rooms/${b.roomId}/housekeeping`, { status: 'dirty' });
+  assert.equal((await act(t, b.id, 'check-in')).body.error, 'room_not_clean');
+  await t.call('POST', `/hotel/rooms/${b.roomId}/housekeeping`, { status: 'clean' });
+  assert.equal((await act(t, b.id, 'check-in')).status, 200);
+  // The first guest is still in the room the next day.
+  await daysPass(t, b.id, 1);
+  await withTenant(pool, t.tenantId, c => c.query('UPDATE bookings SET arrival = arrival - 1, departure = departure - 1 WHERE id = $1', [early.id]));
+  assert.equal((await act(t, early.id, 'check-in')).body.error, 'room_occupied');
+});
+
+test('a stay can be moved and extended, but not onto someone else', async () => {
+  const t = await setup('move');
+  const a = (await book(t, 1, 2, { roomId: undefined })).body;
+  const b = (await book(t, 3, 2)).body;
+  assert.equal(a.roomNumber, b.roomNumber);
+  assert.equal((await act(t, a.id, 'change', { departure: plus(t.today, 4) })).body.error, 'room_not_available');
+  const other = (await t.call('GET', '/hotel/setup')).body.rooms.find((r: any) => r.number !== a.roomNumber);
+  const moved = (await act(t, a.id, 'change', { departure: plus(t.today, 4), roomId: other.id })).body;
+  assert.equal(moved.roomNumber, other.number);
+  assert.equal(moved.dueMinor, 30000);
+  assert.equal((await t.call('POST', `/hotel/rooms/${other.id}`, { inService: false })).body.error, 'room_has_bookings');
+  // Paid in full, then shortened: only the difference can be handed back.
+  await pay(t, a.id, 30000, 'bank');
+  const shorter = (await act(t, a.id, 'change', { departure: plus(t.today, 3) })).body;
+  assert.equal(shorter.dueMinor, -10000);
+  assert.equal((await act(t, a.id, 'refunds', { idempotencyKey: key(), method: 'bank', amountMinor: 10001, reason: 'x' })).body.error, 'exceeds_refundable');
+  assert.equal((await act(t, a.id, 'refunds', { idempotencyKey: key(), method: 'bank', amountMinor: 10000, reason: 'shorter stay' })).body.dueMinor, 0);
+});
+
+test('cancelling keeps what the hotel is owed, returns the rest and frees the room', async () => {
+  const t = await setup('cancel', ['1']);
+  const b = (await book(t, 2, 2)).body;
+  await pay(t, b.id, 8000, 'card');
+  assert.equal((await act(t, b.id, 'cancel', { keepMinor: 9000, method: 'card', reason: 'x' })).body.error, 'exceeds_deposit');
+  assert.equal((await act(t, b.id, 'cancel', { keepMinor: 3000, reason: 'x' })).body.error, 'refund_method_needed');
+  const c = (await act(t, b.id, 'cancel', { keepMinor: 3000, method: 'card', reason: 'changed plans' })).body;
+  assert.equal(c.status, 'cancelled');
+  assert.equal(c.balanceMinor, 0);
+  const bal = await balances(t);
+  assert.equal(bal['2300'], 0);
+  assert.equal(bal['4500'], -3000);
+  assert.equal(bal['1010'], 3000);
+  assert.equal((await book(t, 2, 2)).status, 201);
+  assert.equal((await act(t, b.id, 'check-in')).body.error, 'booking_closed');
+});
+
+test('cleaning a room uses its supplies from stock, once', async () => {
+  const t = await setup('clean', ['1']);
+  const soap = (await t.call('POST', '/ingredients', { name: 'Soap', unit: 'each' })).body;
+  await t.call('POST', '/stock/receipts', { idempotencyKey: key(), outletId: t.outlet.id, ingredientId: soap.id, qty: 10, totalCostMinor: 5000 });
+  await t.call('POST', `/hotel/room-types/${t.typeId}`, { name: 'Deluxe', sleeps: 2, rateMinor: 10000, supplies: [{ ingredientId: soap.id, qty: 2 }] });
+  const roomId = (await t.call('GET', '/hotel/setup')).body.rooms[0].id;
+  await t.call('POST', `/hotel/rooms/${roomId}/housekeeping`, { status: 'dirty' });
+  await Promise.all([1, 2, 3].map(() => t.call('POST', `/hotel/rooms/${roomId}/housekeeping`, { status: 'clean' })));
+  assert.equal((await t.call('GET', '/stock')).body[0].qty, 8);
+  const bal = await balances(t);
+  assert.equal(bal['5150'], 1000);
+  assert.equal(bal['1200'], 4000);
+});
+
+test('occupancy report counts each sold night once', async () => {
+  const t = await setup('report');
+  await book(t, 0, 2);
+  await book(t, 1, 1);
+  const r = (await t.call('GET', `/hotel/report?from=${t.today}&to=${plus(t.today, 1)}`)).body;
+  assert.equal(r.sold, 3);
+  assert.equal(r.occupancyBp, 7500);
+  assert.equal(r.averageRateMinor, 10000);
+  assert.equal(r.revenuePerRoomMinor, 7500);
+});
+
+test('hotel data and actions stay inside the plan, the role and the tenant', async () => {
+  const [a, b, street] = [await setup('ten-a'), await setup('ten-b'), await setup('ten-c', [], 'pro')];
+  const booking = (await book(a, 0, 1)).body;
+  assert.equal((await b.call('GET', `/hotel/bookings/${booking.id}`)).status, 404);
+  assert.equal((await act(b, booking.id, 'check-in')).status, 404);
+  assert.equal((await book(b, 0, 1, { roomTypeId: a.typeId })).body.error, 'invalid_room');
+  assert.equal((await b.call('GET', '/guests?q=Ama')).body.length, 0);
+  assert.equal((await street.call('GET', '/hotel/setup')).status, 402);
+
+  const role = (await a.call('POST', '/roles', { name: 'Desk', permissions: ['hotel.booking.view', 'hotel.booking.manage'] })).body;
+  await a.call('POST', '/users', { email: 'desk@a', password: 'desk-pass-1', roleIds: [role.id] });
+  const desk = await login(a.tenantId, 'desk@a', 'desk-pass-1');
+  assert.equal((await api(desk, 'POST', `/hotel/bookings/${booking.id}/adjustments`, { idempotencyKey: key(), amountMinor: 1, reason: 'x' })).status, 403);
+  assert.equal((await api(desk, 'POST', '/hotel/bookings', { idempotencyKey: key(), outletId: a.outlet.id, roomTypeId: a.typeId, arrival: a.today, departure: plus(a.today, 1), guest: { name: 'X' }, guestsCount: 1, rateMinor: 1 })).status, 403);
+});

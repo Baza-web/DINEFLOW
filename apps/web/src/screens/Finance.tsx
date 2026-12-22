@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { BookText, Plus, Trash2 } from 'lucide-react';
 import { api, can, post } from '../lib/api';
 import { addDays, dateTime, day, money, parseMoney, percent, today, words } from '../lib/format';
-import { useLoad, useOnceKey } from '../lib/hooks';
+import { useLoad, useOnceKey, useOutlets } from '../lib/hooks';
 import type { Account, BalanceSheet, JournalEntry, ProfitAndLoss, StatementRow } from '../lib/types';
 import { Badge, check, Empty, Field, FormDialog, Loading, Notice, Page, Segmented, Stat, Table, Tabs, toast } from '../ui/ui';
 
@@ -12,10 +12,11 @@ export function Finance({ parts }: { parts: string[] }) {
   const tab = tabs.find(t => t[0] === parts[0])?.[0] ?? tabs[0]?.[0] ?? '';
   const [doing, setDoing] = useState<'expense' | 'entry' | 'account' | null>(null);
   const [version, setVersion] = useState(0);
+  const { outletId } = useOutlets();
   const canPost = can('fin.journal.post') && can('fin.account.view');
   const done = () => setVersion(v => v + 1);
   return (
-    <Page title="Finance" sub="Sales, refunds, stock and supplier bills post here by themselves" actions={<>
+    <Page title="Finance" sub={outletId ? 'These figures are for all outlets together. Sales, stock and bills post here by themselves' : 'Sales, refunds, stock and supplier bills post here by themselves'} actions={<>
       {tab === 'journal' && canPost && <button className="ghost" onClick={() => setDoing('entry')}>Journal entry</button>}
       {tab === 'accounts' && can('fin.account.manage') && <button className="ghost" onClick={() => setDoing('account')}>Add account</button>}
       {canPost && <button onClick={() => setDoing('expense')}><Plus aria-hidden /> Record expense</button>}
@@ -41,7 +42,7 @@ function Profit() {
   const [range, setRange] = useState<[string, string]>(presets.month!);
   const [from, to] = range;
   const valid = !!from && !!to && from <= to;
-  const { data: p, error, reload } = useLoad(() => (valid ? api<ProfitAndLoss>('GET', `/reports/profit-and-loss?from=${from}&to=${to}`) : Promise.reject(new Error('Choose a start date that is on or before the end date.'))), [from, to]);
+  const { data: p, error, reload } = useLoad(() => (valid ? api<ProfitAndLoss>('GET', `/reports/profit-and-loss?from=${from}&to=${to}`) : Promise.resolve(undefined)), [from, to]);
   const chosen = Object.keys(presets).find(k => presets[k]!.join() === range.join()) ?? '';
   const share = (v: number) => (p && p.revenueMinor > 0 ? `${percent(Math.round((v * 1000) / p.revenueMinor) * 10)} of sales` : undefined);
   return <>
@@ -49,10 +50,9 @@ function Profit() {
       <Segmented label="Period" value={chosen} options={[['month', 'This month'], ['last', 'Last month'], ['year', 'This year']]} onChange={k => setRange(presets[k]!)} />
       <input type="date" aria-label="From" value={from} max={to} onChange={e => setRange([e.target.value, to])} /><span>to</span><input type="date" aria-label="To" value={to} min={from} onChange={e => setRange([from, e.target.value])} />
     </div>
-    {error && <Notice>{error}</Notice>}
-    {!p ? !error && <Loading retry={reload} /> : <>
+    {!valid ? <Notice>Choose a start date that is on or before the end date.</Notice> : !p ? <Loading error={error} retry={reload} /> : <>
       <div className="stats"><Stat label="Sales, less refunds" value={money(p.revenueMinor)} /><Stat label="Gross profit" value={money(p.grossProfitMinor)} note={share(p.grossProfitMinor)} /><Stat label="Net profit" value={money(p.netProfitMinor)} note={share(p.netProfitMinor)} /></div>
-      <div className="table-wrap statement"><table><caption>Profit and loss, {day(from)} to {day(to)}</caption><tbody>
+      <div className="table-wrap statement"><table><caption>Profit and loss, {day(p.from)} to {day(p.to)}</caption><tbody>
         <Head>Sales</Head><Lines rows={p.revenue} /><Sum label="Sales, less refunds" value={p.revenueMinor} />
         <Head>Cost of sales</Head><Lines rows={p.costOfSales} /><Sum label="Gross profit" value={p.grossProfitMinor} />
         <Head>Running costs</Head><Lines rows={p.expenses} /><Sum label="Total running costs" value={p.expensesMinor} />
@@ -67,10 +67,9 @@ function Balance() {
   const { data: b, error, reload } = useLoad(() => api<BalanceSheet>('GET', `/reports/balance-sheet?asOf=${asOf}`), [asOf]);
   return <>
     <div className="toolbar"><label className="inline">As of <input type="date" value={asOf} onChange={e => e.target.value && setAsOf(e.target.value)} /></label></div>
-    {error && <Notice>{error}</Notice>}
-    {!b ? !error && <Loading retry={reload} /> : <>
+    {!b ? <Loading error={error} retry={reload} /> : <>
       {!b.balanced && <Notice>The balance sheet does not balance. Contact support before relying on these figures.</Notice>}
-      <div className="table-wrap statement"><table><caption>Balance sheet at {day(asOf)}</caption><tbody>
+      <div className="table-wrap statement"><table><caption>Balance sheet at {day(b.asOf)}</caption><tbody>
         <Head>What the business has</Head><Lines rows={b.assets} /><Sum strong label="Total assets" value={b.assetsMinor} />
         <Head>What it owes</Head><Lines rows={b.liabilities} /><Sum label="Total liabilities" value={b.liabilitiesMinor} />
         <Head>Owner's share</Head><Lines rows={b.equity} /><tr><td>Profit to date</td><td className="num">{money(b.earningsMinor)}</td></tr><Sum label="Total equity" value={b.equityMinor} />
@@ -94,9 +93,8 @@ function Journal() {
     <Table caption="Journal" rows={data} rowKey={e => e.id} cols={[
       { head: 'Entry', cell: e => e.number }, { head: 'Date', cell: e => dateTime(e.at) },
       { head: 'Description', cell: e => <>{e.memo}{e.reversedBy && <> <Badge>Reversed</Badge></>}</> },
-      { head: 'Debit', cell: e => e.lines.filter(l => l.debitMinor).map((l, i) => <div key={i}>{name(l.accountId)}</div>) },
-      { head: 'Credit', cell: e => e.lines.filter(l => l.creditMinor).map((l, i) => <div key={i}>{name(l.accountId)}</div>) },
-      { head: 'Amount', num: true, cell: e => money(e.lines.reduce((s, l) => s + l.debitMinor, 0)) },
+      { head: 'Debit', cell: e => e.lines.filter(l => l.debitMinor).map((l, i) => <div className="split-line" key={i}><span>{name(l.accountId)}</span> <span>{money(l.debitMinor)}</span></div>) },
+      { head: 'Credit', cell: e => e.lines.filter(l => l.creditMinor).map((l, i) => <div className="split-line" key={i}><span>{name(l.accountId)}</span> <span>{money(l.creditMinor)}</span></div>) },
       { head: '', cell: e => e.source === 'manual' && !e.reversedBy && can('fin.journal.reverse') && <button className="ghost small" onClick={() => setReversing(e)}>Reverse</button> },
     ]} />
     {reversing && <FormDialog danger title={`Reverse entry ${reversing.number}?`} submit="Reverse entry" onClose={() => setReversing(null)} onSubmit={async () => { await post(`/journal/${reversing.id}/reverse`); await reload(); toast('Entry reversed'); }}>
@@ -133,7 +131,7 @@ function Expense({ onClose, onDone }: { onClose: () => void; onDone: () => void 
       once.done(); onDone(); toast('Expense recorded');
     }}>
       {!accounts ? <Loading error={error} retry={reload} /> : <>
-        <Field label="What was it for"><select autoFocus value={account} onChange={e => setAccount(e.target.value)}><option value="">Choose…</option>{accounts.filter(a => a.type === 'expense' && a.code >= '6000').map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></Field>
+        <Field label="What was it for"><select data-autofocus value={account} onChange={e => setAccount(e.target.value)}><option value="">Choose…</option>{accounts.filter(a => a.type === 'expense' && a.code >= '6000').map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></Field>
         <div className="pair"><Field label="Amount"><input inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
           <Field label="Paid from"><select value={from} onChange={e => setFrom(e.target.value)}><option value="1020">Bank</option><option value="1000">Cash</option></select></Field></div>
         <Field label="Date" hint="The day the cost belongs to"><input type="date" value={date} max={today()} onChange={e => setDate(e.target.value)} /></Field>
@@ -167,7 +165,7 @@ function Entry({ onClose, onDone }: { onClose: () => void; onDone: () => void })
       once.done(); onDone(); toast('Entry posted');
     }}>
       {!accounts ? <Loading error={error} retry={reload} /> : <>
-        <Field label="Description"><input autoFocus value={memo} maxLength={200} onChange={e => setMemo(e.target.value)} /></Field>
+        <Field label="Description"><input data-autofocus value={memo} maxLength={200} onChange={e => setMemo(e.target.value)} /></Field>
         <Field label="Date"><input type="date" value={date} max={today()} onChange={e => setDate(e.target.value)} /></Field>
         {lines.map((l, i) => (
           <div className="po-line" key={i}>
@@ -190,7 +188,7 @@ function NewAccount({ onClose, onDone }: { onClose: () => void; onDone: () => vo
   const [type, setType] = useState('expense');
   return (
     <FormDialog title="Add an account" submit="Add account" onClose={onClose} onSubmit={async () => { await post('/accounts', { code: check(code.trim(), 'Enter a code.'), name: check(name.trim(), 'Enter a name.'), type }); onDone(); toast(`${name.trim()} added`); }}>
-      <div className="pair"><Field label="Code" hint="Running costs use 6000 and above"><input autoFocus inputMode="numeric" value={code} onChange={e => setCode(e.target.value)} placeholder="6500" /></Field>
+      <div className="pair"><Field label="Code" hint="Running costs use 6000 and above"><input data-autofocus inputMode="numeric" value={code} onChange={e => setCode(e.target.value)} placeholder="6500" /></Field>
         <Field label="Type"><select value={type} onChange={e => setType(e.target.value)}>{['asset', 'liability', 'equity', 'revenue', 'expense'].map(t => <option key={t} value={t}>{words(t)}</option>)}</select></Field></div>
       <Field label="Name"><input value={name} onChange={e => setName(e.target.value)} /></Field>
     </FormDialog>

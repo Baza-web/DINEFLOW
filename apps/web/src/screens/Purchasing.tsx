@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ClipboardList, FileText, Plus, Trash2, Truck } from 'lucide-react';
 import { api, can, getSession, post } from '../lib/api';
 import { addDays, count, day, money, moneyInput, parseMoney, parseWhole, today } from '../lib/format';
-import { go, useLoad, useOnceKey, useOutlets } from '../lib/hooks';
+import { go, goBackTo, useLoad, useOnceKey, useOutlets } from '../lib/hooks';
 import type { Ingredient, Invoice, PurchaseOrder, Supplier } from '../lib/types';
 import { Badge, check, Dialog, Empty, Field, FormDialog, Loading, Notice, Page, Stat, Table, Tabs, toast, useAct } from '../ui/ui';
 
@@ -37,7 +37,7 @@ export function Purchasing({ parts }: { parts: string[] }) {
         {tab === 'invoices' && <Invoices d={data} onChange={reload} />}
         {tab === 'suppliers' && (data.suppliers.length === 0 ? <Empty icon={Truck} title="No suppliers yet" action={action}>Add who you buy from, then raise purchase orders to them.</Empty>
           : <Table caption="Suppliers" rows={data.suppliers} rowKey={s => s.id} cols={[{ head: 'Supplier', cell: s => s.name }, { head: 'Contact', cell: s => s.contact ?? '–' }, { head: 'Orders', num: true, cell: s => count(data.orders.filter(o => o.supplierId === s.id).length) }]} />)}
-        {open && <OrderPanel key={open.id} o={open} d={data} onClose={() => go('purchasing/orders')} onChange={reload} />}
+        {open && <OrderPanel key={open.id} o={open} d={data} onClose={() => goBackTo('purchasing/orders')} onChange={reload} />}
         {doing === 'order' && <NewOrder d={data} onClose={() => setDoing(null)} onDone={reload} />}
         {doing === 'supplier' && <NewSupplier onClose={() => setDoing(null)} onDone={reload} />}
       </>}
@@ -50,7 +50,7 @@ const supplierName = (d: Data, id: string) => d.suppliers.find(s => s.id === id)
 function OrdersTab({ d }: { d: Data }) {
   const { outletId, outlets, nameOf } = useOutlets();
   const rows = d.orders.filter(o => !outletId || o.outletId === outletId);
-  if (!d.suppliers.length || !d.ingredients.length) return <Empty icon={ClipboardList} title="Set up purchasing" action={!d.suppliers.length ? <a className="button" href="#/purchasing/suppliers">Add a supplier</a> : <a className="button" href="#/inventory/ingredients">Add ingredients</a>}>You need at least one supplier and one ingredient before raising a purchase order.</Empty>;
+  if (!d.orders.length && can('proc.supplier.view') && can('inv.ingredient.view') && (!d.suppliers.length || !d.ingredients.length)) return <Empty icon={ClipboardList} title="Set up purchasing" action={!d.suppliers.length ? <a className="button" href="#/purchasing/suppliers">Add a supplier</a> : <a className="button" href="#/inventory/ingredients">Add ingredients</a>}>You need at least one supplier and one ingredient before raising a purchase order.</Empty>;
   if (!rows.length) return <Empty icon={ClipboardList} title="No purchase orders yet">Raise one to a supplier. Someone else approves it, then you receive the goods into stock.</Empty>;
   return <Table caption="Purchase orders" rows={rows} rowKey={o => o.id} onOpen={o => go(`purchasing/orders/${o.id}`)} cols={[
     { head: 'Order', cell: o => `PO ${o.number}` }, { head: 'Supplier', cell: o => supplierName(d, o.supplierId) },
@@ -126,7 +126,7 @@ function EnterInvoice({ o, maxMinor, onClose, onDone }: { o: PurchaseOrder; maxM
       await post('/supplier-invoices', { purchaseOrderId: o.id, invoiceNumber: check(number.trim(), "Enter the supplier's invoice number."), invoiceDate: date, dueDate: due, totalMinor: check(parseMoney(total) || undefined, 'Enter the invoice total.'), acceptDifference: accept && diff !== 0 });
       await onDone(); toast('Invoice saved');
     }}>
-      <Field label="Invoice number" hint="As printed on the supplier's invoice"><input autoFocus value={number} onChange={e => setNumber(e.target.value)} /></Field>
+      <Field label="Invoice number" hint="As printed on the supplier's invoice"><input data-autofocus value={number} onChange={e => setNumber(e.target.value)} /></Field>
       <div className="pair"><Field label="Invoice date"><input type="date" value={date} onChange={e => setDate(e.target.value)} /></Field><Field label="Due date"><input type="date" value={due} onChange={e => setDue(e.target.value)} /></Field></div>
       <Field label="Total" hint={`Goods delivered and not yet invoiced come to ${money(maxMinor)}`}><input inputMode="decimal" value={total} onChange={e => setTotal(e.target.value)} /></Field>
       {diff !== 0 && <label className="check"><input type="checkbox" checked={accept} onChange={e => setAccept(e.target.checked)} /> <span>This is the final invoice for what was delivered. Accept that it is {money(Math.abs(diff))} {diff > 0 ? 'more' : 'less'}.</span></label>}
@@ -136,15 +136,18 @@ function EnterInvoice({ o, maxMinor, onClose, onDone }: { o: PurchaseOrder; maxM
 
 function Invoices({ d, onChange }: { d: Data; onChange: () => Promise<void> }) {
   const [paying, setPaying] = useState<Invoice | null>(null);
-  if (!d.invoices.length) return <Empty icon={FileText} title="No supplier invoices yet">Open a delivered purchase order to enter its invoice.</Empty>;
+  const { outletId, outlets, nameOf } = useOutlets();
+  const rows = d.invoices.filter(i => !outletId || i.outletId === outletId);
+  if (!rows.length) return <Empty icon={FileText} title="No supplier invoices yet">Open a delivered purchase order to enter its invoice.</Empty>;
   const now = today();
   const left = (i: Invoice) => i.totalMinor - i.paidMinor;
-  const overdue = d.invoices.filter(i => i.dueDate < now && left(i) > 0);
+  const overdue = rows.filter(i => i.dueDate < now && left(i) > 0);
   const total = (l: Invoice[]) => money(l.reduce((s, i) => s + left(i), 0));
   return <>
-    <div className="stats"><Stat label="You owe" value={total(d.invoices)} /><Stat label="Overdue" value={total(overdue)} /><Stat label="Due in 7 days" value={total(d.invoices.filter(i => i.dueDate >= now && i.dueDate <= addDays(now, 7)))} /></div>
-    <Table caption="Supplier invoices" rows={d.invoices} rowKey={i => i.id} cols={[
-      { head: 'Invoice', cell: i => i.invoiceNumber }, { head: 'Supplier', cell: i => supplierName(d, i.supplierId) }, { head: 'For', cell: i => <a href={`#/purchasing/orders/${i.purchaseOrderId}`}>PO {i.purchaseOrderNumber}</a> },
+    <div className="stats"><Stat label="You owe" value={total(rows)} /><Stat label="Overdue" value={total(overdue)} /><Stat label="Due in 7 days" value={total(rows.filter(i => i.dueDate >= now && i.dueDate <= addDays(now, 7)))} /></div>
+    <Table caption="Supplier invoices" rows={rows} rowKey={i => i.id} cols={[
+      { head: 'Invoice', cell: i => i.invoiceNumber }, { head: 'Supplier', cell: i => <span className="clip">{supplierName(d, i.supplierId)}</span> }, { head: 'For', cell: i => <a href={`#/purchasing/orders/${i.purchaseOrderId}`}>PO {i.purchaseOrderNumber}</a> },
+      ...(!outletId && outlets.length > 1 ? [{ head: 'Outlet', cell: (i: Invoice) => nameOf(i.outletId) }] : []),
       { head: 'Due', cell: i => day(i.dueDate) }, { head: 'Status', cell: i => (left(i) === 0 ? <Badge tone="ok">Paid</Badge> : i.dueDate < now ? <Badge tone="bad">Overdue</Badge> : <Badge tone={i.paidMinor ? 'warn' : 'neutral'}>{i.paidMinor ? 'Part paid' : 'Not paid'}</Badge>) },
       { head: 'Total', num: true, cell: i => money(i.totalMinor) }, { head: 'Still to pay', num: true, cell: i => money(left(i)) },
       { head: '', cell: i => left(i) > 0 && can('proc.invoice.pay') && <button className="ghost small" onClick={() => setPaying(i)}>Pay</button> },
@@ -166,7 +169,7 @@ function PayInvoice({ i, supplier, onClose, onDone }: { i: Invoice; supplier: st
       once.done(); await onDone(); toast(`${money(amountMinor)} to ${supplier} recorded`);
     }}>
       <p className="muted">This records a payment you make to {supplier}. It does not send money.</p>
-      <div className="pair"><Field label="Amount"><input autoFocus inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
+      <div className="pair"><Field label="Amount"><input data-autofocus inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
         <Field label="Paid from"><select value={method} onChange={e => setMethod(e.target.value)}><option value="bank">Bank</option><option value="drawer">Cash drawer</option><option value="cash">Other cash</option></select></Field></div>
     </FormDialog>
   );
@@ -188,7 +191,7 @@ function NewOrder({ d, onClose, onDone }: { d: Data; onClose: () => void; onDone
       await onDone(); toast('Purchase order sent for approval');
     }}>
       <div className="pair">
-        <Field label="Supplier"><select autoFocus value={supplierId} onChange={e => setSupplier(e.target.value)}><option value="">Choose…</option>{d.suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></Field>
+        <Field label="Supplier"><select data-autofocus value={supplierId} onChange={e => setSupplier(e.target.value)}><option value="">Choose…</option>{d.suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></Field>
         <Field label="Deliver to"><select value={outlet} onChange={e => setOutlet(e.target.value)}>{outlets.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}</select></Field>
       </div>
       {lines.map((l, i) => {
@@ -213,7 +216,7 @@ function NewSupplier({ onClose, onDone }: { onClose: () => void; onDone: () => P
   const [contact, setContact] = useState('');
   return (
     <FormDialog title="Add a supplier" submit="Add supplier" onClose={onClose} onSubmit={async () => { await post('/suppliers', { name: check(name.trim(), 'Enter a name.'), contact: contact.trim() || undefined }); await onDone(); toast(`${name.trim()} added`); }}>
-      <Field label="Name"><input autoFocus value={name} onChange={e => setName(e.target.value)} /></Field>
+      <Field label="Name"><input data-autofocus value={name} onChange={e => setName(e.target.value)} /></Field>
       <Field label="Contact (optional)" hint="A phone number, email or person"><input value={contact} onChange={e => setContact(e.target.value)} /></Field>
     </FormDialog>
   );

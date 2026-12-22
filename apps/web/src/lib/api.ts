@@ -14,20 +14,31 @@ let renewedAt = 0;
 let endedByServer = false;
 const listeners = new Set<() => void>();
 
+// Kept in localStorage only when the person asked to stay signed in on this device.
 function read(): Session | null {
-  try { return JSON.parse(sessionStorage.getItem(KEY) ?? 'null'); } catch { return null; }
+  try { return JSON.parse(sessionStorage.getItem(KEY) ?? localStorage.getItem(KEY) ?? 'null'); } catch { return null; }
 }
 
 export const getSession = () => session;
-export function setSession(s: Session | null, opts: { ended?: boolean } = {}) {
+export function setSession(s: Session | null, opts: { ended?: boolean; keep?: boolean } = {}) {
   session = s;
   endedByServer = !!opts.ended;
   renewedAt = Date.now();
-  try { if (s) sessionStorage.setItem(KEY, JSON.stringify(s)); else sessionStorage.removeItem(KEY); } catch { /* private window: stay signed in for this page only */ }
+  try {
+    const store = opts.keep ?? localStorage.getItem(KEY) !== null ? localStorage : sessionStorage;
+    sessionStorage.removeItem(KEY); localStorage.removeItem(KEY);
+    if (s) store.setItem(KEY, JSON.stringify(s));
+  } catch { /* private window: stay signed in for this page only */ }
   listeners.forEach(l => l());
 }
 export const useSession = () => useSyncExternalStore(l => { listeners.add(l); return () => listeners.delete(l); }, getSession);
 export const sessionWasEnded = () => endedByServer;
+
+// True while the server cannot be reached, so figures left on screen can be marked as old.
+let cutOff = false;
+const cutOffListeners = new Set<() => void>();
+function setCutOff(v: boolean) { if (v !== cutOff) { cutOff = v; cutOffListeners.forEach(l => l()); } }
+export const useCutOff = () => useSyncExternalStore(l => { cutOffListeners.add(l); return () => cutOffListeners.delete(l); }, () => cutOff);
 
 export class ApiError extends Error {
   status: number;
@@ -40,7 +51,9 @@ export async function api<T = unknown>(method: 'GET' | 'POST', path: string, bod
     method,
     body: body === undefined ? undefined : JSON.stringify(body),
     headers: sentWith ? { authorization: `Bearer ${sentWith}` } : {},
-  });
+    signal: AbortSignal.timeout(30_000),
+  }).catch(e => { setCutOff(true); throw e; });
+  setCutOff(res.status >= 502);
   const data = await res.json().catch(() => ({}));
   // A reply to an old token says nothing about the session that has since replaced it.
   if (res.status === 401 && sentWith && session?.token === sentWith) setSession(null, { ended: true });
@@ -50,7 +63,7 @@ export async function api<T = unknown>(method: 'GET' | 'POST', path: string, bod
 
 export const post = <T = unknown>(path: string, body: unknown = {}) => api<T>('POST', path, body);
 
-// Access tokens last 15 minutes; renewing also picks up changed permissions.
+// Renewing keeps an app in use signed in and picks up changed permissions.
 export async function renewSession(force = false) {
   if (!session || (!force && Date.now() - renewedAt < RENEW_AFTER_MS)) return;
   renewedAt = Date.now();
@@ -58,7 +71,7 @@ export async function renewSession(force = false) {
   try {
     const next = await post<Session>('/auth/refresh');
     if (session?.token === before) setSession(next);
-  } catch { /* offline: try again on the next tick; a 401 has already signed out */ }
+  } catch { renewedAt = 0; /* offline: try again on the next tick; a 401 has already signed out */ }
 }
 
 export const can = (perm: string) => !!session?.permissions.includes(perm);

@@ -36,10 +36,12 @@ export interface Account { id: string; code: string; name: string; type: Account
 export interface JournalEntry { id: string; number: number; memo: string; source: string; reverses?: string; reversedBy?: string; at: number; lines: { accountId: string; debitMinor: number; creditMinor: number }[] }
 export interface StatementRow { accountId: string; code: string; name: string; amountMinor: number }
 export interface ProfitAndLoss {
+  from: string; to: string;
   revenue: StatementRow[]; costOfSales: StatementRow[]; expenses: StatementRow[];
   revenueMinor: number; costOfSalesMinor: number; expensesMinor: number; grossProfitMinor: number; netProfitMinor: number;
 }
 export interface BalanceSheet {
+  asOf: string;
   assets: StatementRow[]; liabilities: StatementRow[]; equity: StatementRow[]; earningsMinor: number;
   assetsMinor: number; liabilitiesMinor: number; equityMinor: number; balanced: boolean; stockOnHandMinor: number;
 }

@@ -6,10 +6,10 @@ Independent project. No code, data, credentials or infrastructure shared with an
 | Layer | Choice | Reason |
 |---|---|---|
 | Language | TypeScript (Node 22+) | One language across API, web, PWA |
-| API | Modular monolith, REST + OpenAPI; WebSockets for KDS | Simpler than microservices until scale demands otherwise |
+| API | Modular monolith, REST on `node:http`; screens poll | Simpler than microservices until scale demands otherwise |
 | DB | PostgreSQL | Transactions, RLS, decimals, JSONB |
-| Cache/queues | Redis + worker processes | Jobs, KDS fan-out, rate limiting |
-| Web/PWA | Next.js + React, IndexedDB offline queue | Mobile-first, installable |
+| Cache/queues | None yet (planned: Redis + workers) | Needed once there is more than one API instance or background work |
+| Web | React + Vite single-page app (`apps/web`) | Mobile-first; offline use is not built |
 | Storage | S3-compatible object storage, tenant-prefixed keys | |
 
 Phase 1 API skeleton (`apps/api`) is dependency-free (node:http, node:crypto) so it can be tested anywhere. Framework adoption (e.g. NestJS/Fastify) is an Owner/engineering decision before Phase 2.
@@ -241,3 +241,52 @@ Basith asked to install two more external references: `msitarzewski/agency-agent
 
 Not installed from the same divisions and not missed by oversight: anything specific to a stack this project doesn't use (Drupal, WordPress, Rust, Solidity, WeChat/Feishu, embedded firmware, mobile release engineering), and non-engineering divisions (academic, healthcare, game-development, GIS, marketing, paid-media, sales, project-management, product, research, spatial-computing, support) with no bearing on building or operating DINEFLOW itself. These subagents become usable as `subagent_type` values for the Agent tool starting from the next session that loads this project (the list of available agent types is fixed at session start, so this session's own Agent tool calls still only see the built-in types).
 
+## 24. Operations and books: one transaction, one ledger
+Migrations `0009_operations.sql` and `0010_books_agree.sql`.
+
+**Rules every write follows**
+- A business action and its journal entry commit together or not at all. A function that *returns* `{ error }` commits, so it must do so before writing; only a throw rolls back.
+- Locks are always taken in this order: order / purchase order / invoice row, cash shift, stock balances, journal number. A new write path that breaks the order can deadlock.
+- Repeating a request with the same idempotency key returns the first result.
+- Stock moves only through `changeStock` (`inventory-pg.ts`). Account 1200 equals the value of stock on hand at all times. Stock may be sold below zero; when it is replenished at another cost, the difference is posted as a `revaluation` movement.
+- Posted journal rows are immutable. Only manual entries can be reversed; automatic ones are corrected through the action that made them (refund, void, count).
+
+**What posts where**
+
+| Action | Debit | Credit |
+|---|---|---|
+| Sale paid in cash / other | 1000 / 1010 | 4000 |
+| Refund | 4100 | 1000 / 1010 |
+| Kitchen starts an order | 5000 | 1200 |
+| Order cancelled after cooking | 5100 | 5000 |
+| Goods received on a purchase order | 1200 | 2100 |
+| Supplier invoice, and any accepted price difference | 2100, 5050 | 2000 |
+| Supplier paid | 2000 | 1000 / 1020 |
+| Drawer counted short | 5200 | 1000 |
+| Royalty statement | franchisee 6400, franchisor 1100 | franchisee 2200, franchisor 4200 |
+
+**Cash.** A shift expects its opening cash, plus cash sales, less refunds, supplier payments, small expenses and banking. Opening with a different amount than the last close left needs a note.
+
+**Purchasing.** The person who raises an order cannot approve it. An invoice above the value received needs someone with approval rights to accept the difference.
+
+**Royalties.** Periods must be finished and cannot overlap. Both tenants' books are written in one transaction through `asOtherTenant` (`db.ts`); the two tenants must share a currency.
+
+**Dates.** Days and months are those of the tenant's time zone. Reports take dates, never timestamps.
+
+**Database role.** The API refuses to start on a role that bypasses row-level security (a superuser, or `BYPASSRLS`). CI uses a restricted role for the same reason: as a superuser, tenant-isolation checks prove nothing.
+
+**Sign-in.** Sessions renew while in use and end when the password changes or access is turned off. Ten failed sign-ins a minute for one email lock it for the rest of that minute; successful ones do not count. Behind a proxy all clients share an address, so the limit is effectively per email.
+
+**Chosen limits**
+- One person can enter a supplier invoice and also pay it. Separate the roles if that matters.
+- No currency conversion between a franchisor and franchisee.
+- A tenant that held stock or cash before the ledger existed needs an opening journal entry.
+- Royalty statements have no "paid" step; settlement is a journal entry.
+
+## 25. Web app structure
+- `src/App.tsx` holds the list of screens. Each names the plan module and permissions it needs; one that is not allowed is not shown. This is convenience only: the API enforces access.
+- `src/screens/` has one file per area, `src/ui/` the shared components and charts, `src/lib/` the API client, formatting and error wording, and types.
+- Addresses are `#/screen/tab/id`, so Back, reload and shared links work.
+- Below 860 px the sidebar becomes a bottom bar and each table row becomes a labelled card.
+- Error codes from the API are turned into sentences in one place, `errorText` in `lib/format.ts`. A new code needs a line there.
+- The look follows "UI/UX design direction" in `CLAUDE.md`.

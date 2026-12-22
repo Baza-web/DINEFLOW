@@ -1,48 +1,43 @@
 # Development Control Register
 
-Statuses: Not Started · In Development · Implemented · Tested · Partially Implemented · Blocked · Requires Configuration · Requires Owner Approval · Production Approved
+Statuses: Not Started · Partially Implemented · Tested · Requires Configuration · Requires Owner Approval
 
-| Phase | Module / Feature | Backend | Database | Tests | Status |
-|---|---|---|---|---|---|
-| 1 | Architecture docs | – | – | – | Implemented |
-| 1 | Tenant context from verified token | Implemented, Postgres-backed, live in `app.ts` (`createApp(store, pool, secret, opts)`) | Migration executed (G6); RLS gap found and fixed (0002) | Tested (44/44, full suite, including a from-scratch dry run) | Implemented |
-| 1 | RBAC permission check | Live in `app.ts` via `F.checkAccess` | Migration executed | Tested | Implemented |
-| 1 | Subscription entitlement gate | Live in `app.ts`, `checkAccess` mirrors the original status→module→permission order exactly | Migration executed | Tested, including plan-limit enforcement | Implemented |
-| 1 | Audit log (append-only) | Live in `app.ts`/`foundation.ts`; immutability proven by a failing UPDATE, not JS `Object.freeze` | Migration executed, immutability trigger verified against a real attempted UPDATE | Tested | Implemented |
-| 2 | Tenant onboarding, status lifecycle, plan change (platform admin) | Live in `app.ts` via `F.createTenant`/`setTenantStatus`/`setTenantPlan`/`getTenant`/`listTenants` | Migration executed | Tested | Implemented |
-| 2 | Plan limits (companies, brands, outlets, users) | Live in `app.ts`/`foundation.ts`, all four entity types | Migration executed | Tested | Implemented |
-| 2 | Billing, payments, invoices, resellers | – | – | – | Not Started (needs gateway, G3) |
-| 3 | Companies, brands, outlets with tenant-checked hierarchy | Live in `app.ts`/`foundation.ts` (`createCompany`/`createBrand`/`createOutlet`/`listCompanies`/`listBrands`/`listOutlets`/`getOutlet`) | Migration executed; 0003 fixes a NOT NULL schema bug (company/brand/timezone/currency wrongly required on outlets) | Tested | Implemented |
-| 3 | Roles/users, anti-privilege-escalation, immediate deactivation | Live in `app.ts`/`foundation.ts` (`listRoles`/`createRole`/`listUsers`/`createUser`/`deactivateUser`) | Migration executed | Tested | Implemented |
-| 3 | MFA, regions, departments, employees/HR profiles, approval engine | – | – | – | Not Started |
-| 4 | Menu items, price history (integer minor units) | Postgres-backed (`restaurant-pg.ts`), live in `restaurant.ts` | Migration executed (0004) | Tested (44/44 full suite) | Implemented |
-| 4 | Orders: idempotent create, price snapshots, status machine, history | Postgres-backed, live in `restaurant.ts`; atomic per-tenant order numbering (`order_number_seq`) | Migration executed (0004) | Tested | Implemented |
-| 4 | KDS tickets per station, order status driven by kitchen | Postgres-backed; cascade logic (sibling-ready check, order advancement) kept in `restaurant.ts`, exactly mirroring the original mutation-order semantics | Migration executed (0004) | Tested | Implemented |
-| 4 | Payments: cash captured, others pending until verified; no overpay | Postgres-backed, live in `restaurant.ts` | Migration executed (0004) | Tested | Implemented (real gateway verification: G3) |
-| 4 | Demo-seed restart-persistence bug (flagged end of last milestone) | Fixed: `seedDemo` creates menu items the same idempotent way as the tenant itself | Migration executed (0004) | Verified with a real process kill + restart against the same database (not just code review) | Implemented |
-| 4 | Recipe-deduction race on concurrent new→preparing transitions (direct status route vs. KDS ticket route) | Fixed: `tryClaimConsumption` atomically claims the order via `UPDATE ... WHERE NOT consumed` | Migration executed (0004) | Reasoned/designed for; no concurrency-specific test added this milestone | Implemented |
-| 4 | Modifiers, combos, taxes, discounts, refunds, split bill, tables, offline POS, receipts, cashier shifts | – | – | – | Not Started |
-| 4 | Web app (Vite/React): login, POS & orders, kitchen display, menu, organisation | Implemented | – | Manually verified in browser (login → order); no automated UI tests | Partially Implemented |
-| 4 | Deployable API entry, CORS, login rate limit, Dockerfile, render.yaml | Implemented | – | Tested (rate limit, login) | Requires Configuration (see docs/DEPLOYMENT.md) |
-| 5–6 | Ingredients, stock receipts (weighted-average cost), adjustments with reasons, append-only movements | Postgres-backed (`inventory-pg.ts`), live in `inventory.ts` | Migration executed (0005) | Tested (44/44 full suite, twice) + real end-to-end check against a fresh database | Implemented |
-| 5–6 | Recipes (versioned), auto-deduction at kitchen start (once), order cost snapshot, food-cost report, low/negative stock flags | Postgres-backed; `recipes` table has no tenant_id/RLS of its own (reached only via a tenant-verified menu_item_id, same precedent as order_lines in 0004) | Migration executed (0005) | Tested; real end-to-end check (receipt → recipe → order → preparing → stock decrease + consumption movement + order costMinor, all confirmed by real HTTP calls) | Implemented |
-| 5–6 | Stock-balance concurrency: adjustments/counts/transfers/consumption lock their balance row (`SELECT ... FOR UPDATE`) before computing a new value, closing a real race the in-memory version only avoided by being single-threaded | Implemented (`inventory-pg.ts`'s `lockBalance`) | Migration executed (0005) | Reasoned/designed for; no concurrency-specific test added this milestone (same as 0004's `tryClaimConsumption`) | Implemented |
-| 5–6 | Transfer lock-ordering deadlock (two concurrent transfers in opposite directions between the same two outlets) | Fixed: both balance rows locked in a canonical (sorted) order regardless of transfer direction | Migration executed (0005) | Reasoned/designed for; not load-tested | Implemented |
-| 5–6 | Inventory web screen | Implemented | – | Build verified only | Partially Implemented |
-| 5 | Suppliers, purchase orders (draft→approved→partial→received/cancelled), approval with segregation of duties, partial goods receipts at PO cost, over-receipt blocked | Postgres-backed (`procurement-pg.ts`), live in `procurement.ts`; atomic per-tenant PO numbering (`purchase_order_number_seq`); over-receipt also enforced at the DB level (`received_qty <= qty` CHECK) | Migration executed (0006) | Tested (44/44 full suite, twice, plus a from-scratch migration dry run) + real end-to-end check (supplier → 2-line PO → segregation-of-duties-blocked self-approval → different-user approval → partial receipt → over-receipt rejected → full receipt → idempotent-replay no-op → receive-after-received rejected, all via real HTTP calls) | Implemented |
-| 5 | Inter-outlet stock transfers (value-preserving, no overdraw) and stock counts with variance posting | Implemented (in-memory/snapshot) | Not yet in migration | Tested | Partially Implemented |
-| 5 | Supplier invoices and 3-way match, supplier payments, batches/expiry, FIFO, procurement web screen | – | – | – | Not Started |
-| 1 | Durable state: atomic JSON snapshot/restore (`DATA_FILE`) | Implemented (interim) | – | Tested + restart verified | Partially Implemented (Postgres still required) |
-| 9 | Double-entry ledger: default chart of accounts, balanced immutable journals, reversal, trial balance; auto-posting of payments (cash/clearing → sales), goods receipts (inventory → GRNI) and cost of goods | Postgres-backed (`finance-pg.ts`), live in `finance.ts`; atomic per-tenant journal numbering (`journal_number_seq`); balance and immutability also enforced at the DB level (deferred constraint trigger + append-only triggers, mirroring `audit_log_immutable()`) | Migration executed (0007) | Tested (44/44 full suite, twice, plus a from-scratch migration dry run) + real end-to-end check against a fresh, demo-seeded database (cash sale → goods receipt → kitchen-start COGS, trial balance verified balanced after each; reversal and double-reversal-rejection; direct-SQL DELETE/UPDATE on posted rows rejected by the immutability triggers on the live app's own database) | Implemented |
-| 9 | Tax/VAT, accounts payable and supplier invoices, bank reconciliation, fiscal periods and close, P&L/balance sheet, multi-currency, refunds, tenant-defined posting rules | – | – | – | Not Started |
-| 21 | Franchise royalty engine: franchise agreements (flat/tiered models, minimum guarantee), royalty statement computation reusing finance's existing "real sale" (account 4000) definition, double-computation blocked, franchisee-finance-module guard | Postgres-backed (`franchise-pg.ts`), live in `franchise.ts`; new dual-tenant RLS shape (`franchise_agreements`/`royalty_statements` visible to either linked tenant, not just one owning tenant); gated to the Enterprise plan only (`seed.ts`) | Migration executed (0008) | Tested (53/53 full suite, including 9 new tests) + real end-to-end HTTP check proving the franchisor's token cannot read the franchisee's real orders/outlets/menu/ledger (404s, zero leakage), the franchisee cannot compute its own statement (403), and the computed royalty figure is correct against real posted sales + from-scratch migration dry run | Implemented |
-| 21 | Royalty statement invoicing/payment collection (status transitions to 'invoiced'/'paid'), recompute/void flow, net_sales basis, franchise agreement termination flow, franchisor-side consolidated reporting UI | – | – | – | Not Started |
-| 21 | A franchisee tenant must itself be on a plan that includes `'franchise'`+`'finance'` (currently Enterprise only) to view its own agreement/statements or have real sales counted - an operational consequence of reusing the existing per-module plan gate for a cross-tenant feature, not a bug; documented in ARCHITECTURE.md §21 | Not started (no code change proposed) | n/a | n/a | Requires Follow-Up — platform admin must remember to set a franchisee tenant's plan accordingly when onboarding it under a real agreement |
-| 1 | CI/CD: GitHub Actions runs migrations + forced-RLS assertion + test suite against a real Postgres service container on every push | Implemented | Three migrations proven against real Postgres 16, including a from-scratch dry run of the entire CI sequence | Tested (44/44 passing in CI config, dry-run verified locally on a brand-new DB) | Implemented |
-| 1 | Test database isolation: `scripts/test-with-db.mjs` gives every test file its own disposable Postgres database (create, migrate, run, drop), avoiding cross-file plan-catalogue collisions | Implemented | n/a (infra) | Verified happy path (8/8 files) and failure path (nonzero exit, still cleans up) with a dummy failing test | Implemented |
-| 1 | Framework decision (G1) | Decided: no framework/ORM adopted; added only the `pg` driver | – | – | Production Approved (engineering decision, documented in ARCHITECTURE.md §14) |
-| 3 | ID-shape validation on client-supplied companyId/brandId/roleIds (currently a malformed non-UUID value throws a generic 400 `bad_request` instead of the specific `invalid_input`/`invalid_brand`/`invalid_role`) | Not started | n/a | Not tested (no current test exercises this) | Requires Follow-Up — known gap, documented in ARCHITECTURE.md §15, same HTTP status either way so nothing is currently broken |
-| 5 | Dead code: `store.ts`'s `suppliers`/`purchaseOrders` Maps and `Supplier`/`PoLine`/`PurchaseOrder` interfaces | Not removed | n/a | n/a | Requires Follow-Up — nothing references them anymore after 0006; inert, not harmful, flagged in ARCHITECTURE.md §18 |
-| 9 | Dead code: the entire in-memory `Store` class (`store.ts`), `Deps.store`, and `server.ts`'s `DATA_FILE` snapshot/restore mechanism | Not removed | n/a | n/a | Requires Follow-Up — with finance migrated (0007), nothing in the business-logic layer reads or writes any of `Store`'s Maps anymore; removing it touches `app.ts`/`server.ts`/the `Deps` interface, out of scope for the finance migration, flagged in ARCHITECTURE.md §20 |
-| 1 | Monitoring, design system | – | – | – | Not Started |
-| 7–15 | All other modules | – | – | – | Not Started |
+"Tested" means covered by the automated API suite (`npm test`, run in CI on every push). Web screens are checked by hand in a browser; there are no automated web tests in the repository.
+
+## Built
+
+| Area | What works | Status |
+|---|---|---|
+| Tenants and access | Row-level security on every tenant table, roles and permissions, plan modules and limits, append-only activity log | Tested |
+| Accounts | Sign-in with a limit on failures, session renewal, change and reset password, turn access on and off | Tested |
+| Platform console | Add restaurants, change plan and status, create franchise agreements | Tested |
+| Organisation | Companies, brands, outlets | Tested |
+| Menu | Items, categories, stations, price history, on/off sale, recipes with food cost | Tested |
+| Orders and till | Dine-in, takeaway, pickup, delivery; table and note; discounts; part payments; refunds; void a declined card; receipt printing | Tested |
+| Kitchen | Tickets per station that drive the order's status | Tested |
+| Cash drawer | Open and close with a count, over and short, petty cash, banking, safe | Tested |
+| Inventory | Receipts at average cost, counts, waste, transfers, automatic use by recipe, low and below-zero stock | Tested |
+| Purchasing | Suppliers, orders with second-person approval, part deliveries, invoices matched to deliveries, supplier payments | Tested |
+| Finance | Double-entry ledger with automatic posting, profit and loss, balance sheet, journal, expenses, reversals | Tested |
+| Franchise | Flat and banded royalties with a minimum, booked by both sides | Tested |
+| Dashboard | Sales by day, best sellers, payment types, outlets, things needing attention | Tested |
+| Web app | A screen for each area above, on desktop and phone | Partially Implemented (no automated web tests) |
+| Delivery pipeline | CI on every push; Docker image; Render and Vercel configuration | Requires Configuration (accounts: G2) |
+
+## Not built
+
+| Area | Needs |
+|---|---|
+| Card gateways, subscription billing | Provider accounts (G3) |
+| WhatsApp, SMS, email, delivery platforms, AI features | Credentials (G4) |
+| Tax and VAT, payroll | Rules confirmed by a professional in each country (G5) |
+| Plan prices | Owner decision (G7) |
+| Modifiers, combos, table plan, offline till | – |
+| Employees and HR, shifts and rotas, reservations, loyalty, online ordering | – |
+| Batches and expiry dates, production and central kitchen | – |
+| Bank reconciliation, period close, several currencies in one tenant | – |
+| Access limited to one outlet or brand per user | – |
+| Multi-factor sign-in, monitoring, automated web tests | – |
+| Franchise: ending an agreement, marking a statement paid, currency conversion | – |
+
+Known limits of what is built are listed at the end of `ARCHITECTURE.md` §24.
