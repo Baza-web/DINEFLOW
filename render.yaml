@@ -3,10 +3,6 @@ services:
     name: dineflow-api
     runtime: docker
     healthCheckPath: /health
-    disk:
-      name: dineflow-data
-      mountPath: /data
-      sizeGB: 1
     envVars:
       - key: JWT_SECRET
         generateValue: true
@@ -20,5 +16,12 @@ services:
         value: "true"
       - key: DEMO_OWNER_PASSWORD
         sync: false
-      - key: DATA_FILE
-        value: /data/dineflow.json
+      - key: DATABASE_URL
+        fromDatabase:
+          name: dineflow-db
+          property: connectionString
+databases:
+  - name: dineflow-db
+    postgresMajorVersion: "16"
+    # Free Render databases expire and have no backups; do not take real orders on one.
+    plan: basic-256mb

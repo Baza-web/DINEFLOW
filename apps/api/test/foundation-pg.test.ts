@@ -1,7 +1,4 @@
-// Proves the real-Postgres foundation layer (apps/api/src/foundation.ts) against a live
-// database. Requires DATABASE_URL (see docs/ARCHITECTURE.md); not run as part of the
-// existing in-memory test suite's assumptions, but included in `npm test` since it needs
-// no mocks - just a reachable Postgres with migrations 0001 and 0002 applied.
+// Exercises foundation.ts directly, below the HTTP layer.
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import pg from 'pg';
@@ -10,7 +7,7 @@ import * as F from '../src/foundation.ts';
 
 const DATABASE_URL = process.env.DATABASE_URL ?? 'postgresql://dineflow:dineflow_dev@localhost:5432/dineflow_dev';
 const pool = createPool(DATABASE_URL);
-const PLATFORM_ADMIN: F.PgUser = { id: '', tenantId: null, email: 'root@dineflow', passwordHash: '', active: true };
+const PLATFORM_ADMIN: F.PgUser = { id: '', tenantId: null, email: 'root@dineflow', passwordHash: '', active: true, sessionsValidFrom: 0 };
 
 before(async () => {
   // Clean slate: TRUNCATE is not subject to RLS (unlike SELECT/INSERT/UPDATE/DELETE).

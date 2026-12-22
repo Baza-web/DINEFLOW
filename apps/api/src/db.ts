@@ -1,33 +1,48 @@
-// Real PostgreSQL connectivity for the foundation layer (tenants, plans, subscriptions,
-// companies/brands/outlets, users/roles, audit log). Business modules (menu/orders/KDS,
-// inventory, procurement, finance) are not part of this yet - see docs/ARCHITECTURE.md.
+// PostgreSQL connectivity for every module.
 //
 // Every query runs inside a transaction that sets `app.tenant_id` via SET LOCAL, which the
-// RLS policies in db/migrations/0001_foundation.sql and 0002_platform_rls.sql key off.
-// Tenant ids are always passed as a bound parameter (`set_config`), never string-interpolated.
+// RLS policies in db/migrations key off. Tenant ids are always passed as a bound parameter
+// (`set_config`), never string-interpolated.
 import pg from 'pg';
 
-const { Pool } = pg;
+const { Pool, types } = pg;
+
+// Return DATE columns as the plain 'YYYY-MM-DD' they are. The driver's default turns them into
+// a local-midnight Date, which JSON-serialises to the previous day anywhere east of UTC.
+types.setTypeParser(1082, v => v);
+
+// Either a pool, or a client that is already inside a withTenant() transaction. Every data
+// function takes a Db, so the same function works standalone (own transaction) or as one step
+// of a larger atomic operation (joins the caller's transaction).
+export type Db = pg.Pool | pg.PoolClient;
+
+const openTenant = new WeakMap<object, string>();
 
 export function createPool(connectionString: string): pg.Pool {
-  return new Pool({ connectionString });
+  return new Pool({ connectionString, allowExitOnIdle: true });
+}
+
+// Superusers and BYPASSRLS roles skip row-level security even when it is FORCEd, which would
+// silently expose every tenant's data to every other tenant. Refuse to serve on such a role.
+export async function assertRlsEnforced(pool: pg.Pool): Promise<void> {
+  const r = await pool.query('SELECT rolname, rolsuper OR rolbypassrls AS bypasses FROM pg_roles WHERE rolname = current_user');
+  if (r.rows[0]?.bypasses) {
+    throw new Error(`Database role "${r.rows[0].rolname}" bypasses row-level security, so tenants would see each other's data. Connect as a role without SUPERUSER or BYPASSRLS.`);
+  }
 }
 
 // Runs `fn` inside a transaction scoped to one tenant. RLS allows only that tenant's rows.
-export async function withTenant<T>(pool: pg.Pool, tenantId: string, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query('SELECT set_config($1, $2, true)', ['app.tenant_id', tenantId]);
-    const result = await fn(client);
-    await client.query('COMMIT');
-    return result;
-  } catch (e) {
-    await client.query('ROLLBACK');
-    throw e;
-  } finally {
-    client.release();
+// Given a client that is already in such a transaction, joins it instead of opening another.
+export async function withTenant<T>(db: Db, tenantId: string, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+  const joined = openTenant.get(db);
+  if (joined !== undefined) {
+    if (joined !== tenantId) throw new Error('cannot join a transaction that belongs to another tenant');
+    return fn(db as pg.PoolClient);
   }
+  return transaction(db as pg.Pool, tenantId, async client => {
+    openTenant.set(client, tenantId);
+    try { return await fn(client); } finally { openTenant.delete(client); }
+  });
 }
 
 // Runs `fn` in explicit platform-admin mode: RLS allows every tenant's rows plus
@@ -35,17 +50,23 @@ export async function withTenant<T>(pool: pg.Pool, tenantId: string, fn: (client
 // check (authorizePlatform) - RLS here is a backstop, not the primary gate, by design,
 // because "list/manage every tenant" has no single tenant to scope to.
 export async function withPlatform<T>(pool: pg.Pool, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+  return transaction(pool, 'platform', fn);
+}
+
+async function transaction<T>(pool: pg.Pool, scope: string, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
+  let broken: Error | undefined;
   try {
     await client.query('BEGIN');
-    await client.query("SELECT set_config('app.tenant_id', 'platform', true)");
+    await client.query('SELECT set_config($1, $2, true)', ['app.tenant_id', scope]);
     const result = await fn(client);
     await client.query('COMMIT');
     return result;
   } catch (e) {
-    await client.query('ROLLBACK');
+    // If even ROLLBACK fails the connection is unusable: drop it rather than pooling it.
+    await client.query('ROLLBACK').catch((r: Error) => { broken = r; });
     throw e;
   } finally {
-    client.release();
+    client.release(broken);
   }
 }

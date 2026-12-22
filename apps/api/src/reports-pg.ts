@@ -1,0 +1,83 @@
+// Read-only figures for the dashboard. "Sales" means money actually received (captured payments
+// less refunds) on the day it was received, in the tenant's own time zone - the same definition
+// the ledger uses, so the dashboard and the profit and loss statement always agree.
+import { withTenant, type Db } from './db.ts';
+
+export interface DashboardAccess { inventory: boolean; purchasing: boolean; invoices: boolean; cash: boolean }
+
+export async function dashboard(db: Db, tenantId: string, days: number, outletId: string | null, access: DashboardAccess) {
+  return withTenant(db, tenantId, async client => {
+    const { tz, today } = (await client.query('SELECT timezone AS tz, (now() AT TIME ZONE timezone)::date AS today FROM tenants WHERE id = $1', [tenantId])).rows[0];
+    const num = (v: unknown) => Number(v ?? 0);
+
+    // Two back-to-back windows, so the previous one gives the comparison.
+    const daily = (await client.query(
+      `WITH money AS (
+         SELECT (p.captured_at AT TIME ZONE $2)::date AS day, p.amount_minor AS net, p.order_id, p.method
+         FROM payments p WHERE p.status = 'captured' AND p.captured_at > now() - make_interval(days => $3 * 2 + 1)
+         UNION ALL
+         SELECT (r.at AT TIME ZONE $2)::date, -r.amount_minor, r.order_id, p.method
+         FROM refunds r JOIN payments p ON p.id = r.payment_id WHERE r.at > now() - make_interval(days => $3 * 2 + 1)
+       ), sales AS (
+         SELECT m.day, SUM(m.net) AS net FROM money m JOIN orders o ON o.id = m.order_id
+         WHERE $4::uuid IS NULL OR o.outlet_id = $4 GROUP BY m.day
+       ), placed AS (
+         SELECT (created_at AT TIME ZONE $2)::date AS day, COUNT(*) AS n, SUM(total_minor) AS value FROM orders
+         WHERE status <> 'cancelled' AND created_at > now() - make_interval(days => $3 * 2 + 1) AND ($4::uuid IS NULL OR outlet_id = $4)
+         GROUP BY 1
+       )
+       SELECT d::date AS day, COALESCE(s.net, 0) AS net, COALESCE(p.n, 0) AS orders, COALESCE(p.value, 0) AS value
+       FROM generate_series($1::date - ($3 * 2 - 1), $1::date, interval '1 day') d
+       LEFT JOIN sales s ON s.day = d::date LEFT JOIN placed p ON p.day = d::date ORDER BY d`,
+      [today, tz, days, outletId],
+    )).rows.map(r => ({ date: r.day as string, salesMinor: num(r.net), orders: num(r.orders), orderValueMinor: num(r.value) }));
+    const total = (rows: typeof daily) => {
+      const orders = rows.reduce((s, r) => s + r.orders, 0);
+      const value = rows.reduce((s, r) => s + r.orderValueMinor, 0);
+      return { salesMinor: rows.reduce((s, r) => s + r.salesMinor, 0), orders, averageOrderMinor: orders ? Math.round(value / orders) : null };
+    };
+
+    const inWindow = `(o.created_at AT TIME ZONE $2)::date > $1::date - $3::int AND o.status <> 'cancelled' AND ($4::uuid IS NULL OR o.outlet_id = $4)`;
+    const topItems = (await client.query(
+      `SELECT l.item_id, MAX(m.name) AS name, SUM(l.qty) AS qty, SUM(l.qty * l.unit_price_minor) AS value
+       FROM order_lines l JOIN orders o ON o.id = l.order_id JOIN menu_items m ON m.id = l.item_id
+       WHERE ${inWindow} GROUP BY l.item_id ORDER BY value DESC, name LIMIT 6`,
+      [today, tz, days, outletId],
+    )).rows.map(r => ({ itemId: r.item_id, name: r.name, qty: num(r.qty), valueMinor: num(r.value) }));
+
+    const money = (group: string) => client.query(
+      `SELECT ${group} AS key, SUM(x.net) AS net FROM (
+         SELECT p.order_id, p.method, p.amount_minor AS net FROM payments p
+         WHERE p.status = 'captured' AND (p.captured_at AT TIME ZONE $2)::date > $1::date - $3::int
+         UNION ALL
+         SELECT r.order_id, p.method, -r.amount_minor FROM refunds r JOIN payments p ON p.id = r.payment_id
+         WHERE (r.at AT TIME ZONE $2)::date > $1::date - $3::int
+       ) x JOIN orders o ON o.id = x.order_id JOIN outlets ot ON ot.id = o.outlet_id
+       WHERE $4::uuid IS NULL OR o.outlet_id = $4 GROUP BY 1 ORDER BY 2 DESC`,
+      [today, tz, days, outletId],
+    ).then(r => r.rows.map(x => ({ name: x.key as string, salesMinor: num(x.net) })));
+
+    const count = async (sql: string, params: unknown[] = []) => num((await client.query(sql, params)).rows[0].n);
+    const atOutlet = '($1::uuid IS NULL OR outlet_id = $1)';
+    const attention = {
+      openOrders: await count(`SELECT COUNT(*) AS n FROM orders WHERE status IN ('new','preparing','ready') AND ${atOutlet}`, [outletId]),
+      pendingPayments: await count(`SELECT COUNT(*) AS n FROM payments p JOIN orders o ON o.id = p.order_id WHERE p.status = 'pending' AND ($1::uuid IS NULL OR o.outlet_id = $1)`, [outletId]),
+      openShifts: access.cash ? await count(`SELECT COUNT(*) AS n FROM cash_shifts WHERE closed_at IS NULL AND ${atOutlet}`, [outletId]) : null,
+      lowStock: access.inventory ? await count(`SELECT COUNT(*) AS n FROM stock_balances b JOIN ingredients i ON i.id = b.ingredient_id WHERE b.qty <= i.reorder_level AND ${atOutlet}`, [outletId]) : null,
+      ordersToApprove: access.purchasing ? await count(`SELECT COUNT(*) AS n FROM purchase_orders WHERE status = 'draft' AND ${atOutlet}`, [outletId]) : null,
+      overdueInvoices: access.invoices ? await count(
+        `SELECT COUNT(*) AS n FROM supplier_invoices i JOIN purchase_orders po ON po.id = i.purchase_order_id
+         WHERE i.due_date < $2::date AND ($1::uuid IS NULL OR po.outlet_id = $1)
+           AND i.total_minor > COALESCE((SELECT SUM(p.amount_minor) FROM supplier_payments p WHERE p.invoice_id = i.id), 0)`,
+        [outletId, today],
+      ) : null,
+    };
+
+    const current = daily.slice(days);
+    return {
+      days, today: today as string, daily: current.map(({ orderValueMinor: _, ...d }) => d),
+      current: total(current), previous: total(daily.slice(0, days)), todaySalesMinor: daily.at(-1)!.salesMinor, todayOrders: daily.at(-1)!.orders,
+      topItems, byMethod: await money('x.method'), byOutlet: await money('ot.name'), attention,
+    };
+  });
+}

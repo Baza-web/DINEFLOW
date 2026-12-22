@@ -13,13 +13,13 @@
 // flakiness. A throwaway database per file sidesteps that entirely, with zero changes
 // needed to any test file's actual content.
 //
-// Sequential by design (not per-file parallel): simpler, avoids concurrent CREATE DATABASE
-// contention and interleaved output, and this is a test run, not a hot path. Revisit only
-// if the suite's wall-clock time becomes a real problem.
+// Files run a few at a time (each has its own database, so they cannot interfere) with output
+// buffered per file. Pass file names to run only those: npm test -- finance.test.ts
 import { spawn } from 'node:child_process';
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
+import { migrate } from './migrate.mjs';
 
 const PGHOST = process.env.PGHOST ?? 'localhost';
 const PGPORT = process.env.PGPORT ?? '5432';
@@ -32,7 +32,7 @@ const PGPASSWORD = process.env.PGPASSWORD ?? 'dineflow_dev';
 const adminUrl = `postgresql://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/postgres`;
 
 const testDir = new URL('../apps/api/test/', import.meta.url);
-const migrationsDir = new URL('../db/migrations/', import.meta.url);
+const CONCURRENCY = 4;
 
 async function createAndMigrate(dbName) {
   const admin = new pg.Client({ connectionString: adminUrl });
@@ -44,17 +44,7 @@ async function createAndMigrate(dbName) {
   }
 
   const dbUrl = `postgresql://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/${dbName}`;
-  const db = new pg.Client({ connectionString: dbUrl });
-  await db.connect();
-  try {
-    const files = (await readdir(migrationsDir)).filter(f => f.endsWith('.sql')).sort();
-    for (const f of files) {
-      const sql = await readFile(new URL(f, migrationsDir), 'utf8');
-      await db.query(sql);
-    }
-  } finally {
-    await db.end();
-  }
+  await migrate(dbUrl, { log: () => {} });
   return dbUrl;
 }
 
@@ -77,38 +67,51 @@ async function dropDatabase(dbName) {
 function runFile(file, databaseUrl) {
   return new Promise(resolve => {
     const child = spawn(process.execPath, ['--test', new URL(file, testDir).pathname], {
-      stdio: 'inherit',
+      stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, DATABASE_URL: databaseUrl },
     });
-    child.on('exit', code => resolve(code ?? 1));
+    let output = '';
+    child.stdout.on('data', d => { output += d; });
+    child.stderr.on('data', d => { output += d; });
+    child.on('close', code => resolve({ code: code ?? 1, output }));
   });
 }
 
-async function main() {
-  const files = (await readdir(testDir)).filter(f => f.endsWith('.test.ts')).sort();
-  let failed = false;
-
-  for (const file of files) {
-    const dbName = `dineflow_test_${file.replace(/[^a-z0-9]/gi, '_')}_${randomBytes(4).toString('hex')}`;
-    console.log(`\n=== ${file} (database ${dbName}) ===`);
-    let dbUrl;
-    try {
-      dbUrl = await createAndMigrate(dbName);
-    } catch (e) {
-      console.error(`Failed to create/migrate ${dbName}:`, e);
-      failed = true;
-      continue;
-    }
-    const code = await runFile(file, dbUrl);
-    if (code !== 0) failed = true;
-    try {
-      await dropDatabase(dbName);
-    } catch (e) {
-      console.error(`Warning: failed to drop ${dbName} (leaked test database, clean up manually):`, e);
-    }
+async function runIsolated(file) {
+  const dbName = `dineflow_test_${file.replace(/[^a-z0-9]/gi, '_')}_${randomBytes(4).toString('hex')}`;
+  try {
+    const { code, output } = await runFile(file, await createAndMigrate(dbName));
+    console.log(`\n=== ${file} ===\n${output}`);
+    return code === 0;
+  } catch (e) {
+    console.error(`\n=== ${file} ===\nFailed to set up ${dbName}:`, e);
+    return false;
+  } finally {
+    await dropDatabase(dbName).catch(e => console.error(`Warning: failed to drop ${dbName} (clean up manually):`, e));
   }
-
-  process.exit(failed ? 1 : 0);
 }
 
-main();
+// RLS is silently skipped for superusers and BYPASSRLS roles, which makes the isolation tests
+// fail in confusing ways, so say so up front.
+async function assertRestrictedRole() {
+  const admin = new pg.Client({ connectionString: adminUrl });
+  await admin.connect();
+  const r = await admin.query('SELECT rolsuper OR rolbypassrls AS bypasses FROM pg_roles WHERE rolname = current_user');
+  await admin.end();
+  if (r.rows[0].bypasses) throw new Error(`Run the tests as a role without SUPERUSER or BYPASSRLS: "${PGUSER}" bypasses row-level security.`);
+}
+
+async function main() {
+  await assertRestrictedRole();
+  const only = process.argv.slice(2);
+  const queue = (await readdir(testDir)).filter(f => f.endsWith('.test.ts') && (only.length === 0 || only.includes(f))).sort();
+  if (queue.length === 0) throw new Error('No matching test files.');
+  const failed = [];
+  await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
+    for (let file; (file = queue.shift());) if (!(await runIsolated(file))) failed.push(file);
+  }));
+  console.log(failed.length ? `\nFAILED: ${failed.join(', ')}` : '\nAll test files passed.');
+  process.exit(failed.length ? 1 : 0);
+}
+
+main().catch(e => { console.error(e.message); process.exit(1); });

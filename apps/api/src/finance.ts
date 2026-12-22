@@ -1,7 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type pg from 'pg';
+import { withTenant, type Db } from './db.ts';
 import type { Deps } from './restaurant.ts';
 import * as F from './foundation.ts';
+import { dateRange, isDate } from './validate.ts';
 import * as FPG from './finance-pg.ts';
 import type { AccountType } from './finance-pg.ts';
 
@@ -9,7 +10,7 @@ const MODULE = 'finance';
 const TYPES = new Set<string>(['asset', 'liability', 'equity', 'revenue', 'expense']);
 const minor = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
-export async function ensureAccounts(pool: pg.Pool, tenantId: string): Promise<void> {
+export async function ensureAccounts(pool: Db, tenantId: string): Promise<void> {
   await FPG.ensureAccounts(pool, tenantId);
 }
 
@@ -22,7 +23,7 @@ export async function ensureAccounts(pool: pg.Pool, tenantId: string): Promise<v
 // enforce this independently of this validation (finance-pg.ts / the 0007 migration), so a
 // bug here can reject a post that should have succeeded, but can never corrupt the ledger.
 async function postJournal(
-  pool: pg.Pool,
+  pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   e: { memo: string; lines: { accountId: string; debitMinor: number; creditMinor: number }[]; source: string; sourceKey?: string; reverses?: string },
 ): Promise<FPG.JournalEntryRow | { error: string }> {
@@ -41,8 +42,10 @@ async function postJournal(
   return FPG.insertEntry(pool, ctx, e);
 }
 
-// Automatic postings only run for tenants whose plan includes finance.
-export async function autoPost(pool: pg.Pool, tenantId: string, memo: string, source: string, sourceKey: string, by: string, lines: [string, 'dr' | 'cr', number][]) {
+// Automatic postings only run for tenants whose plan includes finance. Call it with the client of
+// the transaction that records the business event, so the event and its ledger entry are saved
+// together or not at all; for the same reason a rejected entry throws rather than being ignored.
+export async function autoPost(pool: Db, tenantId: string, memo: string, source: string, sourceKey: string, by: string, lines: [string, 'dr' | 'cr', number][]) {
   if (!(await F.planIncludesModule(pool, tenantId, MODULE)) || lines.every(l => l[2] === 0)) return;
   await ensureAccounts(pool, tenantId);
   const jl: { accountId: string; debitMinor: number; creditMinor: number }[] = [];
@@ -52,11 +55,13 @@ export async function autoPost(pool: pg.Pool, tenantId: string, memo: string, so
     jl.push({ accountId: acc!.id, debitMinor: side === 'dr' ? amt : 0, creditMinor: side === 'cr' ? amt : 0 });
   }
   const ctx = { user: { id: by } as F.PgUser, tenantId };
-  await postJournal(pool, ctx, { memo, lines: jl, source, sourceKey });
+  const r = await postJournal(pool, ctx, { memo, lines: jl, source, sourceKey });
+  if ('error' in r) throw new Error(`Automatic posting ${sourceKey} rejected: ${r.error}`);
 }
 
-export async function financeRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean> {
+export async function financeRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
   const { pool, authorize, send, readJson, str } = d;
+  const path = url.pathname;
   const route = `${req.method} ${path}`;
   const deny = (c: { status: number; error: string }) => { send(res, c.status, { error: c.error }); return true; };
   const bad = (error = 'invalid_input') => { send(res, 400, { error }); return true; };
@@ -83,7 +88,7 @@ export async function financeRoutes(d: Deps, req: IncomingMessage, res: ServerRe
   if (route === 'GET /journal') {
     const c = await authorize(req, MODULE, 'fin.journal.view');
     if ('error' in c) return deny(c);
-    send(res, 200, await FPG.listEntries(pool, c.tenantId));
+    send(res, 200, await FPG.listEntries(pool, c.tenantId, 500));
     return true;
   }
   if (route === 'POST /journal') {
@@ -104,16 +109,19 @@ export async function financeRoutes(d: Deps, req: IncomingMessage, res: ServerRe
   if (rev) {
     const c = await authorize(req, MODULE, 'fin.journal.reverse');
     if ('error' in c) return deny(c);
-    const orig = await FPG.getEntry(pool, c.tenantId, rev[1]!);
-    if (!orig) { send(res, 404, { error: 'not_found' }); return true; }
-    if (orig.reversedBy || orig.reverses) return bad('already_reversed');
-    const r = await postJournal(pool, c, {
-      memo: `Reversal of #${orig.number}`,
-      lines: orig.lines.map(l => ({ accountId: l.accountId, debitMinor: l.creditMinor, creditMinor: l.debitMinor })),
-      source: 'reversal', reverses: orig.id,
+    const r = await withTenant(pool, c.tenantId, async tx => {
+      const orig = await FPG.lockEntry(tx, c.tenantId, rev[1]!);
+      if (!orig) return { error: 'not_found' };
+      if (orig.reversedBy || orig.reverses) return { error: 'already_reversed' };
+      const reversal = await postJournal(tx, c, {
+        memo: `Reversal of #${orig.number}`,
+        lines: orig.lines.map(l => ({ accountId: l.accountId, debitMinor: l.creditMinor, creditMinor: l.debitMinor })),
+        source: 'reversal', reverses: orig.id,
+      });
+      if (!('error' in reversal)) await FPG.linkReversal(tx, c, orig.id, reversal.id);
+      return reversal;
     });
-    if ('error' in r) return bad(r.error);
-    await FPG.linkReversal(pool, c, orig.id, r.id);
+    if ('error' in r) { send(res, r.error === 'not_found' ? 404 : 400, { error: r.error }); return true; }
     send(res, 201, r);
     return true;
   }
@@ -122,6 +130,22 @@ export async function financeRoutes(d: Deps, req: IncomingMessage, res: ServerRe
     if ('error' in c) return deny(c);
     await ensureAccounts(pool, c.tenantId);
     send(res, 200, await FPG.trialBalance(pool, c.tenantId));
+    return true;
+  }
+  if (route === 'GET /reports/profit-and-loss') {
+    const c = await authorize(req, MODULE, 'fin.report.view');
+    if ('error' in c) return deny(c);
+    const range = dateRange(url);
+    if (!range) return bad('invalid_period');
+    send(res, 200, await FPG.profitAndLoss(pool, c.tenantId, range.from, range.to));
+    return true;
+  }
+  if (route === 'GET /reports/balance-sheet') {
+    const c = await authorize(req, MODULE, 'fin.report.view');
+    if ('error' in c) return deny(c);
+    const asOf = url.searchParams.get('asOf');
+    if (!isDate(asOf)) return bad('invalid_period');
+    send(res, 200, await FPG.balanceSheet(pool, c.tenantId, asOf));
     return true;
   }
   return false;

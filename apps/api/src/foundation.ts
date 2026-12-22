@@ -1,14 +1,12 @@
 // Postgres-backed foundation layer: tenants, plans/subscriptions, org hierarchy,
-// users/roles/permissions, audit log. Mirrors the behaviour of the in-memory Store's
-// equivalent methods (apps/api/src/store.ts) exactly, so it can later replace them in
-// app.ts without changing semantics - see docs/ARCHITECTURE.md for what's wired up.
+// users/roles/permissions, audit log.
 import type pg from 'pg';
-import { withPlatform, withTenant } from './db.ts';
+import { withPlatform, withTenant, type Db } from './db.ts';
 import { hashPassword, verifyPassword } from './auth.ts';
 
 const ACTIVE_STATUSES = new Set(['trial', 'active', 'grace']);
 
-export interface PgUser { id: string; tenantId: string | null; email: string; passwordHash: string; active: boolean }
+export interface PgUser { id: string; tenantId: string | null; email: string; passwordHash: string; active: boolean; sessionsValidFrom: number }
 
 async function permissionsOf(client: pg.PoolClient, userId: string): Promise<Set<string>> {
   const r = await client.query(
@@ -30,13 +28,21 @@ export async function log(client: pg.PoolClient, e: { tenantId: string | null; u
 // Standalone audit-log write for business modules (restaurant.ts/inventory.ts) whose own
 // action doesn't otherwise touch the database in the same transaction - e.g. the direct
 // order-status-change route, which has nothing else to write alongside the audit entry.
-export async function logEvent(pool: pg.Pool, tenantId: string, e: { userId: string; action: string; entity?: string; entityId?: string }) {
+export async function logEvent(pool: Db, tenantId: string, e: { userId: string; action: string; entity?: string; entityId?: string }) {
   await withTenant(pool, tenantId, client => log(client, { tenantId, ...e }));
 }
 
-export async function auditFor(pool: pg.Pool, tenantId: string) {
+export async function auditFor(pool: pg.Pool, tenantId: string, opts: { before?: number; limit?: number } = {}) {
   return withTenant(pool, tenantId, async client => {
-    const r = await client.query('SELECT tenant_id, user_id, action, entity, entity_id, at FROM audit_log ORDER BY id');
+    // Actions by platform staff show no email: their accounts are not visible to a tenant.
+    const r = await client.query(
+      `SELECT * FROM (
+         SELECT a.id, a.tenant_id, a.user_id, u.email, a.action, a.entity, a.entity_id, a.at
+         FROM audit_log a LEFT JOIN users u ON u.id = a.user_id
+         WHERE ($1::bigint IS NULL OR a.id < $1) ORDER BY a.id DESC LIMIT $2
+       ) recent ORDER BY id`,
+      [opts.before ?? null, opts.limit ?? 1000],
+    );
     return r.rows;
   });
 }
@@ -116,12 +122,12 @@ export async function getTenant(pool: pg.Pool, tenantId: string) {
 // checking whether it already ran.
 export async function seedPlatformAdmin(pool: pg.Pool, email: string, password: string, permissions: string[]): Promise<PgUser> {
   return withPlatform(pool, async client => {
-    const existing = await client.query('SELECT id, tenant_id, email, password_hash, active FROM users WHERE tenant_id IS NULL AND email = $1', [email]);
+    const existing = await client.query('SELECT id, tenant_id, email, password_hash, active, sessions_valid_from FROM users WHERE tenant_id IS NULL AND email = $1', [email]);
     if (existing.rows[0]) return toUser(existing.rows[0]);
     const role = await client.query(`INSERT INTO roles (tenant_id, name) VALUES (NULL, 'Platform Super Admin') RETURNING id`);
     for (const p of permissions) await client.query('INSERT INTO role_permissions (role_id, permission) VALUES ($1,$2)', [role.rows[0].id, p]);
     const user = await client.query(
-      `INSERT INTO users (tenant_id, email, password_hash) VALUES (NULL, $1, $2) RETURNING id, tenant_id, email, password_hash, active`,
+      `INSERT INTO users (tenant_id, email, password_hash) VALUES (NULL, $1, $2) RETURNING id, tenant_id, email, password_hash, active, sessions_valid_from`,
       [email, hashPassword(password)],
     );
     await client.query('INSERT INTO user_roles (user_id, role_id) VALUES ($1,$2)', [user.rows[0].id, role.rows[0].id]);
@@ -169,7 +175,7 @@ export async function setTenantPlan(pool: pg.Pool, admin: PgUser, tenantId: stri
 export async function findUserForLogin(pool: pg.Pool, scope: string | null, email: string): Promise<PgUser | undefined> {
   if (scope === null) {
     return withPlatform(pool, async client => {
-      const r = await client.query('SELECT id, tenant_id, email, password_hash, active FROM users WHERE tenant_id IS NULL AND email = $1', [email]);
+      const r = await client.query('SELECT id, tenant_id, email, password_hash, active, sessions_valid_from FROM users WHERE tenant_id IS NULL AND email = $1', [email]);
       return r.rows[0] && toUser(r.rows[0]);
     });
   }
@@ -186,13 +192,13 @@ export async function findUserForLogin(pool: pg.Pool, scope: string | null, emai
       if (byName.rows.length !== 1) return undefined;
       tenantId = byName.rows[0].id;
     }
-    const r = await client.query('SELECT id, tenant_id, email, password_hash, active FROM users WHERE tenant_id = $1 AND email = $2', [tenantId, email]);
+    const r = await client.query('SELECT id, tenant_id, email, password_hash, active, sessions_valid_from FROM users WHERE tenant_id = $1 AND email = $2', [tenantId, email]);
     return r.rows[0] && toUser(r.rows[0]);
   });
 }
 
-function toUser(row: { id: string; tenant_id: string | null; email: string; password_hash: string; active: boolean }): PgUser {
-  return { id: row.id, tenantId: row.tenant_id, email: row.email, passwordHash: row.password_hash, active: row.active };
+function toUser(row: { id: string; tenant_id: string | null; email: string; password_hash: string; active: boolean; sessions_valid_from: Date }): PgUser {
+  return { id: row.id, tenantId: row.tenant_id, email: row.email, passwordHash: row.password_hash, active: row.active, sessionsValidFrom: row.sessions_valid_from.getTime() };
 }
 
 export { verifyPassword };
@@ -208,7 +214,7 @@ export async function permissionsForUser(pool: pg.Pool, user: PgUser): Promise<S
 // claims, exactly mirroring the in-memory Store's authenticate() behaviour.
 export async function getUserById(pool: pg.Pool, id: string): Promise<PgUser | undefined> {
   return withPlatform(pool, async client => {
-    const r = await client.query('SELECT id, tenant_id, email, password_hash, active FROM users WHERE id = $1', [id]);
+    const r = await client.query('SELECT id, tenant_id, email, password_hash, active, sessions_valid_from FROM users WHERE id = $1', [id]);
     return r.rows[0] && toUser(r.rows[0]);
   });
 }
@@ -222,14 +228,15 @@ export async function logLogin(pool: pg.Pool, user: PgUser) {
 }
 
 // ---------- Access check: mirrors app.ts's authorize() exactly (status/module/permission order) ----------
-export async function checkAccess(pool: pg.Pool, user: PgUser, module: string, permission: string) {
+export async function checkAccess(pool: pg.Pool, user: PgUser, module: string, permission: string): Promise<{ user: PgUser; tenantId: string } | { status: number; error: string }> {
   if (!user.tenantId) return { status: 401, error: 'unauthenticated' as const };
-  return withTenant(pool, user.tenantId, async client => {
+  const tenantId = user.tenantId;
+  return withTenant(pool, tenantId, async client => {
     const sub = await client.query(
       `SELECT s.status AS sub_status, t.status AS tenant_status, p.id AS plan_id
        FROM subscriptions s JOIN tenants t ON t.id = s.tenant_id JOIN plans p ON p.id = s.plan_id
        WHERE s.tenant_id = $1`,
-      [user.tenantId],
+      [tenantId],
     );
     const row = sub.rows[0];
     if (!row || !ACTIVE_STATUSES.has(row.sub_status) || !ACTIVE_STATUSES.has(row.tenant_status)) return { status: 402, error: 'module_not_available' as const };
@@ -237,7 +244,7 @@ export async function checkAccess(pool: pg.Pool, user: PgUser, module: string, p
     if (!mod.rows[0]) return { status: 402, error: 'module_not_available' as const };
     const perms = await permissionsOf(client, user.id);
     if (!perms.has(permission)) return { status: 403, error: 'forbidden' as const };
-    return { user, tenantId: user.tenantId };
+    return { user, tenantId };
   });
 }
 
@@ -262,7 +269,7 @@ export async function createCompany(pool: pg.Pool, ctx: { user: PgUser; tenantId
 // Used by finance.ts's autoPost to decide whether a tenant's plan includes a module at
 // all, independent of subscription/tenant status (auto-posting is a side effect of an
 // already-authorized action, not a gate of its own).
-export async function planIncludesModule(pool: pg.Pool, tenantId: string, module: string): Promise<boolean> {
+export async function planIncludesModule(pool: Db, tenantId: string, module: string): Promise<boolean> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(
       `SELECT 1 FROM subscriptions s JOIN plan_modules pm ON pm.plan_id = s.plan_id WHERE s.tenant_id = $1 AND pm.module = $2`,
@@ -351,7 +358,7 @@ export async function listOutlets(pool: pg.Pool, tenantId: string) {
   return withTenant(pool, tenantId, async client => (await client.query('SELECT id, tenant_id AS "tenantId", company_id AS "companyId", brand_id AS "brandId", name FROM outlets ORDER BY name')).rows);
 }
 
-export async function getOutlet(pool: pg.Pool, tenantId: string, id: string) {
+export async function getOutlet(pool: Db, tenantId: string, id: string) {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query('SELECT id, tenant_id AS "tenantId", company_id AS "companyId", brand_id AS "brandId", name FROM outlets WHERE id = $1', [id]);
     return r.rows[0];
@@ -449,11 +456,50 @@ async function permissionsOfRole(client: pg.PoolClient, roleId: string): Promise
   return r.rows.map((row: { permission: string }) => row.permission);
 }
 
-export async function deactivateUser(pool: pg.Pool, ctx: { user: PgUser; tenantId: string }, targetId: string) {
+type UserErr = { error: 'not_found' | 'cannot_change_own_access' | 'cannot_manage_user_with_more_access' | 'user_limit_reached' };
+
+// Someone may only manage accounts whose permissions they hold themselves. Without this, a
+// supervisor able to reset passwords could take over the owner's account.
+async function manageableUser(client: pg.PoolClient, ctx: { user: PgUser; tenantId: string }, targetId: string): Promise<UserErr | undefined> {
+  if (targetId === ctx.user.id) return { error: 'cannot_change_own_access' };
+  const target = await client.query('SELECT id FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE', [targetId, ctx.tenantId]);
+  if (!target.rows[0]) return { error: 'not_found' };
+  if (!(await canGrant(client, ctx.user, [...await permissionsOf(client, targetId)]))) return { error: 'cannot_manage_user_with_more_access' };
+  return undefined;
+}
+
+export async function setUserActive(pool: pg.Pool, ctx: { user: PgUser; tenantId: string }, targetId: string, active: boolean): Promise<UserErr | { id: string; active: boolean }> {
   return withTenant(pool, ctx.tenantId, async client => {
-    const r = await client.query('UPDATE users SET active = false WHERE id = $1 AND tenant_id = $2 RETURNING id, active', [targetId, ctx.tenantId]);
-    if (!r.rows[0]) return { error: 'not_found' as const };
-    await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'user.deactivate', entity: 'user', entityId: targetId });
-    return r.rows[0];
+    const denied = await manageableUser(client, ctx, targetId);
+    if (denied) return denied;
+    if (active) {
+      const limit = await limitFor(client, ctx.tenantId, 'users');
+      const count = await client.query('SELECT count(*) FROM users WHERE tenant_id = $1 AND active AND id <> $2', [ctx.tenantId, targetId]);
+      if (limit !== undefined && Number(count.rows[0].count) >= limit) return { error: 'user_limit_reached' };
+    }
+    await client.query('UPDATE users SET active = $2 WHERE id = $1', [targetId, active]);
+    await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: active ? 'user.reactivate' : 'user.deactivate', entity: 'user', entityId: targetId });
+    return { id: targetId, active };
   });
+}
+
+export async function resetUserPassword(pool: pg.Pool, ctx: { user: PgUser; tenantId: string }, targetId: string, password: string): Promise<UserErr | { id: string }> {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const denied = await manageableUser(client, ctx, targetId);
+    if (denied) return denied;
+    await storePassword(client, targetId, password, Date.now());
+    await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'user.password_reset', entity: 'user', entityId: targetId });
+    return { id: targetId };
+  });
+}
+
+export async function changeOwnPassword(pool: pg.Pool, user: PgUser, password: string, now: number) {
+  const run = (client: pg.PoolClient) => storePassword(client, user.id, password, now)
+    .then(() => log(client, { tenantId: user.tenantId, userId: user.id, action: 'user.password_change', entity: 'user', entityId: user.id }));
+  await (user.tenantId === null ? withPlatform(pool, run) : withTenant(pool, user.tenantId, run));
+}
+
+// Also signs the account out everywhere: tokens from sessions started before `now` stop working.
+async function storePassword(client: pg.PoolClient, userId: string, password: string, now: number) {
+  await client.query('UPDATE users SET password_hash = $2, sessions_valid_from = $3 WHERE id = $1', [userId, hashPassword(password), new Date(now)]);
 }

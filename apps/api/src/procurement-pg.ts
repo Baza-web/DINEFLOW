@@ -5,7 +5,7 @@
 // transition validity, what counts as "fully received"), same split as restaurant.ts/
 // restaurant-pg.ts. See docs/ARCHITECTURE.md for what's wired up.
 import type pg from 'pg';
-import { withTenant } from './db.ts';
+import { withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 
 export interface SupplierRow { id: string; tenantId: string; name: string; contact?: string; active: boolean }
@@ -44,12 +44,12 @@ async function linesFor(client: pg.PoolClient, poId: string): Promise<PoLineRow[
 }
 
 // ---------- Suppliers ----------
-export async function listSuppliers(pool: pg.Pool, tenantId: string): Promise<SupplierRow[]> {
+export async function listSuppliers(pool: Db, tenantId: string): Promise<SupplierRow[]> {
   return withTenant(pool, tenantId, async client =>
     (await client.query('SELECT id, tenant_id, name, contact, active FROM suppliers ORDER BY name')).rows.map(toSupplier));
 }
 
-export async function createSupplier(pool: pg.Pool, ctx: { user: F.PgUser; tenantId: string }, input: { name: string; contact?: string }): Promise<SupplierRow> {
+export async function createSupplier(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { name: string; contact?: string }): Promise<SupplierRow> {
   return withTenant(pool, ctx.tenantId, async client => {
     const r = await client.query(
       'INSERT INTO suppliers (tenant_id, name, contact) VALUES ($1,$2,$3) RETURNING id, tenant_id, name, contact, active',
@@ -60,7 +60,7 @@ export async function createSupplier(pool: pg.Pool, ctx: { user: F.PgUser; tenan
   });
 }
 
-export async function getSupplier(pool: pg.Pool, tenantId: string, id: string): Promise<SupplierRow | undefined> {
+export async function getSupplier(pool: Db, tenantId: string, id: string): Promise<SupplierRow | undefined> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query('SELECT id, tenant_id, name, contact, active FROM suppliers WHERE id = $1', [id]);
     return r.rows[0] && toSupplier(r.rows[0]);
@@ -68,25 +68,30 @@ export async function getSupplier(pool: pg.Pool, tenantId: string, id: string): 
 }
 
 // ---------- Purchase orders ----------
-export async function listPurchaseOrders(pool: pg.Pool, tenantId: string): Promise<PurchaseOrderRow[]> {
+export async function listPurchaseOrders(pool: Db, tenantId: string): Promise<PurchaseOrderRow[]> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query('SELECT * FROM purchase_orders ORDER BY number');
-    const out: PurchaseOrderRow[] = [];
-    for (const row of r.rows) out.push(buildView(row, await linesFor(client, row.id)));
-    return out;
+    const lines = await client.query(
+      'SELECT purchase_order_id, ingredient_id, qty, unit_cost_minor, received_qty FROM purchase_order_lines WHERE purchase_order_id = ANY($1) ORDER BY id',
+      [r.rows.map(row => row.id)],
+    );
+    const byPo = Map.groupBy(lines.rows, l => l.purchase_order_id as string);
+    return r.rows.map(row => buildView(row, (byPo.get(row.id) ?? []).map(toLine)));
   });
 }
 
-export async function getPurchaseOrder(pool: pg.Pool, tenantId: string, id: string): Promise<PurchaseOrderRow | undefined> {
+// Holds the order until the caller's transaction ends, so two people approving, receiving or
+// invoicing it at once are handled one after the other.
+export async function lockPurchaseOrder(pool: Db, tenantId: string, id: string): Promise<PurchaseOrderRow | undefined> {
   return withTenant(pool, tenantId, async client => {
-    const r = await client.query('SELECT * FROM purchase_orders WHERE id = $1', [id]);
+    const r = await client.query('SELECT * FROM purchase_orders WHERE id = $1 FOR UPDATE', [id]);
     if (!r.rows[0]) return undefined;
     return buildView(r.rows[0], await linesFor(client, id));
   });
 }
 
 export async function createPurchaseOrder(
-  pool: pg.Pool,
+  pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   input: { supplierId: string; outletId: string; lines: { ingredientId: string; qty: number; unitCostMinor: number }[] },
 ): Promise<PurchaseOrderRow> {
@@ -119,7 +124,7 @@ export async function createPurchaseOrder(
 }
 
 export async function setPurchaseOrderStatus(
-  pool: pg.Pool,
+  pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   id: string,
   status: 'approved' | 'cancelled',
@@ -136,7 +141,7 @@ export async function setPurchaseOrderStatus(
   });
 }
 
-export async function hasReceiptKey(pool: pg.Pool, tenantId: string, poId: string, key: string): Promise<boolean> {
+export async function hasReceiptKey(pool: Db, tenantId: string, poId: string, key: string): Promise<boolean> {
   return withTenant(pool, tenantId, async client =>
     (await client.query('SELECT 1 FROM purchase_order_receipt_keys WHERE purchase_order_id = $1 AND idempotency_key = $2', [poId, key])).rows.length > 0);
 }
@@ -148,7 +153,7 @@ export async function hasReceiptKey(pool: pg.Pool, tenantId: string, poId: strin
 // has and passes it straight through - this function doesn't re-derive it, to avoid a second,
 // possibly-inconsistent read of line state inside the same logical operation).
 export async function recordReceipt(
-  pool: pg.Pool,
+  pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   poId: string,
   key: string,
@@ -165,5 +170,84 @@ export async function recordReceipt(
     }
     await client.query('UPDATE purchase_orders SET status = $1 WHERE id = $2', [newStatus, poId]);
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'po.receive', entity: 'purchase_order', entityId: poId });
+  });
+}
+
+// ---------- Supplier invoices ----------
+export interface InvoiceRow {
+  id: string; supplierId: string; purchaseOrderId: string; purchaseOrderNumber: number; invoiceNumber: string;
+  invoiceDate: string; dueDate: string; totalMinor: number; paidMinor: number; status: 'unpaid' | 'part_paid' | 'paid';
+}
+
+const INVOICE_SELECT = `
+  SELECT i.id, i.supplier_id, i.purchase_order_id, po.number, i.invoice_number, i.invoice_date, i.due_date, i.total_minor,
+         COALESCE((SELECT SUM(p.amount_minor) FROM supplier_payments p WHERE p.invoice_id = i.id), 0) AS paid_minor
+  FROM supplier_invoices i JOIN purchase_orders po ON po.id = i.purchase_order_id`;
+
+function toInvoice(r: { id: string; supplier_id: string; purchase_order_id: string; number: string; invoice_number: string; invoice_date: string; due_date: string; total_minor: string; paid_minor: string }): InvoiceRow {
+  const totalMinor = Number(r.total_minor), paidMinor = Number(r.paid_minor);
+  return {
+    id: r.id, supplierId: r.supplier_id, purchaseOrderId: r.purchase_order_id, purchaseOrderNumber: Number(r.number),
+    invoiceNumber: r.invoice_number, invoiceDate: r.invoice_date, dueDate: r.due_date, totalMinor, paidMinor,
+    status: paidMinor === 0 ? 'unpaid' : paidMinor < totalMinor ? 'part_paid' : 'paid',
+  };
+}
+
+export async function listInvoices(pool: Db, tenantId: string): Promise<InvoiceRow[]> {
+  return withTenant(pool, tenantId, async client =>
+    (await client.query(`${INVOICE_SELECT} ORDER BY i.due_date, i.created_at`)).rows.map(toInvoice));
+}
+
+export async function lockInvoice(pool: Db, tenantId: string, id: string): Promise<InvoiceRow | undefined> {
+  return withTenant(pool, tenantId, async client => {
+    await client.query('SELECT 1 FROM supplier_invoices WHERE id = $1 FOR UPDATE', [id]);
+    const r = await client.query(`${INVOICE_SELECT} WHERE i.id = $1`, [id]);
+    return r.rows[0] && toInvoice(r.rows[0]);
+  });
+}
+
+export async function invoicedMinorFor(pool: Db, tenantId: string, poId: string): Promise<number> {
+  return withTenant(pool, tenantId, async client =>
+    Number((await client.query('SELECT COALESCE(SUM(total_minor), 0) AS s FROM supplier_invoices WHERE purchase_order_id = $1', [poId])).rows[0].s));
+}
+
+export async function invoiceNumberExists(pool: Db, tenantId: string, supplierId: string, invoiceNumber: string): Promise<boolean> {
+  return withTenant(pool, tenantId, async client =>
+    (await client.query('SELECT 1 FROM supplier_invoices WHERE supplier_id = $1 AND lower(invoice_number) = lower($2)', [supplierId, invoiceNumber])).rows.length > 0);
+}
+
+export async function createInvoice(
+  pool: Db,
+  ctx: { user: F.PgUser; tenantId: string },
+  input: { supplierId: string; purchaseOrderId: string; invoiceNumber: string; invoiceDate: string; dueDate: string; totalMinor: number },
+): Promise<InvoiceRow> {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const r = await client.query(
+      `INSERT INTO supplier_invoices (tenant_id, supplier_id, purchase_order_id, invoice_number, invoice_date, due_date, total_minor, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+      [ctx.tenantId, input.supplierId, input.purchaseOrderId, input.invoiceNumber, input.invoiceDate, input.dueDate, input.totalMinor, ctx.user.id],
+    );
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'invoice.create', entity: 'supplier_invoice', entityId: r.rows[0].id });
+    return toInvoice((await client.query(`${INVOICE_SELECT} WHERE i.id = $1`, [r.rows[0].id])).rows[0]);
+  });
+}
+
+export async function supplierPaymentInvoice(pool: Db, tenantId: string, key: string): Promise<string | undefined> {
+  return withTenant(pool, tenantId, async client =>
+    (await client.query('SELECT invoice_id FROM supplier_payments WHERE idempotency_key = $1', [key])).rows[0]?.invoice_id);
+}
+
+export async function createSupplierPayment(
+  pool: Db,
+  ctx: { user: F.PgUser; tenantId: string },
+  input: { invoiceId: string; amountMinor: number; method: 'cash' | 'bank'; idempotencyKey: string },
+): Promise<string> {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const r = await client.query(
+      'INSERT INTO supplier_payments (tenant_id, invoice_id, amount_minor, method, by, idempotency_key) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
+      [ctx.tenantId, input.invoiceId, input.amountMinor, input.method, ctx.user.id, input.idempotencyKey],
+    );
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'invoice.pay', entity: 'supplier_invoice', entityId: input.invoiceId });
+    return r.rows[0].id;
   });
 }

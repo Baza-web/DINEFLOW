@@ -2,18 +2,13 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type pg from 'pg';
 import { autoPost } from './finance.ts';
 import { consumeOrder } from './inventory.ts';
-import type { Store } from './store.ts';
 import * as F from './foundation.ts';
 import type { PgUser } from './foundation.ts';
 import * as RPG from './restaurant-pg.ts';
+import { withTenant, type Db } from './db.ts';
+import { isMinor, isPosInt } from './validate.ts';
 
 export interface Deps {
-  // Every business module (menu/orders/KDS/payments, inventory, procurement, finance) is now
-  // Postgres-backed via `pool` - `store` is dead weight nothing reads or writes anymore, kept
-  // only because removing it touches app.ts/server.ts/this interface itself, a separate
-  // cleanup (see docs/ARCHITECTURE.md's finance-migration section and the DEV_REGISTER.md
-  // follow-up row) rather than part of any one module's own migration.
-  store: Store;
   pool: pg.Pool;
   // Only `.id` is ever read off `user` by the business modules - the real identity/
   // permission resolution lives in foundation.ts (real Postgres) now, not in-memory.
@@ -28,6 +23,9 @@ export interface Deps {
   str: (v: unknown) => string | undefined;
 }
 
+interface Failure { failStatus: number; error: string }
+const fail = (failStatus: number, error: string): Failure => ({ failStatus, error });
+
 const MODULE = 'pos';
 const ORDER_TRANSITIONS: Record<string, string[]> = {
   new: ['preparing', 'cancelled'],
@@ -37,15 +35,20 @@ const ORDER_TRANSITIONS: Record<string, string[]> = {
   cancelled: [],
 };
 const ORDER_TYPES = new Set(['dine_in', 'takeaway', 'delivery', 'pickup']);
-const isMinor = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
-const postSale = (pool: pg.Pool, p: RPG.PaymentRow, by: string) =>
-  autoPost(pool, p.tenantId, `Sale payment (${p.method})`, 'payment', `payment:${p.id}`, by, [[p.method === 'cash' ? '1000' : '1010', 'dr', p.amountMinor], ['4000', 'cr', p.amountMinor]]);
+const cashOrClearing = (method: string) => (method === 'cash' ? '1000' : '1010');
+const postSale = (pool: Db, p: RPG.PaymentRow, by: string) =>
+  autoPost(pool, p.tenantId, `Sale payment (${p.method})`, 'payment', `payment:${p.id}`, by, [[cashOrClearing(p.method), 'dr', p.amountMinor], ['4000', 'cr', p.amountMinor]]);
 
 export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {
   const { pool, authorize, send, readJson, str } = d;
   const route = `${req.method} ${pathname}`;
   const deny = (c: { status: number; error: string }) => { send(res, c.status, { error: c.error }); return true; };
+  const reply = (r: ServerResponse, status: number, body: object | Failure) => {
+    if ('error' in body && 'failStatus' in body) send(r, body.failStatus, { error: body.error });
+    else send(r, status, body);
+    return true;
+  };
 
   // ---------- Menu ----------
   if (route === 'GET /menu/items') {
@@ -61,7 +64,9 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     const b = await readJson(req);
     const name = str(b.name);
     if (!name || !isMinor(b.priceMinor)) { send(res, 400, { error: 'invalid_input' }); return true; }
-    const item = await RPG.createMenuItem(pool, c, { name, station: str(b.station) ?? 'kitchen', priceMinor: b.priceMinor });
+    const category = str(b.category);
+    if (category && category.length > 40) { send(res, 400, { error: 'invalid_input' }); return true; }
+    const item = await RPG.createMenuItem(pool, c, { name, category, station: str(b.station) ?? 'kitchen', priceMinor: b.priceMinor });
     send(res, 201, item);
     return true;
   }
@@ -75,6 +80,20 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     const item = await RPG.setMenuItemPrice(pool, c, price[1], b.priceMinor);
     if (!item) { send(res, 404, { error: 'not_found' }); return true; }
     send(res, 200, item);
+    return true;
+  }
+
+  const edit = pathname.match(/^\/menu\/items\/([\w-]+)$/);
+  if (edit && req.method === 'POST') {
+    const c = await authorize(req, MODULE, 'menu.item.update');
+    if ('error' in c) return deny(c);
+    const b = await readJson(req);
+    const [name, category, station] = [str(b.name), str(b.category), str(b.station)];
+    if ((category && category.length > 40) || (b.available !== undefined && typeof b.available !== 'boolean') || (!name && !category && !station && b.available === undefined)) {
+      send(res, 400, { error: 'invalid_input' }); return true;
+    }
+    const ok = await RPG.updateMenuItem(pool, c, edit[1], { name, category, station, available: b.available as boolean | undefined });
+    send(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'not_found' });
     return true;
   }
 
@@ -97,20 +116,40 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
       if (typeof qty !== 'number' || !Number.isInteger(qty) || qty < 1 || qty > 99) { send(res, 400, { error: 'invalid_quantity' }); return true; }
       items.push({ itemId: String(raw?.itemId), qty });
     }
-    const order = await RPG.createOrder(pool, c, { idempotencyKey: key, outletId: String(b.outletId), type, items });
-    if ('error' in order) { send(res, 400, { error: order.error === 'invalid_outlet' ? 'invalid_outlet' : 'invalid_item' }); return true; }
-    send(res, 201, order);
+    const tableLabel = str(b.tableLabel), note = str(b.note);
+    if ((tableLabel && tableLabel.length > 20) || (note && note.length > 200)) { send(res, 400, { error: 'invalid_input' }); return true; }
+    let discount: { amountMinor: number; reason: string } | undefined;
+    if (b.discountMinor !== undefined && b.discountMinor !== 0) {
+      const allowed = await authorize(req, MODULE, 'pos.order.discount');
+      if ('error' in allowed) return deny(allowed);
+      const reason = str(b.discountReason);
+      if (!isPosInt(b.discountMinor) || !reason) { send(res, 400, { error: 'discount_needs_amount_and_reason' }); return true; }
+      discount = { amountMinor: b.discountMinor, reason };
+    }
+    try {
+      const order = await RPG.createOrder(pool, c, { idempotencyKey: key, outletId: String(b.outletId), type, items, tableLabel, note, discount });
+      if ('error' in order) { send(res, 400, { error: order.error }); return true; }
+      send(res, 201, order);
+    } catch (e) {
+      // The same request arriving twice at once: the loser returns the order the winner created.
+      const winner = (e as { code?: string }).code === '23505' ? await RPG.findOrderByIdempotencyKey(pool, c.tenantId, key) : undefined;
+      if (!winner) throw e;
+      send(res, 200, winner);
+    }
     return true;
   }
 
   if (route === 'GET /orders') {
     const c = await authorize(req, MODULE, 'pos.order.view');
     if ('error' in c) return deny(c);
-    send(res, 200, await RPG.listOrders(pool, c.tenantId));
+    const q = new URL(req.url ?? '/', 'http://x').searchParams;
+    const limit = Number(q.get('limit') ?? 200);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) { send(res, 400, { error: 'invalid_input' }); return true; }
+    send(res, 200, await RPG.listOrders(pool, c.tenantId, { open: q.get('open') === 'true', limit }));
     return true;
   }
 
-  const ord = pathname.match(/^\/orders\/([\w-]+)(?:\/(status|payments))?$/);
+  const ord = pathname.match(/^\/orders\/([\w-]+)(?:\/(status|payments|discount|refunds))?$/);
   if (ord) {
     const [, id, sub] = ord;
     if (!sub && req.method === 'GET') {
@@ -124,37 +163,88 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     if (sub === 'status' && req.method === 'POST') {
       const c = await authorize(req, MODULE, 'pos.order.status');
       if ('error' in c) return deny(c);
-      const o = await RPG.getOrder(pool, c.tenantId, id);
       const next = str((await readJson(req)).status);
-      if (!o) { send(res, 404, { error: 'not_found' }); return true; }
-      if (!next || !ORDER_TRANSITIONS[o.status]?.includes(next)) { send(res, 409, { error: 'invalid_transition' }); return true; }
-      if (next === 'completed' && o.paidMinor < o.totalMinor) { send(res, 409, { error: 'order_not_fully_paid' }); return true; }
-      await RPG.appendOrderStatus(pool, c.tenantId, o.id, next, c.user.id);
-      if (next === 'preparing') await consumeOrder(pool, c.tenantId, o.id, c.user.id);
-      await F.logEvent(pool, c.tenantId, { userId: c.user.id, action: `order.${next}`, entity: 'order', entityId: o.id });
-      send(res, 200, await RPG.getOrder(pool, c.tenantId, o.id));
-      return true;
+      const r = await withTenant(pool, c.tenantId, async (tx): Promise<RPG.OrderRow | Failure> => {
+        const o = await RPG.lockOrder(tx, c.tenantId, id);
+        if (!o) return fail(404, 'not_found');
+        if (!next || !ORDER_TRANSITIONS[o.status]?.includes(next)) return fail(409, 'invalid_transition');
+        if (next === 'completed' && o.paidMinor < o.totalMinor) return fail(409, 'order_not_fully_paid');
+        if (next === 'cancelled') {
+          if (o.paidMinor > 0) return fail(409, 'refund_before_cancelling');
+          await RPG.voidPendingPayments(tx, c.tenantId, o.id);
+        }
+        await RPG.appendOrderStatus(tx, c.tenantId, o.id, next, c.user.id);
+        if (next === 'preparing' || next === 'ready') await RPG.advanceTickets(tx, c.tenantId, o.id, next);
+        if (next === 'preparing') await consumeOrder(tx, c.tenantId, o.id, c.user.id);
+        await F.logEvent(tx, c.tenantId, { userId: c.user.id, action: `order.${next}`, entity: 'order', entityId: o.id });
+        return (await RPG.getOrder(tx, c.tenantId, o.id))!;
+      });
+      return reply(res, 200, r);
+    }
+
+    if (sub === 'discount' && req.method === 'POST') {
+      const c = await authorize(req, MODULE, 'pos.order.discount');
+      if ('error' in c) return deny(c);
+      const b = await readJson(req);
+      const { amountMinor } = b;
+      const reason = str(b.reason);
+      if (!isMinor(amountMinor) || (amountMinor > 0 && !reason)) { send(res, 400, { error: 'discount_needs_amount_and_reason' }); return true; }
+      const r = await withTenant(pool, c.tenantId, async (tx): Promise<RPG.OrderRow | Failure> => {
+        const o = await RPG.lockOrder(tx, c.tenantId, id);
+        if (!o) return fail(404, 'not_found');
+        if (o.status === 'completed' || o.status === 'cancelled') return fail(409, 'order_closed');
+        if (amountMinor > o.subtotalMinor) return fail(409, 'discount_exceeds_total');
+        if (o.subtotalMinor - amountMinor < o.paidMinor + o.pendingMinor) return fail(409, 'already_paid_more_than_that');
+        await RPG.setOrderDiscount(tx, c, o.id, amountMinor, amountMinor > 0 ? reason! : null);
+        return (await RPG.getOrder(tx, c.tenantId, o.id))!;
+      });
+      return reply(res, 200, r);
     }
 
     if (sub === 'payments' && req.method === 'POST') {
       const c = await authorize(req, MODULE, 'pos.payment.create');
       if ('error' in c) return deny(c);
-      const o = await RPG.getOrder(pool, c.tenantId, id);
-      if (!o) { send(res, 404, { error: 'not_found' }); return true; }
       const b = await readJson(req);
       const key = str(b.idempotencyKey);
       const method = str(b.method);
-      if (!key || !method || !isMinor(b.amountMinor) || b.amountMinor === 0) { send(res, 400, { error: 'invalid_input' }); return true; }
-      const dup = await RPG.findPaymentByIdempotencyKey(pool, c.tenantId, key);
-      if (dup) { send(res, 200, dup); return true; }
-      if (o.status === 'cancelled') { send(res, 409, { error: 'order_cancelled' }); return true; }
-      const committed = await RPG.committedMinorFor(pool, c.tenantId, o.id);
-      if (committed + b.amountMinor > o.totalMinor) { send(res, 409, { error: 'exceeds_outstanding' }); return true; }
-      // Only cash is captured at once; anything else stays pending until a verified confirmation.
-      const payment = await RPG.createPayment(pool, c, { orderId: o.id, method, amountMinor: b.amountMinor, idempotencyKey: key, status: method === 'cash' ? 'captured' : 'pending' });
-      if (payment.status === 'captured') await postSale(pool, payment, c.user.id);
-      send(res, 201, payment);
-      return true;
+      const { amountMinor } = b;
+      if (!key || !method || !isPosInt(amountMinor)) { send(res, 400, { error: 'invalid_input' }); return true; }
+      const r = await withTenant(pool, c.tenantId, async (tx): Promise<{ payment: RPG.PaymentRow; created: boolean } | Failure> => {
+        const o = await RPG.lockOrder(tx, c.tenantId, id);
+        if (!o) return fail(404, 'not_found');
+        const dup = await RPG.findPaymentByIdempotencyKey(tx, c.tenantId, key);
+        if (dup) return dup.orderId === o.id ? { payment: dup, created: false } : fail(409, 'conflict');
+        if (o.status === 'cancelled') return fail(409, 'order_cancelled');
+        if (o.paidMinor + o.pendingMinor + amountMinor > o.totalMinor) return fail(409, 'exceeds_outstanding');
+        // Only cash is captured at once; anything else stays pending until a verified confirmation.
+        const payment = await RPG.createPayment(tx, c, { orderId: o.id, outletId: o.outletId, method, amountMinor, idempotencyKey: key, status: method === 'cash' ? 'captured' : 'pending' });
+        if (payment.status === 'captured') await postSale(tx, payment, c.user.id);
+        return { payment, created: true };
+      });
+      if ('error' in r) return reply(res, 200, r);
+      return reply(res, r.created ? 201 : 200, r.payment);
+    }
+
+    if (sub === 'refunds' && req.method === 'POST') {
+      const c = await authorize(req, MODULE, 'pos.payment.refund');
+      if ('error' in c) return deny(c);
+      const b = await readJson(req);
+      const key = str(b.idempotencyKey), reason = str(b.reason), paymentId = str(b.paymentId);
+      const { amountMinor } = b;
+      if (!key || !reason || !paymentId || !isPosInt(amountMinor)) { send(res, 400, { error: 'invalid_input' }); return true; }
+      const r = await withTenant(pool, c.tenantId, async (tx): Promise<RPG.OrderRow | Failure> => {
+        const o = await RPG.lockOrder(tx, c.tenantId, id);
+        const payment = o?.payments.find(p => p.id === paymentId);
+        if (!o || !payment) return fail(404, 'not_found');
+        const usedFor = await RPG.refundPaymentId(tx, c.tenantId, key);
+        if (usedFor) return usedFor === paymentId ? o : fail(409, 'conflict');
+        if (payment.status !== 'captured') return fail(409, 'payment_not_captured');
+        if (amountMinor > payment.amountMinor - payment.refundedMinor) return fail(409, 'exceeds_refundable');
+        const refundId = await RPG.createRefund(tx, c, { orderId: o.id, outletId: o.outletId, paymentId, amountMinor, reason, idempotencyKey: key });
+        await autoPost(tx, c.tenantId, `Refund on order #${o.number}: ${reason}`, 'refund', `refund:${refundId}`, c.user.id, [['4100', 'dr', amountMinor], [cashOrClearing(payment.method), 'cr', amountMinor]]);
+        return (await RPG.getOrder(tx, c.tenantId, o.id))!;
+      });
+      return reply(res, 201, r);
     }
   }
 
@@ -162,13 +252,56 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
   if (verify && req.method === 'POST') {
     const c = await authorize(req, MODULE, 'pos.payment.verify');
     if ('error' in c) return deny(c);
-    const existing = await RPG.getPayment(pool, c.tenantId, verify[1]);
-    if (!existing) { send(res, 404, { error: 'not_found' }); return true; }
-    const wasPending = existing.status === 'pending';
-    const p = (await RPG.verifyPayment(pool, c, verify[1]))!; // stand-in for a verified gateway callback (Gap G3)
-    if (wasPending) await postSale(pool, p, c.user.id);
-    send(res, 200, p);
+    const r = await withTenant(pool, c.tenantId, async (tx): Promise<RPG.PaymentRow | Failure> => {
+      const before = await RPG.getPayment(tx, c.tenantId, verify[1]);
+      if (!before) return fail(404, 'not_found');
+      await RPG.lockOrder(tx, c.tenantId, before.orderId);
+      const captured = await RPG.capturePayment(tx, c, before.id); // stand-in for a verified gateway callback (Gap G3)
+      const payment = (await RPG.getPayment(tx, c.tenantId, before.id))!;
+      if (payment.status === 'voided') return fail(409, 'payment_voided');
+      if (captured) await postSale(tx, payment, c.user.id);
+      return payment;
+    });
+    return reply(res, 200, r);
+  }
+
+  // ---------- Cashier shifts ----------
+  if (route === 'GET /shifts') {
+    const c = await authorize(req, MODULE, 'pos.shift.view');
+    if ('error' in c) return deny(c);
+    send(res, 200, await RPG.listShifts(pool, c.tenantId));
     return true;
+  }
+
+  if (route === 'POST /shifts') {
+    const c = await authorize(req, MODULE, 'pos.shift.manage');
+    if ('error' in c) return deny(c);
+    const b = await readJson(req);
+    if (!isMinor(b.openingFloatMinor)) { send(res, 400, { error: 'invalid_input' }); return true; }
+    const outlet = await F.getOutlet(pool, c.tenantId, String(b.outletId));
+    if (!outlet) { send(res, 400, { error: 'invalid_outlet' }); return true; }
+    const r = await RPG.openShift(pool, c, outlet.id, b.openingFloatMinor);
+    send(res, 'error' in r ? 409 : 201, r);
+    return true;
+  }
+
+  const closing = pathname.match(/^\/shifts\/([\w-]+)\/close$/);
+  if (closing && req.method === 'POST') {
+    const c = await authorize(req, MODULE, 'pos.shift.manage');
+    if ('error' in c) return deny(c);
+    const b = await readJson(req);
+    const { countedMinor } = b;
+    const note = str(b.note) ?? null;
+    if (!isMinor(countedMinor)) { send(res, 400, { error: 'invalid_input' }); return true; }
+    const r = await withTenant(pool, c.tenantId, async (tx): Promise<RPG.ShiftRow | Failure> => {
+      const shift = await RPG.closeShift(tx, c, closing[1], countedMinor, note);
+      if ('error' in shift) return fail(shift.error === 'not_found' ? 404 : 409, shift.error);
+      const variance = shift.varianceMinor!;
+      const [dr, cr] = variance < 0 ? ['5200', '1000'] : ['1000', '5200'];
+      await autoPost(tx, c.tenantId, 'Cash drawer over/short', 'cash_shift', `shift:${shift.id}`, c.user.id, [[dr, 'dr', Math.abs(variance)], [cr, 'cr', Math.abs(variance)]]);
+      return shift;
+    });
+    return reply(res, 200, r);
   }
 
   // ---------- Kitchen display ----------
@@ -184,24 +317,24 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
   if (tk && req.method === 'POST') {
     const c = await authorize(req, MODULE, 'kds.ticket.update');
     if ('error' in c) return deny(c);
-    const t = await RPG.getTicket(pool, c.tenantId, tk[1]);
     const next = str((await readJson(req)).status);
-    if (!t) { send(res, 404, { error: 'not_found' }); return true; }
-    const ok = (t.status === 'new' && next === 'preparing') || (t.status === 'preparing' && next === 'ready');
-    if (!ok) { send(res, 409, { error: 'invalid_transition' }); return true; }
-    if (t.orderStatus === 'cancelled') { send(res, 409, { error: 'order_cancelled' }); return true; }
+    const r = await withTenant(pool, c.tenantId, async (tx): Promise<{ ticket: RPG.TicketRow; orderStatus: string } | Failure> => {
+      const found = await RPG.getTicket(tx, c.tenantId, tk[1]);
+      if (!found) return fail(404, 'not_found');
+      const order = (await RPG.lockOrder(tx, c.tenantId, found.orderId))!;
+      const t = (await RPG.getTicket(tx, c.tenantId, tk[1]))!; // re-read now that the order is ours
+      if (!((t.status === 'new' && next === 'preparing') || (t.status === 'preparing' && next === 'ready'))) return fail(409, 'invalid_transition');
+      if (order.status === 'cancelled') return fail(409, 'order_cancelled');
 
-    await RPG.updateTicketStatus(pool, c.tenantId, t.id, next!);
-    const siblings = await RPG.ticketsForOrder(pool, c.tenantId, t.orderId);
-    let orderStatus = t.orderStatus;
-    const advance = async (to: string) => { orderStatus = to; await RPG.appendOrderStatus(pool, c.tenantId, t.orderId, to, c.user.id); };
-    if (orderStatus === 'new' && next === 'preparing') { await advance('preparing'); await consumeOrder(pool, c.tenantId, t.orderId, c.user.id); }
-    if (orderStatus === 'preparing' && siblings.every(x => x.status === 'ready')) await advance('ready');
-    await F.logEvent(pool, c.tenantId, { userId: c.user.id, action: `ticket.${next}`, entity: 'ticket', entityId: t.id });
-
-    const { orderStatus: _drop, ...ticketView } = { ...t, status: next! };
-    send(res, 200, { ticket: ticketView, orderStatus });
-    return true;
+      await RPG.updateTicketStatus(tx, c.tenantId, t.id, next);
+      let orderStatus = order.status;
+      const advance = async (to: string) => { orderStatus = to; await RPG.appendOrderStatus(tx, c.tenantId, t.orderId, to, c.user.id); };
+      if (orderStatus === 'new' && next === 'preparing') { await advance('preparing'); await consumeOrder(tx, c.tenantId, t.orderId, c.user.id); }
+      if (orderStatus === 'preparing' && await RPG.allTicketsReady(tx, c.tenantId, t.orderId)) await advance('ready');
+      await F.logEvent(tx, c.tenantId, { userId: c.user.id, action: `ticket.${next}`, entity: 'ticket', entityId: t.id });
+      return { ticket: { ...t, status: next }, orderStatus };
+    });
+    return reply(res, 200, r);
   }
 
   return false;

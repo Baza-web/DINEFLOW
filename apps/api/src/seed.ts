@@ -6,7 +6,7 @@ import * as RPG from './restaurant-pg.ts';
 // Three tiers spanning a single roadside stall up to a multi-million-dollar franchise group.
 // Pricing itself is still an Owner decision and lives outside this code (plans/modules/limits
 // are data, never hardcoded prices) - see docs/ARCHITECTURE.md for the reasoning.
-const DEFAULT_PLANS = [
+const DEFAULT_PLANS: { code: string; name: string; modules: string[]; limits: Record<string, number> }[] = [
   // "Street": a single-outlet vendor (a roadside chai stall, a small cafe) - full tenant,
   // just the sales/ordering core. No inventory/procurement/finance modules: this tier isn't
   // doing formal costing or accounting, and forcing that complexity on them would be the
@@ -63,8 +63,8 @@ export async function seedDemo(pool: pg.Pool, admin: F.PgUser, ownerPassword: st
   if ('error' in brand) { console.error(`Demo seed failed: ${brand.error}`); return; }
   await F.createOutlet(pool, ctx, { name: 'Colombo', brandId: brand.id });
 
-  const items: [string, number, string][] = [['Grilled Chicken Burger', 185000, 'grill'], ['Seafood Fried Rice', 220000, 'kitchen'], ['Masala Tea', 45000, 'bar'], ['Iced Coffee', 70000, 'bar']];
-  for (const [name, priceMinor, station] of items) {
-    await RPG.createMenuItem(pool, ctx, { name, priceMinor, station });
+  const items: [string, string, number, string][] = [['Grilled Chicken Burger', 'Mains', 185000, 'grill'], ['Seafood Fried Rice', 'Mains', 220000, 'kitchen'], ['Masala Tea', 'Drinks', 45000, 'bar'], ['Iced Coffee', 'Drinks', 70000, 'bar']];
+  for (const [name, category, priceMinor, station] of items) {
+    await RPG.createMenuItem(pool, ctx, { name, category, priceMinor, station });
   }
 }

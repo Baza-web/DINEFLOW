@@ -15,7 +15,7 @@
 // up-to-date value - the same atomicity discipline as last milestone's tryClaimConsumption,
 // applied here to stock balances instead of order.consumed.
 import type pg from 'pg';
-import { withTenant } from './db.ts';
+import { withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 
 export interface IngredientRow { id: string; tenantId: string; name: string; unit: 'g' | 'ml' | 'each'; reorderLevel: number }
@@ -42,12 +42,12 @@ const toMovement = (r: {
 const MOVEMENT_COLS = `id, tenant_id, outlet_id, ingredient_id, type, reason, qty, value_minor, ref, by, floor(extract(epoch FROM at) * 1000) AS at, idempotency_key`;
 
 // ---------- Ingredients ----------
-export async function listIngredients(pool: pg.Pool, tenantId: string): Promise<IngredientRow[]> {
+export async function listIngredients(pool: Db, tenantId: string): Promise<IngredientRow[]> {
   return withTenant(pool, tenantId, async client =>
     (await client.query('SELECT id, tenant_id, name, unit, reorder_level FROM ingredients ORDER BY name')).rows.map(toIngredient));
 }
 
-export async function createIngredient(pool: pg.Pool, ctx: { user: F.PgUser; tenantId: string }, input: { name: string; unit: 'g' | 'ml' | 'each'; reorderLevel: number }): Promise<IngredientRow> {
+export async function createIngredient(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { name: string; unit: 'g' | 'ml' | 'each'; reorderLevel: number }): Promise<IngredientRow> {
   return withTenant(pool, ctx.tenantId, async client => {
     const r = await client.query(
       'INSERT INTO ingredients (tenant_id, name, unit, reorder_level) VALUES ($1,$2,$3,$4) RETURNING id, tenant_id, name, unit, reorder_level',
@@ -58,7 +58,7 @@ export async function createIngredient(pool: pg.Pool, ctx: { user: F.PgUser; ten
   });
 }
 
-export async function getIngredient(pool: pg.Pool, tenantId: string, id: string): Promise<IngredientRow | undefined> {
+export async function getIngredient(pool: Db, tenantId: string, id: string): Promise<IngredientRow | undefined> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query('SELECT id, tenant_id, name, unit, reorder_level FROM ingredients WHERE id = $1', [id]);
     return r.rows[0] && toIngredient(r.rows[0]);
@@ -66,7 +66,7 @@ export async function getIngredient(pool: pg.Pool, tenantId: string, id: string)
 }
 
 // ---------- Stock ----------
-export async function listStock(pool: pg.Pool, tenantId: string, outletId: string | null): Promise<StockRow[]> {
+export async function listStock(pool: Db, tenantId: string, outletId: string | null): Promise<StockRow[]> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(
       `SELECT b.outlet_id AS "outletId", b.ingredient_id AS "ingredientId", i.name, i.unit, b.qty, b.value_minor AS "valueMinor",
@@ -75,9 +75,9 @@ export async function listStock(pool: pg.Pool, tenantId: string, outletId: strin
        WHERE ($1::uuid IS NULL OR b.outlet_id = $1) ORDER BY i.name`,
       [outletId],
     );
-    return r.rows.map((row: { qty: string; valueMinor: string; lastUnitCostMinor: string; reorderLevel: string }) => ({
-      ...row, qty: Number(row.qty), valueMinor: Number(row.valueMinor), lastUnitCostMinor: Number(row.lastUnitCostMinor),
-      low: Number(row.qty) <= Number(row.reorderLevel), negative: Number(row.qty) < 0,
+    return r.rows.map(({ reorderLevel, ...row }) => ({
+      outletId: row.outletId, ingredientId: row.ingredientId, name: row.name, unit: row.unit, qty: Number(row.qty), valueMinor: Number(row.valueMinor), lastUnitCostMinor: Number(row.lastUnitCostMinor),
+      low: Number(row.qty) <= Number(reorderLevel), negative: Number(row.qty) < 0,
     }));
   });
 }
@@ -116,35 +116,34 @@ async function insertMovement(
   return toMovement(r.rows[0]);
 }
 
-export async function findMovementByIdempotencyKey(pool: pg.Pool, tenantId: string, key: string): Promise<MovementRow | undefined> {
+export async function findMovementByIdempotencyKey(pool: Db, tenantId: string, key: string): Promise<MovementRow | undefined> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(`SELECT ${MOVEMENT_COLS} FROM movements WHERE idempotency_key = $1`, [key]);
     return r.rows[0] && toMovement(r.rows[0]);
   });
 }
 
-export async function listMovements(pool: pg.Pool, tenantId: string): Promise<MovementRow[]> {
+// The most recent `limit` movements, oldest first.
+export async function listMovements(pool: Db, tenantId: string, limit: number): Promise<MovementRow[]> {
   return withTenant(pool, tenantId, async client =>
-    (await client.query(`SELECT ${MOVEMENT_COLS} FROM movements ORDER BY at, id`)).rows.map(toMovement));
+    (await client.query(`SELECT * FROM (SELECT ${MOVEMENT_COLS} FROM movements ORDER BY at DESC, id DESC LIMIT $1) recent ORDER BY at, id`, [limit])).rows.map(toMovement));
 }
 
-// Receipt math depends only on the new movement's own qty/cost, never on the balance's
-// prior state, so this is a single atomic upsert - no row lock needed.
+// Stock sold before it was received leaves the balance negative. A receipt first fills that gap,
+// at the cost those sales were already charged, so only what is really on the shelf keeps value.
 export async function postReceipt(
-  pool: pg.Pool,
+  pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   input: { outletId: string; ingredientId: string; qty: number; totalCostMinor: number; ref?: string; idempotencyKey: string },
 ): Promise<MovementRow> {
   return withTenant(pool, ctx.tenantId, async client => {
-    const lastUnitCostMinor = Math.round(input.totalCostMinor / input.qty);
+    const bal = await lockBalance(client, input.outletId, input.ingredientId);
+    const qty = bal.qty + input.qty;
+    const alreadyCharged = bal.qty < 0 ? Math.min(input.totalCostMinor, -bal.qty * bal.lastUnitCostMinor) : 0;
+    const value = qty > 0 ? bal.valueMinor + input.totalCostMinor - alreadyCharged : 0;
     await client.query(
-      `INSERT INTO stock_balances (tenant_id, outlet_id, ingredient_id, qty, value_minor, last_unit_cost_minor)
-       VALUES (current_setting('app.tenant_id')::uuid, $1, $2, $3, $4, $5)
-       ON CONFLICT (outlet_id, ingredient_id) DO UPDATE SET
-         qty = stock_balances.qty + EXCLUDED.qty,
-         value_minor = stock_balances.value_minor + EXCLUDED.value_minor,
-         last_unit_cost_minor = EXCLUDED.last_unit_cost_minor`,
-      [input.outletId, input.ingredientId, input.qty, input.totalCostMinor, lastUnitCostMinor],
+      'UPDATE stock_balances SET qty = $1, value_minor = $2, last_unit_cost_minor = $3 WHERE outlet_id = $4 AND ingredient_id = $5',
+      [qty, value, Math.round(input.totalCostMinor / input.qty), input.outletId, input.ingredientId],
     );
     const m = await insertMovement(client, ctx.tenantId, {
       outletId: input.outletId, ingredientId: input.ingredientId, type: 'receipt',
@@ -156,7 +155,7 @@ export async function postReceipt(
 }
 
 export async function postAdjustment(
-  pool: pg.Pool,
+  pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   input: { outletId: string; ingredientId: string; qtyDelta: number; reason: string; idempotencyKey: string },
 ): Promise<MovementRow> {
@@ -176,7 +175,7 @@ export async function postAdjustment(
 }
 
 export async function postStockCount(
-  pool: pg.Pool,
+  pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   input: { outletId: string; ingredientId: string; countedQty: number; idempotencyKey: string },
 ): Promise<{ varianceQty: number; varianceValueMinor: number; movement?: MovementRow }> {
@@ -197,7 +196,7 @@ export async function postStockCount(
 }
 
 export async function postTransfer(
-  pool: pg.Pool,
+  pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   input: { fromOutletId: string; toOutletId: string; ingredientId: string; qty: number; idempotencyKeyOut: string; idempotencyKeyIn: string },
 ): Promise<MovementRow | { error: 'insufficient_stock' }> {
@@ -244,12 +243,9 @@ export async function postTransfer(
   });
 }
 
-// Deducts one recipe line's worth of stock for a kitchen-started order and returns its
-// cost, so the caller (inventory.ts's consumeOrder) can sum the order's total cost. Must be
-// called once per (outlet, ingredient, qty) - the caller (tryClaimConsumption, from last
-// milestone) already guarantees this runs at most once per order.
+// Deducts one ingredient's worth of stock for a kitchen-started order and returns its cost.
 export async function consumeIngredient(
-  pool: pg.Pool,
+  pool: Db,
   tenantId: string,
   input: { outletId: string; ingredientId: string; use: number; orderId: string; by: string },
 ): Promise<number> {
@@ -273,17 +269,18 @@ export async function consumeIngredient(
 // already have verified the menu item belongs to this tenant (RPG.menuItemExists) before
 // reaching these functions. Still wrapped in withTenant for interface consistency with
 // every other function in this file, even though RLS has no policy to apply here.
-export async function latestRecipe(pool: pg.Pool, tenantId: string, menuItemId: string): Promise<RecipeRow | undefined> {
+// Current recipe lines for several menu items at once; items without a recipe are absent.
+export async function latestRecipes(pool: Db, tenantId: string, menuItemIds: string[]): Promise<Map<string, { ingredientId: string; qty: number }[]>> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(
-      'SELECT version, lines, floor(extract(epoch FROM at) * 1000) AS at FROM recipes WHERE menu_item_id = $1 ORDER BY version DESC LIMIT 1',
-      [menuItemId],
+      'SELECT DISTINCT ON (menu_item_id) menu_item_id, lines FROM recipes WHERE menu_item_id = ANY($1) ORDER BY menu_item_id, version DESC',
+      [menuItemIds],
     );
-    return r.rows[0] && { itemId: menuItemId, version: r.rows[0].version, lines: r.rows[0].lines, at: Number(r.rows[0].at) };
+    return new Map(r.rows.map(row => [row.menu_item_id, row.lines]));
   });
 }
 
-export async function listRecipeVersions(pool: pg.Pool, tenantId: string, menuItemId: string): Promise<RecipeRow[]> {
+export async function listRecipeVersions(pool: Db, tenantId: string, menuItemId: string): Promise<RecipeRow[]> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(
       'SELECT version, lines, floor(extract(epoch FROM at) * 1000) AS at FROM recipes WHERE menu_item_id = $1 ORDER BY version',
@@ -293,7 +290,7 @@ export async function listRecipeVersions(pool: pg.Pool, tenantId: string, menuIt
   });
 }
 
-export async function createRecipeVersion(pool: pg.Pool, ctx: { user: F.PgUser; tenantId: string }, menuItemId: string, lines: { ingredientId: string; qty: number }[]): Promise<RecipeRow> {
+export async function createRecipeVersion(pool: Db, ctx: { user: F.PgUser; tenantId: string }, menuItemId: string, lines: { ingredientId: string; qty: number }[]): Promise<RecipeRow> {
   return withTenant(pool, ctx.tenantId, async client => {
     const cur = await client.query('SELECT COALESCE(max(version), 0) AS v FROM recipes WHERE menu_item_id = $1', [menuItemId]);
     const version = Number(cur.rows[0].v) + 1;
@@ -304,9 +301,4 @@ export async function createRecipeVersion(pool: pg.Pool, ctx: { user: F.PgUser; 
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'recipe.set', entity: 'menu_item', entityId: menuItemId });
     return { itemId: menuItemId, version: r.rows[0].version, lines: r.rows[0].lines, at: Number(r.rows[0].at) };
   });
-}
-
-// For inventory.ts's food-cost report: whether this item currently has any recipe at all.
-export async function hasRecipe(pool: pg.Pool, tenantId: string, menuItemId: string): Promise<boolean> {
-  return (await latestRecipe(pool, tenantId, menuItemId)) !== undefined;
 }

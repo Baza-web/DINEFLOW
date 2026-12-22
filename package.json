@@ -3,12 +3,22 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.18" },
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
+    "start": "node apps/api/src/server.ts",
+    "migrate": "node scripts/migrate.mjs",
     "test": "node scripts/test-with-db.mjs",
-    "test:nodb": "node --test apps/api/test/*.test.ts"
+    "test:nodb": "node --test apps/api/test/*.test.ts",
+    "typecheck": "tsc -p ."
   },
   "dependencies": {
     "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "typescript": "^5.9.3"
   }
 }

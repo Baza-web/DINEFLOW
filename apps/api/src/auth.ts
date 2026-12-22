@@ -15,6 +15,8 @@ export function verifyPassword(password: string, stored: string): boolean {
 export interface Claims {
   sub: string;
   tid: string | null;
+  // When the person actually signed in (milliseconds). Carried unchanged through refreshes.
+  sat: number;
   exp: number;
 }
 

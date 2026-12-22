@@ -26,7 +26,7 @@ export interface AgreementRow {
   royaltyModel: RoyaltyModel; basis: 'gross_sales'; flatRateBp: number | null; minimumGuaranteedMinor: number | null;
   createdBy: string; createdAt: number; tiers: TierRow[];
 }
-export interface AgreementWithRole extends AgreementRow { role: 'franchisor' | 'franchisee' }
+export interface AgreementWithRole extends AgreementRow { role: 'franchisor' | 'franchisee'; counterpartName: string }
 export interface RoyaltyStatementRow {
   id: string; agreementId: string; periodStart: string; periodEnd: string; grossSalesMinor: number;
   computedRoyaltyMinor: number; royaltyDueMinor: number; status: 'computed' | 'invoiced' | 'paid';
@@ -143,18 +143,24 @@ async function tiersFor(client: pg.PoolClient, agreementId: string): Promise<Tie
 // restricts the rows returned to ones this tenant is a party to; the WHERE clause mirrors that
 // explicitly rather than relying on RLS alone, same defense-in-depth style as other modules.
 export async function listAgreementsForTenant(pool: pg.Pool, tenantId: string): Promise<AgreementWithRole[]> {
-  return withTenant(pool, tenantId, async client => {
+  const agreements = await withTenant(pool, tenantId, async client => {
     const r = await client.query(
       `SELECT * FROM franchise_agreements WHERE franchisor_tenant_id = $1 OR franchisee_tenant_id = $1 ORDER BY created_at`,
       [tenantId],
     );
-    const out: AgreementWithRole[] = [];
+    const out: Omit<AgreementWithRole, 'counterpartName'>[] = [];
     for (const row of r.rows) {
       const tiers = row.royalty_model === 'tiered' ? await tiersFor(client, row.id) : [];
       out.push({ ...toAgreement(row, tiers), role: row.franchisor_tenant_id === tenantId ? 'franchisor' : 'franchisee' });
     }
     return out;
   });
+  // The other party's name (and nothing else about it) needs platform scope to read. Only ids
+  // from the agreements RLS just showed this tenant are looked up.
+  const counterpart = (a: { role: string; franchisorTenantId: string; franchiseeTenantId: string }) => (a.role === 'franchisor' ? a.franchiseeTenantId : a.franchisorTenantId);
+  const names = await withPlatform(pool, async client =>
+    new Map((await client.query('SELECT id, name FROM tenants WHERE id = ANY($1)', [agreements.map(counterpart)])).rows.map(r => [r.id as string, r.name as string])));
+  return agreements.map(a => ({ ...a, counterpartName: names.get(counterpart(a)) ?? '' }));
 }
 
 // The one deliberate cross-tenant read in this codebase - see this module's header comment.
@@ -162,16 +168,20 @@ export async function listAgreementsForTenant(pool: pg.Pool, tenantId: string): 
 // account 4000 "Food & beverage sales" (see finance.ts's postSale/autoPost), not a fresh
 // re-derivation from orders.total_minor. That account is only ever credited when a payment is
 // actually captured (restaurant.ts's postSale), so this figure already reflects real, settled
-// sales for the period, exactly as finance's own trial balance would show it.
+// sales for the period, exactly as finance's own trial balance would show it. Customer refunds
+// are taken off, but only those made against a real order: a manual journal entry or a reversal
+// must not let a franchisee talk its own royalty down.
 async function grossSalesFor(pool: pg.Pool, franchiseeTenantId: string, periodStart: string, periodEnd: string): Promise<number> {
   return withTenant(pool, franchiseeTenantId, async client => {
     const r = await client.query(
-      `SELECT COALESCE(SUM(jl.credit_minor), 0) AS total
+      `SELECT GREATEST(0, COALESCE(SUM(CASE WHEN a.code = '4000' THEN jl.credit_minor ELSE -jl.debit_minor END), 0)) AS total
        FROM journal_lines jl
        JOIN journal_entries je ON je.id = jl.journal_entry_id
        JOIN accounts a ON a.id = jl.account_id
-       WHERE a.code = '4000' AND je.at >= $1::date AND je.at < ($2::date + interval '1 day')`,
-      [periodStart, periodEnd],
+       WHERE (a.code = '4000' OR (a.code = '4100' AND je.source = 'refund'))
+         AND je.at >= ($1::date)::timestamp AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3)
+         AND je.at < ($2::date + 1)::timestamp AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3)`,
+      [periodStart, periodEnd, franchiseeTenantId],
     );
     return Number(r.rows[0].total);
   });
@@ -252,6 +262,6 @@ export async function listStatementsForTenant(pool: pg.Pool, tenantId: string): 
        ORDER BY rs.computed_at`,
       [tenantId],
     );
-    return r.rows.map((row: { franchisor_tenant_id: string }) => ({ ...toStatement(row), role: row.franchisor_tenant_id === tenantId ? 'franchisor' as const : 'franchisee' as const }));
+    return r.rows.map(row => ({ ...toStatement(row), role: row.franchisor_tenant_id === tenantId ? 'franchisor' as const : 'franchisee' as const }));
   });
 }

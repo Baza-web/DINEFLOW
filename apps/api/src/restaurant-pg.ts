@@ -4,43 +4,49 @@
 // rules) - see restaurant.ts for the route handlers and business-transition logic that
 // call into this module, and docs/ARCHITECTURE.md for what's wired up.
 import type pg from 'pg';
-import { withTenant } from './db.ts';
+import { withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 
-export interface MenuItemRow { id: string; tenantId: string; name: string; station: string; available: boolean; priceMinor: number; prices: { priceMinor: number; at: number }[] }
+export interface MenuItemRow { id: string; tenantId: string; name: string; category: string; station: string; available: boolean; priceMinor: number; prices: { priceMinor: number; at: number }[] }
 export interface OrderLineRow { itemId: string; name: string; unitPriceMinor: number; qty: number; station: string }
 export interface OrderRow {
   id: string; tenantId: string; number: number; outletId: string; type: string; idempotencyKey: string;
-  lines: OrderLineRow[]; totalMinor: number; status: string; consumed: boolean; costMinor: number | null;
+  tableLabel: string | null; note: string | null; createdAt: number;
+  lines: OrderLineRow[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; totalMinor: number;
+  status: string; consumed: boolean; costMinor: number | null;
   history: { status: string; by: string; at: number }[];
+  payments: OrderPayment[];
+  // Money held for this order: captured payments less refunds. pendingMinor is not yet confirmed.
+  paidMinor: number; pendingMinor: number;
 }
-export interface TicketRow { id: string; tenantId: string; orderId: string; station: string; status: string; lines: OrderLineRow[] }
-export interface PaymentRow { id: string; tenantId: string; orderId: string; method: string; amountMinor: number; status: 'pending' | 'captured'; idempotencyKey: string }
+export interface OrderPayment { id: string; method: string; amountMinor: number; refundedMinor: number; status: 'pending' | 'captured' | 'voided'; createdAt: number }
+export interface TicketRow { id: string; tenantId: string; orderId: string; station: string; status: string; lines: OrderLineRow[]; orderNumber: number; orderType: string; tableLabel: string | null; note: string | null; createdAt: number }
+export interface PaymentRow { id: string; tenantId: string; orderId: string; method: string; amountMinor: number; status: 'pending' | 'captured' | 'voided'; idempotencyKey: string }
 
 const toLine = (r: { item_id: string; name: string; unit_price_minor: string; qty: number; station: string }): OrderLineRow =>
   ({ itemId: r.item_id, name: r.name, unitPriceMinor: Number(r.unit_price_minor), qty: r.qty, station: r.station });
 
 // ---------- Menu ----------
-export async function listMenuItems(pool: pg.Pool, tenantId: string): Promise<MenuItemRow[]> {
+export async function listMenuItems(pool: Db, tenantId: string): Promise<MenuItemRow[]> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(
-      `SELECT m.id, m.tenant_id AS "tenantId", m.name, m.station, m.available,
+      `SELECT m.id, m.tenant_id AS "tenantId", m.name, m.category, m.station, m.available,
               COALESCE(
                 json_agg(json_build_object('priceMinor', p.price_minor, 'at', floor(extract(epoch FROM p.at) * 1000)) ORDER BY p.at, p.id)
                 FILTER (WHERE p.id IS NOT NULL), '[]'
               ) AS prices
        FROM menu_items m LEFT JOIN menu_item_prices p ON p.menu_item_id = m.id
-       GROUP BY m.id ORDER BY m.name`,
+       GROUP BY m.id ORDER BY m.category, m.name`,
     );
-    return r.rows.map((row: { prices: { priceMinor: number; at: number }[] }) => ({ ...row, priceMinor: row.prices.at(-1)!.priceMinor }));
+    return r.rows.map(row => ({ ...row, priceMinor: row.prices.at(-1)!.priceMinor }));
   });
 }
 
-export async function createMenuItem(pool: pg.Pool, ctx: { user: F.PgUser; tenantId: string }, input: { name: string; station: string; priceMinor: number }): Promise<MenuItemRow> {
+export async function createMenuItem(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { name: string; category?: string; station: string; priceMinor: number }): Promise<MenuItemRow> {
   return withTenant(pool, ctx.tenantId, async client => {
     const m = await client.query(
-      'INSERT INTO menu_items (tenant_id, name, station) VALUES ($1,$2,$3) RETURNING id, tenant_id AS "tenantId", name, station, available',
-      [ctx.tenantId, input.name, input.station],
+      'INSERT INTO menu_items (tenant_id, name, station, category) VALUES ($1,$2,$3,$4) RETURNING id, tenant_id AS "tenantId", name, category, station, available',
+      [ctx.tenantId, input.name, input.station, input.category ?? 'General'],
     );
     const p = await client.query('INSERT INTO menu_item_prices (menu_item_id, price_minor) VALUES ($1,$2) RETURNING price_minor, floor(extract(epoch FROM at) * 1000) AS at', [m.rows[0].id, input.priceMinor]);
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'menu.item.create', entity: 'menu_item', entityId: m.rows[0].id });
@@ -49,15 +55,28 @@ export async function createMenuItem(pool: pg.Pool, ctx: { user: F.PgUser; tenan
   });
 }
 
-export async function setMenuItemPrice(pool: pg.Pool, ctx: { user: F.PgUser; tenantId: string }, itemId: string, priceMinor: number): Promise<MenuItemRow | undefined> {
+export async function setMenuItemPrice(pool: Db, ctx: { user: F.PgUser; tenantId: string }, itemId: string, priceMinor: number): Promise<MenuItemRow | undefined> {
   return withTenant(pool, ctx.tenantId, async client => {
-    const m = await client.query('SELECT id, tenant_id AS "tenantId", name, station, available FROM menu_items WHERE id = $1', [itemId]);
+    const m = await client.query('SELECT id, tenant_id AS "tenantId", name, category, station, available FROM menu_items WHERE id = $1', [itemId]);
     if (!m.rows[0]) return undefined;
     await client.query('INSERT INTO menu_item_prices (menu_item_id, price_minor) VALUES ($1,$2)', [itemId, priceMinor]); // history kept; existing orders keep their snapshot
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'menu.item.price', entity: 'menu_item', entityId: itemId });
     const p = await client.query('SELECT price_minor, floor(extract(epoch FROM at) * 1000) AS at FROM menu_item_prices WHERE menu_item_id = $1 ORDER BY at, id', [itemId]);
     const prices = p.rows.map((row: { price_minor: string; at: string }) => ({ priceMinor: Number(row.price_minor), at: Number(row.at) }));
     return { ...m.rows[0], prices, priceMinor: prices.at(-1)!.priceMinor };
+  });
+}
+
+export async function updateMenuItem(pool: Db, ctx: { user: F.PgUser; tenantId: string }, itemId: string, patch: { name?: string; category?: string; station?: string; available?: boolean }): Promise<boolean> {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const r = await client.query(
+      `UPDATE menu_items SET name = COALESCE($2, name), category = COALESCE($3, category), station = COALESCE($4, station), available = COALESCE($5, available)
+       WHERE id = $1`,
+      [itemId, patch.name ?? null, patch.category ?? null, patch.station ?? null, patch.available ?? null],
+    );
+    if (!r.rowCount) return false;
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'menu.item.update', entity: 'menu_item', entityId: itemId });
+    return true;
   });
 }
 
@@ -73,62 +92,77 @@ async function currentMenuItem(client: pg.PoolClient, id: string): Promise<{ id:
 }
 
 // Existence check only (ignores availability/price) - used by inventory.ts's recipe routes.
-export async function menuItemExists(pool: pg.Pool, tenantId: string, id: string): Promise<boolean> {
+export async function menuItemExists(pool: Db, tenantId: string, id: string): Promise<boolean> {
   return withTenant(pool, tenantId, async client => (await client.query('SELECT 1 FROM menu_items WHERE id = $1', [id])).rows.length > 0);
 }
 
 // ---------- Orders ----------
-function buildOrderView(row: { id: string; tenant_id: string; number: string; outlet_id: string; type: string; idempotency_key: string; total_minor: string; status: string; consumed: boolean; cost_minor: string | null }, lines: OrderLineRow[], history: { status: string; by: string; at: number }[], paidMinor: number): OrderRow & { paidMinor: number } {
-  return {
-    id: row.id, tenantId: row.tenant_id, number: Number(row.number), outletId: row.outlet_id, type: row.type,
-    idempotencyKey: row.idempotency_key, totalMinor: Number(row.total_minor), status: row.status, consumed: row.consumed,
-    costMinor: row.cost_minor === null ? null : Number(row.cost_minor), lines, history, paidMinor,
-  };
+const ms = (d: Date) => d.getTime();
+
+// Builds full order views with a fixed number of queries however many orders are passed.
+async function viewsOf(client: pg.PoolClient, orders: any[]): Promise<OrderRow[]> {
+  const ids = [orders.map(o => o.id)];
+  const lines = Map.groupBy((await client.query('SELECT order_id, item_id, name, unit_price_minor, qty, station FROM order_lines WHERE order_id = ANY($1) ORDER BY id', ids)).rows, r => r.order_id as string);
+  const history = Map.groupBy((await client.query('SELECT order_id, status, by, at FROM order_status_history WHERE order_id = ANY($1) ORDER BY id', ids)).rows, r => r.order_id as string);
+  const payments = Map.groupBy((await client.query(
+    `SELECT p.order_id, p.id, p.method, p.amount_minor, p.status, p.created_at,
+            COALESCE((SELECT SUM(r.amount_minor) FROM refunds r WHERE r.payment_id = p.id), 0) AS refunded_minor
+     FROM payments p WHERE p.order_id = ANY($1) ORDER BY p.created_at, p.id`, ids)).rows, r => r.order_id as string);
+  return orders.map(o => {
+    const own: OrderPayment[] = (payments.get(o.id) ?? []).map(p => ({
+      id: p.id, method: p.method, amountMinor: Number(p.amount_minor), refundedMinor: Number(p.refunded_minor), status: p.status, createdAt: ms(p.created_at),
+    }));
+    const total = (status: string) => own.reduce((s, p) => (p.status === status ? s + p.amountMinor - p.refundedMinor : s), 0);
+    return {
+      id: o.id, tenantId: o.tenant_id, number: Number(o.number), outletId: o.outlet_id, type: o.type, idempotencyKey: o.idempotency_key,
+      tableLabel: o.table_label, note: o.note, createdAt: ms(o.created_at),
+      subtotalMinor: Number(o.subtotal_minor), discountMinor: Number(o.discount_minor), discountReason: o.discount_reason, totalMinor: Number(o.total_minor),
+      status: o.status, consumed: o.consumed, costMinor: o.cost_minor === null ? null : Number(o.cost_minor),
+      lines: (lines.get(o.id) ?? []).map(toLine),
+      history: (history.get(o.id) ?? []).map(h => ({ status: h.status, by: h.by, at: ms(h.at) })),
+      payments: own, paidMinor: total('captured'), pendingMinor: total('pending'),
+    };
+  });
 }
 
 async function linesFor(client: pg.PoolClient, orderId: string): Promise<OrderLineRow[]> {
   const r = await client.query('SELECT item_id, name, unit_price_minor, qty, station FROM order_lines WHERE order_id = $1 ORDER BY id', [orderId]);
   return r.rows.map(toLine);
 }
-async function historyFor(client: pg.PoolClient, orderId: string): Promise<{ status: string; by: string; at: number }[]> {
-  const r = await client.query('SELECT status, by, floor(extract(epoch FROM at) * 1000) AS at FROM order_status_history WHERE order_id = $1 ORDER BY id', [orderId]);
-  return r.rows.map((row: { status: string; by: string; at: string }) => ({ status: row.status, by: row.by, at: Number(row.at) }));
-}
-async function paidMinorFor(client: pg.PoolClient, orderId: string): Promise<number> {
-  const r = await client.query(`SELECT COALESCE(sum(amount_minor), 0) AS paid FROM payments WHERE order_id = $1 AND status = 'captured'`, [orderId]);
-  return Number(r.rows[0].paid);
+
+export async function findOrderByIdempotencyKey(pool: Db, tenantId: string, key: string): Promise<OrderRow | undefined> {
+  return withTenant(pool, tenantId, async client => (await viewsOf(client, (await client.query('SELECT * FROM orders WHERE idempotency_key = $1', [key])).rows))[0]);
 }
 
-export async function findOrderByIdempotencyKey(pool: pg.Pool, tenantId: string, key: string) {
+export async function getOrder(pool: Db, tenantId: string, id: string): Promise<OrderRow | undefined> {
+  return withTenant(pool, tenantId, async client => (await viewsOf(client, (await client.query('SELECT * FROM orders WHERE id = $1', [id])).rows))[0]);
+}
+
+// Holds the order until the caller's transaction ends. Everything that changes an order's
+// status or money goes through this, so those changes happen strictly one at a time.
+export async function lockOrder(pool: Db, tenantId: string, id: string): Promise<OrderRow | undefined> {
   return withTenant(pool, tenantId, async client => {
-    const r = await client.query('SELECT * FROM orders WHERE idempotency_key = $1', [key]);
-    if (!r.rows[0]) return undefined;
-    return buildOrderView(r.rows[0], await linesFor(client, r.rows[0].id), await historyFor(client, r.rows[0].id), await paidMinorFor(client, r.rows[0].id));
+    const locked = await client.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [id]);
+    return (await viewsOf(client, locked.rows))[0];
   });
 }
 
-export async function getOrder(pool: pg.Pool, tenantId: string, id: string) {
+// The most recent `limit` orders, oldest first. `open` leaves out completed and cancelled ones.
+export async function listOrders(pool: Db, tenantId: string, opts: { open: boolean; limit: number }): Promise<OrderRow[]> {
   return withTenant(pool, tenantId, async client => {
-    const r = await client.query('SELECT * FROM orders WHERE id = $1', [id]);
-    if (!r.rows[0]) return undefined;
-    return buildOrderView(r.rows[0], await linesFor(client, id), await historyFor(client, id), await paidMinorFor(client, id));
-  });
-}
-
-export async function listOrders(pool: pg.Pool, tenantId: string) {
-  return withTenant(pool, tenantId, async client => {
-    const r = await client.query('SELECT * FROM orders ORDER BY number');
-    const out = [];
-    for (const row of r.rows) out.push(buildOrderView(row, await linesFor(client, row.id), await historyFor(client, row.id), await paidMinorFor(client, row.id)));
-    return out;
+    const r = await client.query(
+      `SELECT * FROM orders WHERE NOT $1 OR status NOT IN ('completed','cancelled') ORDER BY number DESC LIMIT $2`,
+      [opts.open, opts.limit],
+    );
+    return viewsOf(client, r.rows.reverse());
   });
 }
 
 export async function createOrder(
-  pool: pg.Pool,
+  pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
-  input: { idempotencyKey: string; outletId: string; type: string; items: { itemId: string; qty: number }[] },
-): Promise<(OrderRow & { paidMinor: number }) | { error: 'invalid_outlet' | 'invalid_item' }> {
+  input: { idempotencyKey: string; outletId: string; type: string; items: { itemId: string; qty: number }[]; tableLabel?: string; note?: string; discount?: { amountMinor: number; reason: string } },
+): Promise<OrderRow | { error: 'invalid_outlet' | 'invalid_item' | 'discount_exceeds_total' }> {
   return withTenant(pool, ctx.tenantId, async client => {
     const outlet = await client.query('SELECT id FROM outlets WHERE id = $1', [input.outletId]);
     if (!outlet.rows[0]) return { error: 'invalid_outlet' as const };
@@ -139,7 +173,9 @@ export async function createOrder(
       if (!item || !item.available) return { error: 'invalid_item' as const };
       lines.push({ itemId: item.id, name: item.name, unitPriceMinor: item.priceMinor, qty: raw.qty, station: item.station });
     }
-    const totalMinor = lines.reduce((s, l) => s + l.unitPriceMinor * l.qty, 0);
+    const subtotalMinor = lines.reduce((s, l) => s + l.unitPriceMinor * l.qty, 0);
+    const discountMinor = input.discount?.amountMinor ?? 0;
+    if (discountMinor > subtotalMinor) return { error: 'discount_exceeds_total' as const };
 
     const seq = await client.query(
       `INSERT INTO order_number_seq (tenant_id, next_number) VALUES ($1, 2)
@@ -150,9 +186,9 @@ export async function createOrder(
     const number = Number(seq.rows[0].number);
 
     const o = await client.query(
-      `INSERT INTO orders (tenant_id, number, outlet_id, type, idempotency_key, total_minor, status)
-       VALUES ($1,$2,$3,$4,$5,$6,'new') RETURNING *`,
-      [ctx.tenantId, number, input.outletId, input.type, input.idempotencyKey, totalMinor],
+      `INSERT INTO orders (tenant_id, number, outlet_id, type, idempotency_key, subtotal_minor, discount_minor, discount_reason, total_minor, table_label, note, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'new') RETURNING *`,
+      [ctx.tenantId, number, input.outletId, input.type, input.idempotencyKey, subtotalMinor, discountMinor, input.discount?.reason ?? null, subtotalMinor - discountMinor, input.tableLabel ?? null, input.note ?? null],
     );
     const orderId = o.rows[0].id;
 
@@ -172,7 +208,7 @@ export async function createOrder(
     await client.query('INSERT INTO order_status_history (order_id, status, by) VALUES ($1,$2,$3)', [orderId, 'new', ctx.user.id]);
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'order.create', entity: 'order', entityId: orderId });
 
-    return buildOrderView(o.rows[0], await linesFor(client, orderId), await historyFor(client, orderId), 0);
+    return (await viewsOf(client, o.rows))[0]!;
   });
 }
 
@@ -182,116 +218,196 @@ export async function createOrder(
 // route can both trigger a new->preparing transition) can never both deduct stock for
 // the same order. Mirrors the in-memory version's `order.consumed = true` being set
 // synchronously before any `await`, which made it effectively atomic for free.
-export async function tryClaimConsumption(pool: pg.Pool, tenantId: string, orderId: string): Promise<{ outletId: string; lines: OrderLineRow[] } | undefined> {
+export async function tryClaimConsumption(pool: Db, tenantId: string, orderId: string): Promise<{ outletId: string; number: number; lines: OrderLineRow[] } | undefined> {
   return withTenant(pool, tenantId, async client => {
-    const r = await client.query(`UPDATE orders SET consumed = true WHERE id = $1 AND NOT consumed RETURNING outlet_id`, [orderId]);
+    const r = await client.query(`UPDATE orders SET consumed = true WHERE id = $1 AND NOT consumed RETURNING outlet_id, number`, [orderId]);
     if (!r.rows[0]) return undefined;
-    return { outletId: r.rows[0].outlet_id, lines: await linesFor(client, orderId) };
+    return { outletId: r.rows[0].outlet_id, number: Number(r.rows[0].number), lines: await linesFor(client, orderId) };
   });
 }
 
-export async function appendOrderStatus(pool: pg.Pool, tenantId: string, orderId: string, status: string, by: string) {
+export async function appendOrderStatus(pool: Db, tenantId: string, orderId: string, status: string, by: string) {
   await withTenant(pool, tenantId, async client => {
     await client.query('UPDATE orders SET status = $1 WHERE id = $2', [status, orderId]);
     await client.query('INSERT INTO order_status_history (order_id, status, by) VALUES ($1,$2,$3)', [orderId, status, by]);
   });
 }
 
-export async function setOrderCost(pool: pg.Pool, tenantId: string, orderId: string, costMinor: number) {
+export async function setOrderDiscount(pool: Db, ctx: { user: F.PgUser; tenantId: string }, orderId: string, amountMinor: number, reason: string | null) {
+  await withTenant(pool, ctx.tenantId, async client => {
+    await client.query('UPDATE orders SET discount_minor = $2, discount_reason = $3, total_minor = subtotal_minor - $2 WHERE id = $1', [orderId, amountMinor, reason]);
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'order.discount', entity: 'order', entityId: orderId });
+  });
+}
+
+export async function setOrderCost(pool: Db, tenantId: string, orderId: string, costMinor: number) {
   await withTenant(pool, tenantId, client => client.query('UPDATE orders SET cost_minor = $1 WHERE id = $2', [costMinor, orderId]));
 }
 
 // For inventory.ts's food-cost report: consumed, non-cancelled orders only.
-export async function consumedOrdersForFoodCost(pool: pg.Pool, tenantId: string): Promise<{ totalMinor: number; costMinor: number; lines: { itemId: string; name: string }[] }[]> {
+export async function consumedOrdersForFoodCost(pool: Db, tenantId: string): Promise<{ totalMinor: number; costMinor: number; lines: { itemId: string; name: string }[] }[]> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(`SELECT id, total_minor, cost_minor FROM orders WHERE consumed AND status <> 'cancelled'`);
-    const out = [];
-    for (const row of r.rows) {
-      const lines = await client.query('SELECT item_id, name FROM order_lines WHERE order_id = $1', [row.id]);
-      out.push({ totalMinor: Number(row.total_minor), costMinor: Number(row.cost_minor ?? 0), lines: lines.rows.map((l: { item_id: string; name: string }) => ({ itemId: l.item_id, name: l.name })) });
-    }
-    return out;
+    const lines = Map.groupBy((await client.query('SELECT order_id, item_id, name FROM order_lines WHERE order_id = ANY($1)', [r.rows.map(o => o.id)])).rows, l => l.order_id as string);
+    return r.rows.map(o => ({
+      totalMinor: Number(o.total_minor), costMinor: Number(o.cost_minor ?? 0),
+      lines: (lines.get(o.id) ?? []).map(l => ({ itemId: l.item_id, name: l.name })),
+    }));
   });
 }
 
 // ---------- Payments ----------
-export async function findPaymentByIdempotencyKey(pool: pg.Pool, tenantId: string, key: string): Promise<PaymentRow | undefined> {
+export async function findPaymentByIdempotencyKey(pool: Db, tenantId: string, key: string): Promise<PaymentRow | undefined> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query('SELECT id, tenant_id AS "tenantId", order_id AS "orderId", method, amount_minor AS "amountMinor", status, idempotency_key AS "idempotencyKey" FROM payments WHERE idempotency_key = $1', [key]);
     return r.rows[0] && { ...r.rows[0], amountMinor: Number(r.rows[0].amountMinor) };
   });
 }
 
-export async function committedMinorFor(pool: pg.Pool, tenantId: string, orderId: string): Promise<number> {
-  return withTenant(pool, tenantId, async client => Number((await client.query('SELECT COALESCE(sum(amount_minor), 0) AS sum FROM payments WHERE order_id = $1', [orderId])).rows[0].sum));
-}
-
-export async function createPayment(pool: pg.Pool, ctx: { user: F.PgUser; tenantId: string }, input: { orderId: string; method: string; amountMinor: number; idempotencyKey: string; status: 'pending' | 'captured' }): Promise<PaymentRow> {
+export async function createPayment(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { orderId: string; outletId: string; method: string; amountMinor: number; idempotencyKey: string; status: 'pending' | 'captured' }): Promise<PaymentRow> {
   return withTenant(pool, ctx.tenantId, async client => {
+    const shift = await lockOpenShift(client, input.outletId);
     const r = await client.query(
-      `INSERT INTO payments (tenant_id, order_id, method, amount_minor, status, idempotency_key) VALUES ($1,$2,$3,$4,$5,$6)
+      `INSERT INTO payments (tenant_id, order_id, method, amount_minor, status, idempotency_key, shift_id, captured_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7, CASE WHEN $5 = 'captured' THEN now() END)
        RETURNING id, tenant_id AS "tenantId", order_id AS "orderId", method, amount_minor AS "amountMinor", status, idempotency_key AS "idempotencyKey"`,
-      [ctx.tenantId, input.orderId, input.method, input.amountMinor, input.status, input.idempotencyKey],
+      [ctx.tenantId, input.orderId, input.method, input.amountMinor, input.status, input.idempotencyKey, shift],
     );
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'payment.create', entity: 'payment', entityId: r.rows[0].id });
     return { ...r.rows[0], amountMinor: Number(r.rows[0].amountMinor) };
   });
 }
 
-export async function getPayment(pool: pg.Pool, tenantId: string, id: string): Promise<PaymentRow | undefined> {
+export async function getPayment(pool: Db, tenantId: string, id: string): Promise<PaymentRow | undefined> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query('SELECT id, tenant_id AS "tenantId", order_id AS "orderId", method, amount_minor AS "amountMinor", status, idempotency_key AS "idempotencyKey" FROM payments WHERE id = $1', [id]);
     return r.rows[0] && { ...r.rows[0], amountMinor: Number(r.rows[0].amountMinor) };
   });
 }
 
-export async function verifyPayment(pool: pg.Pool, ctx: { user: F.PgUser; tenantId: string }, id: string): Promise<PaymentRow | undefined> {
+// Returns true only for the call that actually moved the payment from pending to captured.
+export async function capturePayment(pool: Db, ctx: { user: F.PgUser; tenantId: string }, id: string): Promise<boolean> {
   return withTenant(pool, ctx.tenantId, async client => {
-    const existing = await client.query('SELECT status FROM payments WHERE id = $1', [id]);
-    if (!existing.rows[0]) return undefined;
-    await client.query(`UPDATE payments SET status = 'captured' WHERE id = $1`, [id]);
+    const r = await client.query(`UPDATE payments SET status = 'captured', captured_at = now() WHERE id = $1 AND status = 'pending'`, [id]);
+    if (!r.rowCount) return false;
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'payment.verify', entity: 'payment', entityId: id });
-    const r = await client.query('SELECT id, tenant_id AS "tenantId", order_id AS "orderId", method, amount_minor AS "amountMinor", status, idempotency_key AS "idempotencyKey" FROM payments WHERE id = $1', [id]);
-    return { ...r.rows[0], amountMinor: Number(r.rows[0].amountMinor) };
+    return true;
+  });
+}
+
+export async function voidPendingPayments(pool: Db, tenantId: string, orderId: string) {
+  await withTenant(pool, tenantId, client => client.query(`UPDATE payments SET status = 'voided' WHERE order_id = $1 AND status = 'pending'`, [orderId]));
+}
+
+// ---------- Refunds ----------
+export async function refundPaymentId(pool: Db, tenantId: string, key: string): Promise<string | undefined> {
+  return withTenant(pool, tenantId, async client => (await client.query('SELECT payment_id FROM refunds WHERE idempotency_key = $1', [key])).rows[0]?.payment_id);
+}
+
+export async function createRefund(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { orderId: string; outletId: string; paymentId: string; amountMinor: number; reason: string; idempotencyKey: string }): Promise<string> {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const shift = await lockOpenShift(client, input.outletId);
+    const r = await client.query(
+      'INSERT INTO refunds (tenant_id, order_id, payment_id, amount_minor, reason, shift_id, by, idempotency_key) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id',
+      [ctx.tenantId, input.orderId, input.paymentId, input.amountMinor, input.reason, shift, ctx.user.id, input.idempotencyKey],
+    );
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'payment.refund', entity: 'order', entityId: input.orderId });
+    return r.rows[0].id;
+  });
+}
+
+// ---------- Cashier shifts ----------
+export interface ShiftRow {
+  id: string; outletId: string; openedBy: string; openedAt: number; openingFloatMinor: number;
+  closedBy: string | null; closedAt: number | null; expectedMinor: number; countedMinor: number | null; varianceMinor: number | null; note: string | null;
+}
+
+// Cash that should be in the drawer: the opening float plus cash taken less cash refunded.
+const SHIFT_SELECT = `
+  SELECT s.*, ou.email AS opened_email, cu.email AS closed_email,
+         COALESCE(s.expected_minor, s.opening_float_minor
+           + COALESCE((SELECT SUM(p.amount_minor) FROM payments p WHERE p.shift_id = s.id AND p.method = 'cash' AND p.status = 'captured'), 0)
+           - COALESCE((SELECT SUM(r.amount_minor) FROM refunds r JOIN payments p ON p.id = r.payment_id WHERE r.shift_id = s.id AND p.method = 'cash'), 0)
+         ) AS expected_now
+  FROM cash_shifts s JOIN users ou ON ou.id = s.opened_by LEFT JOIN users cu ON cu.id = s.closed_by`;
+
+const toShift = (r: any): ShiftRow => ({
+  id: r.id, outletId: r.outlet_id, openedBy: r.opened_email, openedAt: ms(r.opened_at), openingFloatMinor: Number(r.opening_float_minor),
+  closedBy: r.closed_email, closedAt: r.closed_at && ms(r.closed_at), expectedMinor: Number(r.expected_now),
+  countedMinor: r.counted_minor === null ? null : Number(r.counted_minor),
+  varianceMinor: r.counted_minor === null ? null : Number(r.counted_minor) - Number(r.expected_now), note: r.note,
+});
+
+// A shared lock: payments don't block one another, but closing the shift waits for any payment
+// in progress, so the expected-cash figure can never miss one.
+async function lockOpenShift(client: pg.PoolClient, outletId: string): Promise<string | null> {
+  const r = await client.query('SELECT id FROM cash_shifts WHERE outlet_id = $1 AND closed_at IS NULL FOR SHARE', [outletId]);
+  return r.rows[0]?.id ?? null;
+}
+
+export async function listShifts(pool: Db, tenantId: string): Promise<ShiftRow[]> {
+  return withTenant(pool, tenantId, async client => (await client.query(`${SHIFT_SELECT} ORDER BY s.opened_at DESC LIMIT 100`)).rows.map(toShift));
+}
+
+export async function openShift(pool: Db, ctx: { user: F.PgUser; tenantId: string }, outletId: string, floatMinor: number): Promise<ShiftRow | { error: 'shift_already_open' }> {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const r = await client.query(
+      `INSERT INTO cash_shifts (tenant_id, outlet_id, opened_by, opening_float_minor) VALUES ($1,$2,$3,$4)
+       ON CONFLICT (outlet_id) WHERE closed_at IS NULL DO NOTHING RETURNING id`,
+      [ctx.tenantId, outletId, ctx.user.id, floatMinor],
+    );
+    if (!r.rows[0]) return { error: 'shift_already_open' as const };
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'shift.open', entity: 'cash_shift', entityId: r.rows[0].id });
+    return toShift((await client.query(`${SHIFT_SELECT} WHERE s.id = $1`, [r.rows[0].id])).rows[0]);
+  });
+}
+
+export async function closeShift(pool: Db, ctx: { user: F.PgUser; tenantId: string }, id: string, countedMinor: number, note: string | null): Promise<ShiftRow | { error: 'not_found' | 'shift_already_closed' }> {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const shift = (await client.query('SELECT closed_at FROM cash_shifts WHERE id = $1 FOR UPDATE', [id])).rows[0];
+    if (!shift) return { error: 'not_found' as const };
+    if (shift.closed_at) return { error: 'shift_already_closed' as const };
+    const { expectedMinor } = toShift((await client.query(`${SHIFT_SELECT} WHERE s.id = $1`, [id])).rows[0]);
+    await client.query('UPDATE cash_shifts SET closed_by = $2, closed_at = now(), expected_minor = $3, counted_minor = $4, note = $5 WHERE id = $1', [id, ctx.user.id, expectedMinor, countedMinor, note]);
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'shift.close', entity: 'cash_shift', entityId: id });
+    return toShift((await client.query(`${SHIFT_SELECT} WHERE s.id = $1`, [id])).rows[0]);
   });
 }
 
 // ---------- KDS tickets ----------
-export async function listTickets(pool: pg.Pool, tenantId: string, station: string | null): Promise<TicketRow[]> {
-  return withTenant(pool, tenantId, async client => {
-    const r = await client.query(
-      `SELECT id, tenant_id AS "tenantId", order_id AS "orderId", station, status FROM kds_tickets
-       WHERE status <> 'ready' AND ($1::text IS NULL OR station = $1) ORDER BY id`,
-      [station],
-    );
-    const out: TicketRow[] = [];
-    for (const row of r.rows) {
-      const lines = await client.query('SELECT item_id, name, unit_price_minor, qty, station FROM order_lines WHERE ticket_id = $1 ORDER BY id', [row.id]);
-      out.push({ ...row, lines: lines.rows.map(toLine) });
-    }
-    return out;
-  });
+const TICKET_SELECT = `
+  SELECT t.id, t.tenant_id AS "tenantId", t.order_id AS "orderId", t.station, t.status,
+         o.number AS "orderNumber", o.type AS "orderType", o.table_label AS "tableLabel", o.note, o.created_at AS "createdAt"
+  FROM kds_tickets t JOIN orders o ON o.id = t.order_id`;
+
+async function ticketViews(client: pg.PoolClient, rows: any[]): Promise<TicketRow[]> {
+  const lines = Map.groupBy((await client.query('SELECT ticket_id, item_id, name, unit_price_minor, qty, station FROM order_lines WHERE ticket_id = ANY($1) ORDER BY id', [rows.map(t => t.id)])).rows, l => l.ticket_id as string);
+  return rows.map(t => ({ ...t, orderNumber: Number(t.orderNumber), createdAt: ms(t.createdAt), lines: (lines.get(t.id) ?? []).map(toLine) }));
 }
 
-export async function getTicket(pool: pg.Pool, tenantId: string, id: string): Promise<(TicketRow & { orderStatus: string }) | undefined> {
-  return withTenant(pool, tenantId, async client => {
-    const r = await client.query(
-      `SELECT t.id, t.tenant_id AS "tenantId", t.order_id AS "orderId", t.station, t.status, o.status AS "orderStatus"
-       FROM kds_tickets t JOIN orders o ON o.id = t.order_id WHERE t.id = $1`,
-      [id],
-    );
-    if (!r.rows[0]) return undefined;
-    const lines = await client.query('SELECT item_id, name, unit_price_minor, qty, station FROM order_lines WHERE ticket_id = $1 ORDER BY id', [id]);
-    return { ...r.rows[0], lines: lines.rows.map(toLine) };
-  });
+// What the kitchen still has to do, oldest order first.
+export async function listTickets(pool: Db, tenantId: string, station: string | null): Promise<TicketRow[]> {
+  return withTenant(pool, tenantId, async client => ticketViews(client, (await client.query(
+    `${TICKET_SELECT} WHERE t.status <> 'ready' AND o.status IN ('new','preparing') AND ($1::text IS NULL OR t.station = $1) ORDER BY o.number, t.id`,
+    [station],
+  )).rows));
 }
 
-export async function updateTicketStatus(pool: pg.Pool, tenantId: string, id: string, status: string) {
+export async function getTicket(pool: Db, tenantId: string, id: string): Promise<TicketRow | undefined> {
+  return withTenant(pool, tenantId, async client => (await ticketViews(client, (await client.query(`${TICKET_SELECT} WHERE t.id = $1`, [id])).rows))[0]);
+}
+
+export async function updateTicketStatus(pool: Db, tenantId: string, id: string, status: string) {
   await withTenant(pool, tenantId, client => client.query('UPDATE kds_tickets SET status = $1 WHERE id = $2', [status, id]));
 }
 
-// All tickets for the same order, to check "every sibling ticket is ready".
-export async function ticketsForOrder(pool: pg.Pool, tenantId: string, orderId: string): Promise<{ id: string; station: string; status: string }[]> {
+export async function allTicketsReady(pool: Db, tenantId: string, orderId: string): Promise<boolean> {
   return withTenant(pool, tenantId, async client =>
-    (await client.query('SELECT id, station, status FROM kds_tickets WHERE order_id = $1', [orderId])).rows);
+    (await client.query(`SELECT 1 FROM kds_tickets WHERE order_id = $1 AND status <> 'ready' LIMIT 1`, [orderId])).rows.length === 0);
+}
+
+// Keeps tickets in step when an order is moved on from the till instead of the kitchen screen.
+export async function advanceTickets(pool: Db, tenantId: string, orderId: string, status: 'preparing' | 'ready') {
+  await withTenant(pool, tenantId, client => client.query(
+    `UPDATE kds_tickets SET status = $2 WHERE order_id = $1 AND (status = 'new' OR $2 = 'ready')`, [orderId, status]));
 }

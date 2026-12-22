@@ -4,10 +4,10 @@ import * as IPG from './inventory-pg.ts';
 import * as PPG from './procurement-pg.ts';
 import type { Deps } from './restaurant.ts';
 import * as F from './foundation.ts';
+import { withTenant } from './db.ts';
+import { isDate, isMinor as minor, isPosInt as posInt } from './validate.ts';
 
 const MODULE = 'procurement';
-const posInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
-const minor = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
 export async function procurementRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean> {
   const { pool, authorize, send, readJson, str } = d;
@@ -64,46 +64,106 @@ export async function procurementRoutes(d: Deps, req: IncomingMessage, res: Serv
     const action = m[2]!;
     const c = await authorize(req, MODULE, `proc.po.${action}`);
     if ('error' in c) return deny(c);
-    const po = await PPG.getPurchaseOrder(pool, c.tenantId, m[1]!);
-    if (!po) { send(res, 404, { error: 'not_found' }); return true; }
+    const b = action === 'receive' ? await readJson(req) : {};
+    const key = str(b.idempotencyKey);
+    if (action === 'receive' && !key) return bad();
 
-    if (action === 'approve') {
-      if (po.status !== 'draft') return bad('invalid_transition');
-      if (po.createdBy === c.user.id) { send(res, 403, { error: 'segregation_of_duties' }); return true; }
-      await PPG.setPurchaseOrderStatus(pool, c, po.id, 'approved', 'approve', c.user.id);
-      send(res, 200, { ...po, status: 'approved', approvedBy: c.user.id });
-      return true;
-    } else if (action === 'cancel') {
-      if (po.status !== 'draft' && po.status !== 'approved') return bad('invalid_transition');
-      await PPG.setPurchaseOrderStatus(pool, c, po.id, 'cancelled', 'cancel');
-      send(res, 200, { ...po, status: 'cancelled' });
-      return true;
-    } else {
-      const b = await readJson(req);
-      const key = str(b.idempotencyKey);
-      if (!key) return bad();
-      if (await PPG.hasReceiptKey(pool, c.tenantId, po.id, key)) { send(res, 200, po); return true; }
-      if (po.status !== 'approved' && po.status !== 'partial') return bad('invalid_transition');
-      if (!Array.isArray(b.lines) || b.lines.length === 0) return bad();
-      const got = new Map<string, number>();
+    const r = await withTenant(pool, c.tenantId, async (tx): Promise<PPG.PurchaseOrderRow | { error: string; status: number }> => {
+      const po = await PPG.lockPurchaseOrder(tx, c.tenantId, m[1]!);
+      if (!po) return { error: 'not_found', status: 404 };
+
+      if (action === 'approve') {
+        if (po.status !== 'draft') return { error: 'invalid_transition', status: 400 };
+        if (po.createdBy === c.user.id) return { error: 'segregation_of_duties', status: 403 };
+        await PPG.setPurchaseOrderStatus(tx, c, po.id, 'approved', 'approve', c.user.id);
+        return { ...po, status: 'approved', approvedBy: c.user.id };
+      }
+      if (action === 'cancel') {
+        if (po.status !== 'draft' && po.status !== 'approved') return { error: 'invalid_transition', status: 400 };
+        await PPG.setPurchaseOrderStatus(tx, c, po.id, 'cancelled', 'cancel');
+        return { ...po, status: 'cancelled' };
+      }
+
+      if (await PPG.hasReceiptKey(tx, c.tenantId, po.id, key!)) return po;
+      if (po.status !== 'approved' && po.status !== 'partial') return { error: 'invalid_transition', status: 400 };
+      if (!Array.isArray(b.lines) || b.lines.length === 0) return { error: 'invalid_input', status: 400 };
+      const got = new Map<string, { qty: number; unitCostMinor: number }>();
       for (const l of b.lines as Record<string, unknown>[]) {
         const line = po.lines.find(x => x.ingredientId === l?.ingredientId);
-        if (!line || !posInt(l.qty) || got.has(line.ingredientId)) return bad();
-        if (line.receivedQty + l.qty > line.qty) return bad('over_receipt');
-        got.set(line.ingredientId, l.qty);
+        if (!line || !posInt(l.qty) || got.has(line.ingredientId)) return { error: 'invalid_input', status: 400 };
+        if (line.receivedQty + l.qty > line.qty) return { error: 'over_receipt', status: 400 };
+        got.set(line.ingredientId, { qty: l.qty, unitCostMinor: line.unitCostMinor });
       }
-      for (const [ingredientId, qty] of got) {
-        const line = po.lines.find(x => x.ingredientId === ingredientId)!;
-        await IPG.postReceipt(pool, c, { outletId: po.outletId, ingredientId, qty, totalCostMinor: qty * line.unitCostMinor, ref: po.id, idempotencyKey: `${po.id}:${key}:${ingredientId}` });
+      let value = 0;
+      for (const [ingredientId, l] of [...got].sort(([x], [y]) => (x < y ? -1 : 1))) {
+        const totalCostMinor = l.qty * l.unitCostMinor;
+        await IPG.postReceipt(tx, c, { outletId: po.outletId, ingredientId, qty: l.qty, totalCostMinor, ref: po.id, idempotencyKey: `${po.id}:${key}:${ingredientId}` });
+        value += totalCostMinor;
       }
-      const newLines = po.lines.map(l => ({ ...l, receivedQty: l.receivedQty + (got.get(l.ingredientId) ?? 0) }));
-      const newStatus = newLines.every(l => l.receivedQty === l.qty) ? 'received' : 'partial';
-      await PPG.recordReceipt(pool, c, po.id, key, [...got].map(([ingredientId, qty]) => ({ ingredientId, qty })), newStatus);
-      const value = [...got].reduce((sum, [id, q]) => sum + q * po.lines.find(x => x.ingredientId === id)!.unitCostMinor, 0);
-      await autoPost(pool, c.tenantId, `Goods received for PO #${po.number}`, 'goods_receipt', `grn:${po.id}:${key}`, c.user.id, [['1200', 'dr', value], ['2100', 'cr', value]]);
-      send(res, 200, { ...po, lines: newLines, status: newStatus });
-      return true;
-    }
+      const lines = po.lines.map(l => ({ ...l, receivedQty: l.receivedQty + (got.get(l.ingredientId)?.qty ?? 0) }));
+      const status = lines.every(l => l.receivedQty === l.qty) ? 'received' : 'partial';
+      await PPG.recordReceipt(tx, c, po.id, key!, [...got].map(([ingredientId, l]) => ({ ingredientId, qty: l.qty })), status);
+      await autoPost(tx, c.tenantId, `Goods received for PO #${po.number}`, 'goods_receipt', `grn:${po.id}:${key}`, c.user.id, [['1200', 'dr', value], ['2100', 'cr', value]]);
+      return { ...po, lines, status };
+    });
+    if ('error' in r) { send(res, r.status, { error: r.error }); return true; }
+    send(res, 200, r);
+    return true;
+  }
+
+  // ---------- Supplier invoices ----------
+  if (route === 'GET /supplier-invoices') {
+    const c = await authorize(req, MODULE, 'proc.invoice.view');
+    if ('error' in c) return deny(c);
+    send(res, 200, await PPG.listInvoices(pool, c.tenantId));
+    return true;
+  }
+
+  // Three-way match: an invoice belongs to a purchase order and can never exceed the value of
+  // goods actually received against it that has not been invoiced yet.
+  if (route === 'POST /supplier-invoices') {
+    const c = await authorize(req, MODULE, 'proc.invoice.create');
+    if ('error' in c) return deny(c);
+    const b = await readJson(req);
+    const invoiceNumber = str(b.invoiceNumber);
+    const { invoiceDate, dueDate, totalMinor } = b;
+    if (!invoiceNumber || !isDate(invoiceDate) || !isDate(dueDate) || dueDate < invoiceDate || !posInt(totalMinor)) return bad();
+    const r = await withTenant(pool, c.tenantId, async tx => {
+      const po = await PPG.lockPurchaseOrder(tx, c.tenantId, String(b.purchaseOrderId));
+      if (!po) return { error: 'not_found', status: 404 };
+      if (await PPG.invoiceNumberExists(tx, c.tenantId, po.supplierId, invoiceNumber)) return { error: 'invoice_already_entered', status: 409 };
+      const received = po.lines.reduce((s, l) => s + l.receivedQty * l.unitCostMinor, 0);
+      if (totalMinor > received - await PPG.invoicedMinorFor(tx, c.tenantId, po.id)) return { error: 'exceeds_received_value', status: 409 };
+      const invoice = await PPG.createInvoice(tx, c, { supplierId: po.supplierId, purchaseOrderId: po.id, invoiceNumber, invoiceDate, dueDate, totalMinor });
+      await autoPost(tx, c.tenantId, `Supplier invoice ${invoiceNumber} (PO #${po.number})`, 'supplier_invoice', `invoice:${invoice.id}`, c.user.id, [['2100', 'dr', totalMinor], ['2000', 'cr', totalMinor]]);
+      return invoice;
+    });
+    if ('error' in r) { send(res, r.status, { error: r.error }); return true; }
+    send(res, 201, r);
+    return true;
+  }
+
+  const pay = /^POST \/supplier-invoices\/([^/]+)\/payments$/.exec(route);
+  if (pay) {
+    const c = await authorize(req, MODULE, 'proc.invoice.pay');
+    if ('error' in c) return deny(c);
+    const b = await readJson(req);
+    const key = str(b.idempotencyKey);
+    const { amountMinor, method } = b;
+    if (!key || !posInt(amountMinor) || (method !== 'cash' && method !== 'bank')) return bad();
+    const r = await withTenant(pool, c.tenantId, async tx => {
+      const invoice = await PPG.lockInvoice(tx, c.tenantId, pay[1]!);
+      if (!invoice) return { error: 'not_found', status: 404 };
+      const usedFor = await PPG.supplierPaymentInvoice(tx, c.tenantId, key);
+      if (usedFor) return usedFor === invoice.id ? invoice : { error: 'conflict', status: 409 };
+      if (amountMinor > invoice.totalMinor - invoice.paidMinor) return { error: 'exceeds_outstanding', status: 409 };
+      const paymentId = await PPG.createSupplierPayment(tx, c, { invoiceId: invoice.id, amountMinor, method, idempotencyKey: key });
+      await autoPost(tx, c.tenantId, `Paid supplier invoice ${invoice.invoiceNumber}`, 'supplier_payment', `supplier_payment:${paymentId}`, c.user.id, [['2000', 'dr', amountMinor], [method === 'cash' ? '1000' : '1020', 'cr', amountMinor]]);
+      return (await PPG.lockInvoice(tx, c.tenantId, invoice.id))!;
+    });
+    if ('error' in r) { send(res, r.status, { error: r.error }); return true; }
+    send(res, 200, r);
+    return true;
   }
   return false;
 }

@@ -5,9 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/app.ts';
 import { createPool } from '../src/db.ts';
 import * as F from '../src/foundation.ts';
-import { Store } from '../src/store.ts';
 
-const store = new Store();
 const pool = createPool(process.env.DATABASE_URL ?? 'postgresql://dineflow:dineflow_dev@localhost:5432/dineflow_dev');
 let server: Server;
 let base: string;
@@ -22,7 +20,7 @@ before(async () => {
     { code: 'pos-only', name: 'pos-only', modules: ['organisation', 'pos'], limits: {} },
   ]);
   await F.seedPlatformAdmin(pool, 'root@dineflow', 'platform-pass', ['platform.tenant.manage']);
-  server = createApp(store, pool, 'secret', { loginLimit: 1000 });
+  server = createApp(pool, 'secret', { loginLimit: 1000 });
   await new Promise<void>(r => server.listen(0, r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
@@ -251,4 +249,21 @@ test('the franchisor cannot read the franchisee\'s real orders, menu, outlets or
   // proving the absence above is real isolation, not a broken test fixture.
   const franchiseeTrialBalance = (await api(franchisee.owner, 'GET', '/reports/trial-balance')).body;
   assert.equal(franchiseeTrialBalance.rows.find((a: any) => a.code === '4000').creditMinor, 300000);
+});
+
+test('royalty is due on sales less real refunds; a manual journal entry cannot lower it', async () => {
+  const franchisor = await onboard('refund-hq'), franchisee = await onboard('refund-shop');
+  await sell(franchisee, 3, 'r');
+  const order = (await api(franchisee.owner, 'GET', '/orders')).body[0];
+  await api(franchisee.owner, 'POST', `/orders/${order.id}/refunds`, { idempotencyKey: 'rf', paymentId: order.payments[0].id, amountMinor: 100000, reason: 'complaint' });
+  const accounts = (await api(franchisee.owner, 'GET', '/accounts')).body as any[];
+  const id = (code: string) => accounts.find(a => a.code === code).id;
+  for (const code of ['4000', '4100']) {
+    assert.equal((await api(franchisee.owner, 'POST', '/journal', { memo: 'x', lines: [{ accountId: id(code), debitMinor: 50000 }, { accountId: id('1000'), creditMinor: 50000 }] })).status, 201);
+  }
+  const agreement = await createFlatAgreement(franchisor.admin, franchisor, franchisee, 1000);
+  const st = (await api(franchisor.owner, 'POST', `/franchise/agreements/${agreement.id}/royalty-statements`, { periodStart: PERIOD_START, periodEnd: PERIOD_END })).body;
+  assert.deepEqual([st.grossSalesMinor, st.royaltyDueMinor], [200000, 20000]);
+  const seen = (await api(franchisor.owner, 'GET', '/franchise/agreements')).body[0];
+  assert.equal(seen.counterpartName, 'refund-shop');
 });

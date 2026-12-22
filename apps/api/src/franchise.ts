@@ -2,10 +2,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Deps } from './restaurant.ts';
 import * as FR from './franchise-pg.ts';
 import type { RoyaltyModel, TierInput } from './franchise-pg.ts';
+import { isDate, isMinor } from './validate.ts';
 
 const MODULE = 'franchise';
-const isMinor = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
-const isDate = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
 
 const AGREEMENT_ERROR_STATUS: Record<string, number> = {
   same_tenant: 400, unknown_tenant: 400, invalid_flat_rate: 400, flat_model_has_no_tiers: 400,

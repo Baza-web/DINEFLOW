@@ -14,7 +14,7 @@
 //   row, is rejected by the same trigger. Both behaviours were proven with direct SQL against
 //   a real database before this module was written, not assumed from reading the migration.
 import type pg from 'pg';
-import { withTenant } from './db.ts';
+import { withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 
 export type AccountType = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';
@@ -25,13 +25,26 @@ export interface JournalEntryRow {
   source: string; sourceKey?: string; reverses?: string; reversedBy?: string; by: string; at: number;
 }
 
+// Accounts the system posts to itself, plus the everyday ones an operator needs to record
+// running costs. Codes are referenced by number throughout the API; do not renumber.
 const DEFAULT_COA: [string, string, AccountType][] = [
   ['1000', 'Cash on hand', 'asset'],
   ['1010', 'Card & online clearing', 'asset'],
+  ['1020', 'Bank', 'asset'],
   ['1200', 'Inventory', 'asset'],
+  ['2000', 'Accounts payable', 'liability'],
   ['2100', 'Goods received not invoiced', 'liability'],
+  ['3000', "Owner's equity", 'equity'],
   ['4000', 'Food & beverage sales', 'revenue'],
+  ['4100', 'Refunds & allowances', 'revenue'], // contra-revenue: normally carries a debit balance
   ['5000', 'Cost of goods sold', 'expense'],
+  ['5100', 'Stock waste & count variance', 'expense'],
+  ['5200', 'Cash over & short', 'expense'],
+  ['6000', 'Wages & salaries', 'expense'],
+  ['6100', 'Rent', 'expense'],
+  ['6200', 'Utilities', 'expense'],
+  ['6300', 'Marketing', 'expense'],
+  ['6900', 'Other operating expenses', 'expense'],
 ];
 
 const toAccount = (r: { id: string; tenant_id: string; code: string; name: string; type: AccountType }): AccountRow =>
@@ -43,23 +56,22 @@ const toAccount = (r: { id: string; tenant_id: string; code: string; name: strin
 // each seeing zero accounts and both trying to insert the full chart, violating
 // UNIQUE(tenant_id, code) on the second one. Per-row ON CONFLICT DO NOTHING sidesteps the
 // race entirely: a genuine strengthening over the original, not just a port.
-export async function ensureAccounts(pool: pg.Pool, tenantId: string): Promise<void> {
+export async function ensureAccounts(pool: Db, tenantId: string): Promise<void> {
   await withTenant(pool, tenantId, async client => {
-    for (const [code, name, type] of DEFAULT_COA) {
-      await client.query(
-        `INSERT INTO accounts (tenant_id, code, name, type) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, code) DO NOTHING`,
-        [tenantId, code, name, type],
-      );
-    }
+    await client.query(
+      `INSERT INTO accounts (tenant_id, code, name, type)
+       SELECT $1, * FROM unnest($2::text[], $3::text[], $4::text[]) ON CONFLICT (tenant_id, code) DO NOTHING`,
+      [tenantId, DEFAULT_COA.map(a => a[0]), DEFAULT_COA.map(a => a[1]), DEFAULT_COA.map(a => a[2])],
+    );
   });
 }
 
-export async function listAccounts(pool: pg.Pool, tenantId: string): Promise<AccountRow[]> {
+export async function listAccounts(pool: Db, tenantId: string): Promise<AccountRow[]> {
   return withTenant(pool, tenantId, async client =>
     (await client.query('SELECT id, tenant_id, code, name, type FROM accounts ORDER BY code')).rows.map(toAccount));
 }
 
-export async function getAccountByCode(pool: pg.Pool, tenantId: string, code: string): Promise<AccountRow | undefined> {
+export async function getAccountByCode(pool: Db, tenantId: string, code: string): Promise<AccountRow | undefined> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query('SELECT id, tenant_id, code, name, type FROM accounts WHERE code = $1', [code]);
     return r.rows[0] && toAccount(r.rows[0]);
@@ -70,11 +82,11 @@ export async function getAccountByCode(pool: pg.Pool, tenantId: string, code: st
 // before posting. A line referencing another tenant's account id (or a nonexistent one)
 // correctly returns false here: RLS hides rows outside the calling transaction's tenant,
 // so there is no need for an explicit tenant_id comparison in the query itself.
-export async function accountExists(pool: pg.Pool, tenantId: string, id: string): Promise<boolean> {
+export async function accountExists(pool: Db, tenantId: string, id: string): Promise<boolean> {
   return withTenant(pool, tenantId, async client => (await client.query('SELECT 1 FROM accounts WHERE id = $1', [id])).rows.length > 0);
 }
 
-export async function createAccount(pool: pg.Pool, ctx: { user: F.PgUser; tenantId: string }, input: { code: string; name: string; type: AccountType }): Promise<AccountRow | { error: 'duplicate_code' }> {
+export async function createAccount(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { code: string; name: string; type: AccountType }): Promise<AccountRow | { error: 'duplicate_code' }> {
   return withTenant(pool, ctx.tenantId, async client => {
     const existing = await client.query('SELECT 1 FROM accounts WHERE code = $1', [input.code]);
     if (existing.rows[0]) return { error: 'duplicate_code' as const };
@@ -104,7 +116,7 @@ function buildEntry(
   };
 }
 
-export async function findEntryBySourceKey(pool: pg.Pool, tenantId: string, sourceKey: string): Promise<JournalEntryRow | undefined> {
+export async function findEntryBySourceKey(pool: Db, tenantId: string, sourceKey: string): Promise<JournalEntryRow | undefined> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query('SELECT * FROM journal_entries WHERE source_key = $1', [sourceKey]);
     if (!r.rows[0]) return undefined;
@@ -112,20 +124,24 @@ export async function findEntryBySourceKey(pool: pg.Pool, tenantId: string, sour
   });
 }
 
-export async function getEntry(pool: pg.Pool, tenantId: string, id: string): Promise<JournalEntryRow | undefined> {
+export async function lockEntry(pool: Db, tenantId: string, id: string): Promise<JournalEntryRow | undefined> {
   return withTenant(pool, tenantId, async client => {
-    const r = await client.query('SELECT * FROM journal_entries WHERE id = $1', [id]);
+    const r = await client.query('SELECT * FROM journal_entries WHERE id = $1 FOR UPDATE', [id]);
     if (!r.rows[0]) return undefined;
     return buildEntry(r.rows[0], await linesFor(client, id));
   });
 }
 
-export async function listEntries(pool: pg.Pool, tenantId: string): Promise<JournalEntryRow[]> {
+// The most recent `limit` entries, oldest first.
+export async function listEntries(pool: Db, tenantId: string, limit: number): Promise<JournalEntryRow[]> {
   return withTenant(pool, tenantId, async client => {
-    const r = await client.query('SELECT * FROM journal_entries ORDER BY number');
-    const out: JournalEntryRow[] = [];
-    for (const row of r.rows) out.push(buildEntry(row, await linesFor(client, row.id)));
-    return out;
+    const entries = (await client.query('SELECT * FROM journal_entries ORDER BY number DESC LIMIT $1', [limit])).rows.reverse();
+    const lines = await client.query(
+      'SELECT journal_entry_id, account_id, debit_minor, credit_minor FROM journal_lines WHERE journal_entry_id = ANY($1) ORDER BY id',
+      [entries.map(e => e.id)],
+    );
+    const byEntry = Map.groupBy(lines.rows, l => l.journal_entry_id as string);
+    return entries.map(e => buildEntry(e, (byEntry.get(e.id) ?? []).map(l => ({ accountId: l.account_id, debitMinor: Number(l.debit_minor), creditMinor: Number(l.credit_minor) }))));
   });
 }
 
@@ -136,7 +152,7 @@ export async function listEntries(pool: pg.Pool, tenantId: string): Promise<Jour
 // independently at commit time regardless of what the caller computed, so a bug in the
 // caller's math can never silently post an unbalanced entry.
 export async function insertEntry(
-  pool: pg.Pool,
+  pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   input: { memo: string; lines: JournalLineRow[]; source: string; sourceKey?: string; reverses?: string },
 ): Promise<JournalEntryRow> {
@@ -172,7 +188,7 @@ export async function insertEntry(
 // mutation the database permits on a posted journal_entries row (see the migration's
 // immutability trigger) - every other field, and every journal_lines row, is permanently
 // fixed once inserted.
-export async function linkReversal(pool: pg.Pool, ctx: { user: F.PgUser; tenantId: string }, originalId: string, reversalId: string): Promise<void> {
+export async function linkReversal(pool: Db, ctx: { user: F.PgUser; tenantId: string }, originalId: string, reversalId: string): Promise<void> {
   await withTenant(pool, ctx.tenantId, async client => {
     await client.query('UPDATE journal_entries SET reversed_by = $1 WHERE id = $2', [reversalId, originalId]);
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'journal.reverse', entity: 'journal', entityId: originalId });
@@ -181,7 +197,7 @@ export async function linkReversal(pool: pg.Pool, ctx: { user: F.PgUser; tenantI
 
 export interface TrialBalanceRow { accountId: string; code: string; name: string; type: AccountType; debitMinor: number; creditMinor: number }
 
-export async function trialBalance(pool: pg.Pool, tenantId: string): Promise<{ rows: TrialBalanceRow[]; debitMinor: number; creditMinor: number; balanced: boolean }> {
+export async function trialBalance(pool: Db, tenantId: string): Promise<{ rows: TrialBalanceRow[]; debitMinor: number; creditMinor: number; balanced: boolean }> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(
       `SELECT a.id AS account_id, a.code, a.name, a.type,
@@ -194,5 +210,64 @@ export async function trialBalance(pool: pg.Pool, tenantId: string): Promise<{ r
     const debitMinor = rows.reduce((s, x) => s + x.debitMinor, 0);
     const creditMinor = rows.reduce((s, x) => s + x.creditMinor, 0);
     return { rows, debitMinor, creditMinor, balanced: debitMinor === creditMinor };
+  });
+}
+
+export interface StatementRow { accountId: string; code: string; name: string; type: AccountType; amountMinor: number }
+
+// Dates are whole days in the tenant's own time zone, both ends inclusive.
+async function accountTotals(client: pg.PoolClient, tenantId: string, from: string | null, to: string): Promise<StatementRow[]> {
+  const r = await client.query(
+    `SELECT a.id, a.code, a.name, a.type,
+            COALESCE(SUM(l.debit_minor - l.credit_minor) FILTER (WHERE e.id IS NOT NULL), 0) AS net
+     FROM accounts a
+     LEFT JOIN journal_lines l ON l.account_id = a.id
+     LEFT JOIN journal_entries e ON e.id = l.journal_entry_id
+       AND ($1::date IS NULL OR e.at >= ($1::date)::timestamp AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3))
+       AND e.at < ($2::date + 1)::timestamp AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3)
+     GROUP BY a.id ORDER BY a.code`,
+    [from, to, tenantId],
+  );
+  // Show each account on its natural side: assets/expenses as debits, the rest as credits.
+  // `|| 0` turns the -0 that negating a zero balance produces back into 0.
+  return r.rows.map(row => ({
+    accountId: row.id, code: row.code, name: row.name, type: row.type as AccountType,
+    amountMinor: (row.type === 'asset' || row.type === 'expense' ? Number(row.net) : -Number(row.net)) || 0,
+  }));
+}
+const sum = (rows: StatementRow[]) => rows.reduce((s, r) => s + r.amountMinor, 0);
+
+export async function profitAndLoss(pool: Db, tenantId: string, from: string, to: string) {
+  return withTenant(pool, tenantId, async client => {
+    const rows = (await accountTotals(client, tenantId, from, to)).filter(r => r.amountMinor !== 0);
+    const revenue = rows.filter(r => r.type === 'revenue');
+    // 50xx-51xx are the costs of the food itself; every other expense is a running cost.
+    const isCostOfSales = (r: StatementRow) => r.type === 'expense' && /^5[01]/.test(r.code);
+    const costOfSales = rows.filter(isCostOfSales);
+    const expenses = rows.filter(r => r.type === 'expense' && !isCostOfSales(r));
+    const revenueMinor = sum(revenue), costOfSalesMinor = sum(costOfSales), expensesMinor = sum(expenses);
+    return {
+      from, to, revenue, costOfSales, expenses, revenueMinor, costOfSalesMinor, expensesMinor,
+      grossProfitMinor: revenueMinor - costOfSalesMinor,
+      netProfitMinor: revenueMinor - costOfSalesMinor - expensesMinor,
+    };
+  });
+}
+
+export async function balanceSheet(pool: Db, tenantId: string, asOf: string) {
+  return withTenant(pool, tenantId, async client => {
+    const rows = await accountTotals(client, tenantId, null, asOf);
+    const pick = (type: AccountType) => rows.filter(r => r.type === type && r.amountMinor !== 0);
+    const assets = pick('asset'), liabilities = pick('liability'), equity = pick('equity');
+    // The books are never formally closed, so all profit to date is shown as one equity line.
+    const earningsMinor = sum(pick('revenue')) - sum(pick('expense'));
+    const assetsMinor = sum(assets), liabilitiesMinor = sum(liabilities), equityMinor = sum(equity) + earningsMinor;
+    const stock = await client.query('SELECT COALESCE(SUM(value_minor), 0) AS v FROM stock_balances');
+    return {
+      asOf, assets, liabilities, equity, earningsMinor, assetsMinor, liabilitiesMinor, equityMinor,
+      balanced: assetsMinor === liabilitiesMinor + equityMinor,
+      // What the stock records say is on the shelves right now, to compare with account 1200.
+      stockOnHandMinor: Number(stock.rows[0].v),
+    };
   });
 }

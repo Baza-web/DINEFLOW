@@ -5,8 +5,8 @@ import { inventoryRoutes } from './inventory.ts';
 import { financeRoutes } from './finance.ts';
 import { procurementRoutes } from './procurement.ts';
 import { restaurantRoutes } from './restaurant.ts';
+import { reportRoutes } from './reports.ts';
 import { franchiseRoutes } from './franchise.ts';
-import type { Store } from './store.ts';
 import * as F from './foundation.ts';
 
 const TENANT_STATUSES = new Set(['trial', 'active', 'payment_pending', 'past_due', 'grace', 'suspended', 'cancelled', 'expired']);
@@ -14,15 +14,17 @@ const TENANT_STATUSES = new Set(['trial', 'active', 'payment_pending', 'past_due
 export const OWNER_PERMISSIONS = [
   'org.company.view', 'org.company.create', 'org.brand.view', 'org.brand.create',
   'org.outlet.view', 'org.outlet.create', 'iam.role.view', 'iam.role.create',
-  'iam.user.view', 'iam.user.create', 'iam.user.deactivate',
-  'menu.item.view', 'menu.item.create', 'menu.item.price',
-  'pos.order.view', 'pos.order.create', 'pos.order.status',
-  'pos.payment.create', 'pos.payment.verify',
+  'iam.user.view', 'iam.user.create', 'iam.user.deactivate', 'iam.audit.view',
+  'menu.item.view', 'menu.item.create', 'menu.item.update', 'menu.item.price',
+  'pos.order.view', 'pos.order.create', 'pos.order.status', 'pos.order.discount',
+  'pos.payment.create', 'pos.payment.verify', 'pos.payment.refund',
+  'pos.shift.view', 'pos.shift.manage', 'report.sales.view',
   'kds.ticket.view', 'kds.ticket.update',
   'inv.ingredient.view', 'inv.ingredient.create', 'inv.stock.view', 'inv.stock.receive', 'inv.stock.adjust', 'inv.stock.transfer', 'inv.stock.count',
   'inv.recipe.set', 'report.food_cost.view',
   'fin.account.view', 'fin.account.manage', 'fin.journal.view', 'fin.journal.post', 'fin.journal.reverse', 'fin.report.view',
   'proc.supplier.view', 'proc.supplier.manage', 'proc.po.view', 'proc.po.create', 'proc.po.approve', 'proc.po.receive', 'proc.po.cancel',
+  'proc.invoice.view', 'proc.invoice.create', 'proc.invoice.pay',
   // The franchisor/franchisee boundary on royalty computation is enforced in franchise-pg.ts's
   // computeRoyaltyStatement itself (whoever isn't the agreement's franchisor gets 'forbidden'
   // regardless of permissions held), not by withholding this permission from one side - same
@@ -33,14 +35,35 @@ export const OWNER_PERMISSIONS = [
 type Ctx = { user: F.PgUser; tenantId: string };
 type Denied = { status: number; error: string };
 
+// Tokens are short-lived so that access changes bite quickly; an app in use renews its own, up
+// to one long working day after the person signed in.
+const TOKEN_SECONDS = 900;
+const SESSION_SECONDS = 16 * 3600;
+const MIN_PASSWORD = 8;
+
+const MAX_BODY_BYTES = 1_000_000;
+
+class HttpError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, code: string) { super(code); this.status = status; this.code = code; }
+}
+
+// Malformed input is the caller's fault (400); anything unrecognised is ours (500, logged).
+// Postgres 22P02 = text that isn't a uuid/number, 22003 = number out of range, 22021 = invalid
+// byte sequence, 22008/22007 = impossible date. 23505 = a concurrent duplicate, so 409.
+function clientError(e: unknown): { status: number; code: string } | undefined {
+  if (e instanceof HttpError) return { status: e.status, code: e.code };
+  if (e instanceof SyntaxError) return { status: 400, code: 'bad_request' };
+  const pgCode = (e as { code?: string } | null)?.code;
+  if (pgCode && ['22P02', '22003', '22021', '22007', '22008'].includes(pgCode)) return { status: 400, code: 'bad_request' };
+  if (pgCode === '23505') return { status: 409, code: 'conflict' };
+  return undefined;
+}
+
 export interface AppOptions { corsOrigin?: string; loginLimit?: number }
 
-// `pool` now backs every business-domain entity too (menu/orders/KDS, inventory,
-// procurement, finance), not just foundation.ts's tenants/org/users/roles/audit - `store` is
-// dead weight nothing reads or writes anymore, kept only because removing it is a separate
-// cleanup (see docs/ARCHITECTURE.md's finance-migration section and the DEV_REGISTER.md
-// follow-up row), not part of any one module's own migration.
-export function createApp(store: Store, pool: pg.Pool, secret: string, opts: AppOptions = {}): Server {
+export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}): Server {
   const attempts = new Map<string, { count: number; resetAt: number }>();
   const loginLimit = opts.loginLimit ?? 10;
   const tooManyAttempts = (key: string) => {
@@ -56,31 +79,54 @@ export function createApp(store: Store, pool: pg.Pool, secret: string, opts: App
   };
 
   const readJson = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
-    return raw ? JSON.parse(raw) : {};
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += (chunk as Buffer).length;
+      if (size > MAX_BODY_BYTES) throw new HttpError(413, 'body_too_large');
+      chunks.push(chunk as Buffer);
+    }
+    if (size === 0) return {};
+    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new HttpError(400, 'bad_request');
+    return parsed as Record<string, unknown>;
   };
 
   const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
 
-  async function authenticate(req: IncomingMessage): Promise<F.PgUser | null> {
+  async function authenticate(req: IncomingMessage): Promise<{ user: F.PgUser; sat: number } | null> {
     const header = req.headers.authorization ?? '';
     const claims = header.startsWith('Bearer ') ? verifyToken(header.slice(7), secret) : null;
     const user = claims && (await F.getUserById(pool, claims.sub));
-    if (!claims || !user || !user.active || user.tenantId !== claims.tid) return null;
-    return user;
+    if (!claims || !user || !user.active || user.tenantId !== claims.tid || !(claims.sat >= user.sessionsValidFrom)) return null;
+    return { user, sat: claims.sat };
+  }
+
+  const issueToken = (user: F.PgUser, sat: number) => {
+    const exp = Math.min(Math.floor(Date.now() / 1000) + TOKEN_SECONDS, Math.floor(sat / 1000) + SESSION_SECONDS);
+    return signToken({ sub: user.id, tid: user.tenantId, sat, exp }, secret);
+  };
+
+  async function sessionView(user: F.PgUser, sat: number) {
+    const tenant = user.tenantId ? await F.getTenant(pool, user.tenantId) : undefined;
+    const permissions = await F.permissionsForUser(pool, user);
+    const modules = user.tenantId ? await F.tenantModules(pool, user.tenantId) : [];
+    return {
+      token: issueToken(user, sat), tenantId: user.tenantId, tenantName: tenant?.name, email: user.email, plan: tenant?.plan,
+      timezone: tenant?.timezone, currency: tenant?.currency, permissions: [...permissions], modules,
+    };
   }
 
   // Order: authenticate -> tenant (token only) -> entitlement -> permission.
   // checkAccess() mirrors this exactly, including the 401-if-no-tenant case.
   async function authorize(req: IncomingMessage, module: string, permission: string): Promise<Ctx | Denied> {
-    const user = await authenticate(req);
-    if (!user) return { status: 401, error: 'unauthenticated' };
-    return F.checkAccess(pool, user, module, permission);
+    const session = await authenticate(req);
+    if (!session) return { status: 401, error: 'unauthenticated' };
+    return F.checkAccess(pool, session.user, module, permission);
   }
 
   async function authorizePlatform(req: IncomingMessage, permission: string): Promise<F.PgUser | Denied> {
-    const user = await authenticate(req);
+    const user = (await authenticate(req))?.user;
     if (!user || user.tenantId !== null) return { status: 401, error: 'unauthenticated' };
     const perms = await F.permissionsForUser(pool, user);
     return perms.has(permission) ? user : { status: 403, error: 'forbidden' };
@@ -111,11 +157,25 @@ export function createApp(store: Store, pool: pg.Pool, secret: string, opts: App
           return send(res, 401, { error: 'invalid_credentials' });
         }
         await F.logLogin(pool, user);
-        const token = signToken({ sub: user.id, tid: user.tenantId, exp: Math.floor(Date.now() / 1000) + 900 }, secret);
-        const tenant = user.tenantId ? await F.getTenant(pool, user.tenantId) : undefined;
-        const permissions = await F.permissionsForUser(pool, user);
-        const modules = user.tenantId ? await F.tenantModules(pool, user.tenantId) : [];
-        return send(res, 200, { token, tenantId: user.tenantId, currency: tenant?.currency, permissions: [...permissions], modules });
+        return send(res, 200, await sessionView(user, Date.now()));
+      }
+
+      if (route === 'POST /auth/refresh') {
+        const session = await authenticate(req);
+        if (!session) return send(res, 401, { error: 'unauthenticated' });
+        return send(res, 200, await sessionView(session.user, session.sat));
+      }
+
+      if (route === 'POST /auth/password') {
+        const session = await authenticate(req);
+        if (!session) return send(res, 401, { error: 'unauthenticated' });
+        const { currentPassword, newPassword } = await readJson(req);
+        if (tooManyAttempts(`password|${session.user.id}`)) return send(res, 429, { error: 'too_many_attempts' });
+        if (typeof currentPassword !== 'string' || !F.verifyPassword(currentPassword, session.user.passwordHash)) return send(res, 403, { error: 'wrong_current_password' });
+        if (typeof newPassword !== 'string' || newPassword.length < MIN_PASSWORD) return send(res, 400, { error: 'password_too_short' });
+        const now = Date.now();
+        await F.changeOwnPassword(pool, session.user, newPassword, now);
+        return send(res, 200, await sessionView(session.user, now));
       }
 
       // ---------- Platform administration ----------
@@ -131,7 +191,7 @@ export function createApp(store: Store, pool: pg.Pool, secret: string, opts: App
           const b = await readJson(req);
           const [name, country, currency, timezone, planCode, ownerEmail] =
             ['name', 'country', 'currency', 'timezone', 'planCode', 'ownerEmail'].map(k => str(b[k]));
-          if (!name || !country || !currency || !timezone || !planCode || !ownerEmail || typeof b.ownerPassword !== 'string' || b.ownerPassword.length < 8) {
+          if (!name || !country || !currency || !timezone || !planCode || !ownerEmail || typeof b.ownerPassword !== 'string' || b.ownerPassword.length < MIN_PASSWORD) {
             return send(res, 400, { error: 'invalid_input' });
           }
           const r = await F.createTenant(pool, admin, { name, country, currency, timezone, planCode, ownerEmail, ownerPassword: b.ownerPassword, ownerPermissions: [...OWNER_PERMISSIONS] });
@@ -252,7 +312,7 @@ export function createApp(store: Store, pool: pg.Pool, secret: string, opts: App
         const b = await readJson(req);
         const email = str(b.email);
         const roleIds = Array.isArray(b.roleIds) && b.roleIds.every(r => typeof r === 'string') ? (b.roleIds as string[]) : undefined;
-        if (!email || !roleIds || typeof b.password !== 'string' || b.password.length < 8) return send(res, 400, { error: 'invalid_input' });
+        if (!email || !roleIds || typeof b.password !== 'string' || b.password.length < MIN_PASSWORD) return send(res, 400, { error: 'invalid_input' });
         const r = await F.createUser(pool, ctx, { email, password: b.password, roleIds });
         if ('error' in r) {
           const status = r.error === 'invalid_role' ? 400 : r.error === 'cannot_grant_permissions_you_do_not_hold' ? 403 : r.error === 'email_in_use' ? 409 : 402;
@@ -261,25 +321,45 @@ export function createApp(store: Store, pool: pg.Pool, secret: string, opts: App
         return send(res, 201, r);
       }
 
-      const u = match(/^\/users\/([\w-]+)\/deactivate$/);
+      const u = match(/^\/users\/([\w-]+)\/(deactivate|reactivate|password)$/);
       if (u && req.method === 'POST') {
-        const ctx = await authorize(req, 'organisation', 'iam.user.deactivate');
+        const ctx = await authorize(req, 'organisation', u[2] === 'password' ? 'iam.user.create' : 'iam.user.deactivate');
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
-        const r = await F.deactivateUser(pool, ctx, u[1]);
-        if ('error' in r) return send(res, 404, { error: r.error });
+        let r;
+        if (u[2] === 'password') {
+          const { password } = await readJson(req);
+          if (typeof password !== 'string' || password.length < MIN_PASSWORD) return send(res, 400, { error: 'password_too_short' });
+          r = await F.resetUserPassword(pool, ctx, u[1], password);
+        } else {
+          r = await F.setUserActive(pool, ctx, u[1], u[2] === 'reactivate');
+        }
+        if ('error' in r) return send(res, r.error === 'not_found' ? 404 : r.error === 'user_limit_reached' ? 402 : 403, { error: r.error });
         return send(res, 200, r);
       }
 
-      const deps = { store, pool, authorize, authorizePlatform, send, readJson, str };
+      if (route === 'GET /audit') {
+        const ctx = await authorize(req, 'organisation', 'iam.audit.view');
+        if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
+        const before = url.searchParams.get('before');
+        if (before !== null && !/^\d{1,18}$/.test(before)) return send(res, 400, { error: 'invalid_input' });
+        const rows = await F.auditFor(pool, ctx.tenantId, { before: before === null ? undefined : Number(before), limit: 50 });
+        return send(res, 200, rows.reverse().map(r => ({ id: Number(r.id), email: r.email, action: r.action, entity: r.entity, entityId: r.entity_id, at: r.at.getTime() })));
+      }
+
+      const deps = { pool, authorize, authorizePlatform, send, readJson, str };
       if (await restaurantRoutes(deps, req, res, url.pathname)) return;
       if (await inventoryRoutes(deps, req, res, url)) return;
       if (await procurementRoutes(deps, req, res, url.pathname)) return;
-      if (await financeRoutes(deps, req, res, url.pathname)) return;
+      if (await financeRoutes(deps, req, res, url)) return;
+      if (await reportRoutes(deps, req, res, url)) return;
       if (await franchiseRoutes(deps, req, res, url.pathname)) return;
 
       send(res, 404, { error: 'not_found' });
-    } catch {
-      send(res, 400, { error: 'bad_request' });
+    } catch (e) {
+      const known = clientError(e);
+      if (!known) console.error(`${req.method} ${req.url?.split('?')[0]} failed:`, e);
+      if (res.headersSent) return res.end();
+      send(res, known?.status ?? 500, { error: known?.code ?? 'internal_error' });
     }
   });
 }

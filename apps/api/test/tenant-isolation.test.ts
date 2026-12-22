@@ -6,10 +6,8 @@ import { createApp } from '../src/app.ts';
 import { createPool, withPlatform } from '../src/db.ts';
 import { hashPassword } from '../src/auth.ts';
 import * as F from '../src/foundation.ts';
-import { Store } from '../src/store.ts';
 
 const SECRET = 'test-secret';
-const store = new Store();
 const pool = createPool(process.env.DATABASE_URL ?? 'postgresql://dineflow:dineflow_dev@localhost:5432/dineflow_dev');
 let server: Server;
 let base: string;
@@ -67,7 +65,7 @@ before(async () => {
   tenantB = await seedTenant('b', 'enterprise');
   tenantStarter = await seedTenant('s', 'starter');
   tenantExpired = await seedTenant('x', 'enterprise', 'expired');
-  server = createApp(store, pool, SECRET, { loginLimit: 1000 });
+  server = createApp(pool, SECRET, { loginLimit: 1000 });
   await new Promise<void>(r => server.listen(0, r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });

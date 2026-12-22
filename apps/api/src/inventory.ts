@@ -1,38 +1,42 @@
-import type pg from 'pg';
+import { withTenant, type Db } from './db.ts';
 import { autoPost } from './finance.ts';
 import type { Deps } from './restaurant.ts';
 import * as F from './foundation.ts';
 import * as RPG from './restaurant-pg.ts';
 import * as IPG from './inventory-pg.ts';
+import { isMinor as minor, isPosInt as posInt } from './validate.ts';
 
 const MODULE = 'inventory';
 const UNITS = new Set(['g', 'ml', 'each']);
 const REASONS = new Set(['waste', 'damage', 'count_correction', 'staff_meal']);
-const posInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
-const minor = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const PAID_FROM: Record<string, string> = { cash: '1000', bank: '1020' };
 
-// Deducts recipe ingredients for a kitchen-started order and snapshots its cost. Idempotent
-// and race-safe: tryClaimConsumption atomically flips the order's `consumed` flag, so only
-// one of two concurrent callers (the direct order-status route and the KDS ticket route can
-// both trigger this) ever proceeds past this point for the same order. Each recipe line's
-// own stock deduction is atomic against Postgres too (IPG.consumeIngredient locks its
-// balance row), so concurrent consumption of the SAME ingredient by a different order can
-// never race with this one.
-export async function consumeOrder(pool: pg.Pool, tenantId: string, orderId: string, userId: string) {
-  const order = await RPG.tryClaimConsumption(pool, tenantId, orderId);
+// Deducts recipe ingredients for a kitchen-started order and snapshots its cost, all in the
+// caller's transaction. tryClaimConsumption flips the order's `consumed` flag first, so this can
+// only ever take effect once per order. Ingredients are combined and taken in a fixed order so
+// that two orders sharing ingredients cannot deadlock on each other's stock rows.
+export async function consumeOrder(db: Db, tenantId: string, orderId: string, userId: string) {
+  const order = await RPG.tryClaimConsumption(db, tenantId, orderId);
   if (!order) return;
-  let total = 0;
+  const recipes = await IPG.latestRecipes(db, tenantId, order.lines.map(l => l.itemId));
+  const needed = new Map<string, number>();
   for (const line of order.lines) {
-    const recipe = await IPG.latestRecipe(pool, tenantId, line.itemId);
-    if (!recipe) continue;
-    for (const r of recipe.lines) {
-      const use = r.qty * line.qty;
-      total += await IPG.consumeIngredient(pool, tenantId, { outletId: order.outletId, ingredientId: r.ingredientId, use, orderId: order.id, by: userId });
-    }
+    for (const r of recipes.get(line.itemId) ?? []) needed.set(r.ingredientId, (needed.get(r.ingredientId) ?? 0) + r.qty * line.qty);
   }
-  await RPG.setOrderCost(pool, tenantId, orderId, total);
-  await autoPost(pool, tenantId, `Cost of goods for order ${orderId}`, 'consumption', `cogs:${orderId}`, userId, [['5000', 'dr', total], ['1200', 'cr', total]]);
+  let total = 0;
+  for (const [ingredientId, use] of [...needed].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    total += await IPG.consumeIngredient(db, tenantId, { outletId: order.outletId, ingredientId, use, orderId, by: userId });
+  }
+  await RPG.setOrderCost(db, tenantId, orderId, total);
+  await autoPost(db, tenantId, `Cost of goods for order #${order.number}`, 'consumption', `cogs:${orderId}`, userId, [['5000', 'dr', total], ['1200', 'cr', total]]);
 }
+
+// Stock lost (or found) by waste, damage or a count moves value between inventory and expense.
+const postVariance = (db: Db, tenantId: string, m: IPG.MovementRow, name: string, by: string) => {
+  const amount = Math.abs(m.valueMinor);
+  const [dr, cr] = m.valueMinor < 0 ? ['5100', '1200'] : ['1200', '5100'];
+  return autoPost(db, tenantId, `Stock ${(m.reason ?? 'adjustment').replaceAll('_', ' ')}: ${name}`, 'stock_adjustment', `movement:${m.id}`, by, [[dr, 'dr', amount], [cr, 'cr', amount]]);
+};
 
 export async function inventoryRoutes(d: Deps, req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, url: URL): Promise<boolean> {
   const { pool, authorize, send, readJson, str } = d;
@@ -75,15 +79,28 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
     if (!outlet || !ing) return bad();
 
     if (isReceipt) {
-      if (!posInt(b.qty) || !minor(b.totalCostMinor)) return bad();
-      const m = await IPG.postReceipt(pool, c, { outletId: outlet.id, ingredientId: ing.id, qty: b.qty, totalCostMinor: b.totalCostMinor, idempotencyKey: idem });
+      const { qty, totalCostMinor } = b;
+      if (!posInt(qty) || !minor(totalCostMinor)) return bad();
+      // Without a purchase order: paid on the spot, or left owing until an entry clears it.
+      if (b.paidFrom !== undefined && !Object.hasOwn(PAID_FROM, String(b.paidFrom))) return bad();
+      const credit = b.paidFrom === undefined ? '2100' : PAID_FROM[String(b.paidFrom)];
+      const m = await withTenant(pool, c.tenantId, async tx => {
+        const receipt = await IPG.postReceipt(tx, c, { outletId: outlet.id, ingredientId: ing.id, qty, totalCostMinor, idempotencyKey: idem });
+        await autoPost(tx, c.tenantId, `Stock received: ${ing.name}`, 'stock_receipt', `movement:${receipt.id}`, c.user.id, [['1200', 'dr', totalCostMinor], [credit, 'cr', totalCostMinor]]);
+        return receipt;
+      });
       send(res, 201, m);
       return true;
     }
 
     const reason = str(b.reason);
-    if (!reason || !REASONS.has(reason) || typeof b.qtyDelta !== 'number' || !Number.isSafeInteger(b.qtyDelta) || b.qtyDelta === 0) return bad();
-    const m = await IPG.postAdjustment(pool, c, { outletId: outlet.id, ingredientId: ing.id, qtyDelta: b.qtyDelta, reason, idempotencyKey: idem });
+    const { qtyDelta } = b;
+    if (!reason || !REASONS.has(reason) || typeof qtyDelta !== 'number' || !Number.isSafeInteger(qtyDelta) || qtyDelta === 0) return bad();
+    const m = await withTenant(pool, c.tenantId, async tx => {
+      const adjustment = await IPG.postAdjustment(tx, c, { outletId: outlet.id, ingredientId: ing.id, qtyDelta, reason, idempotencyKey: idem });
+      await postVariance(tx, c.tenantId, adjustment, ing.name, c.user.id);
+      return adjustment;
+    });
     send(res, 201, m);
     return true;
   }
@@ -116,8 +133,13 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
     if (dup) { send(res, 200, { varianceQty: dup.qty, movement: dup }); return true; }
     const outlet = await outletOf(c.tenantId, b.outletId);
     const ing = await IPG.getIngredient(pool, c.tenantId, String(b.ingredientId));
-    if (!outlet || !ing || !minor(b.countedQty)) return bad();
-    const result = await IPG.postStockCount(pool, c, { outletId: outlet.id, ingredientId: ing.id, countedQty: b.countedQty, idempotencyKey: idem });
+    const { countedQty } = b;
+    if (!outlet || !ing || !minor(countedQty)) return bad();
+    const result = await withTenant(pool, c.tenantId, async tx => {
+      const count = await IPG.postStockCount(tx, c, { outletId: outlet.id, ingredientId: ing.id, countedQty, idempotencyKey: idem });
+      if (count.movement) await postVariance(tx, c.tenantId, count.movement, ing.name, c.user.id);
+      return count;
+    });
     send(res, result.movement ? 201 : 200, result);
     return true;
   }
@@ -133,7 +155,7 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
   if (route === 'GET /stock/movements') {
     const c = await authorize(req, MODULE, 'inv.stock.view');
     if ('error' in c) return deny(c);
-    send(res, 200, await IPG.listMovements(pool, c.tenantId));
+    send(res, 200, await IPG.listMovements(pool, c.tenantId, 500));
     return true;
   }
 
@@ -163,21 +185,15 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
     const orders = await RPG.consumedOrdersForFoodCost(pool, c.tenantId);
     const revenue = orders.reduce((s, o) => s + o.totalMinor, 0);
     const cost = orders.reduce((s, o) => s + o.costMinor, 0);
-    const namesWithoutRecipe = new Set<string>();
-    const checkedItems = new Set<string>();
-    for (const o of orders) {
-      for (const l of o.lines) {
-        if (checkedItems.has(l.itemId)) continue;
-        checkedItems.add(l.itemId);
-        if (!(await IPG.hasRecipe(pool, c.tenantId, l.itemId))) namesWithoutRecipe.add(l.name);
-      }
-    }
+    const names = new Map(orders.flatMap(o => o.lines.map(l => [l.itemId, l.name] as const)));
+    const recipes = await IPG.latestRecipes(pool, c.tenantId, [...names.keys()]);
+    const itemsWithoutRecipe = [...names].filter(([id]) => !recipes.has(id)).map(([, name]) => name);
     send(res, 200, {
       basis: 'actual consumption snapshots of orders started in the kitchen, at weighted-average cost',
       orders: orders.length, revenueMinor: revenue, costMinor: cost,
       grossProfitMinor: revenue - cost,
       foodCostBp: revenue ? Math.round((cost * 10000) / revenue) : null,
-      itemsWithoutRecipe: [...namesWithoutRecipe],
+      itemsWithoutRecipe,
     });
     return true;
   }

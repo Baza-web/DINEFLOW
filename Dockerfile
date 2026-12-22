@@ -1,7 +1,11 @@
 FROM node:24-slim
 WORKDIR /app
-COPY package.json ./
-COPY apps/api/src ./apps/api/src
 ENV NODE_ENV=production
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY scripts/migrate.mjs ./scripts/migrate.mjs
+COPY db/migrations ./db/migrations
+COPY apps/api/src ./apps/api/src
 EXPOSE 8080
-CMD ["node", "apps/api/src/server.ts"]
+USER node
+CMD ["sh", "-c", "node scripts/migrate.mjs && exec node apps/api/src/server.ts"]
