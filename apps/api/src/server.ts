@@ -1,5 +1,7 @@
 import { createApp } from './app.ts';
 import { assertRlsEnforced, createPool } from './db.ts';
+import { chargePastNights } from './hotel-pg.ts';
+import { runMonitor } from './monitor.ts';
 import { seedDemo, seedPlatform } from './seed.ts';
 
 const need = (name: string) => {
@@ -19,7 +21,20 @@ if (process.env.DEMO_SEED === 'true') await seedDemo(pool, admin, need('DEMO_OWN
 
 const port = Number(process.env.PORT ?? 8080);
 const server = createApp(pool, secret, { corsOrigin: process.env.CORS_ORIGIN });
+// Background work. A failure is logged and tried again next time; it never stops the API.
+const every = (minutes: number, name: string, job: () => Promise<unknown>) => {
+  let running = false;
+  const go = async () => {
+    if (running) return;
+    running = true;
+    try { await job(); } catch (e) { console.error(`${name} failed:`, e); } finally { running = false; }
+  };
+  void go();
+  return setInterval(go, minutes * 60_000);
+};
+const jobs = [every(10, 'Night audit', () => chargePastNights(pool)), every(60, 'Monitor', () => runMonitor(pool))];
+
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
-  process.on(sig, () => { server.close(() => pool.end().finally(() => process.exit(0))); server.closeIdleConnections(); });
+  process.on(sig, () => { jobs.forEach(clearInterval); server.close(() => pool.end().finally(() => process.exit(0))); server.closeIdleConnections(); });
 }
 server.listen(port, () => console.log(`DINEFLOW API listening on :${port}`));

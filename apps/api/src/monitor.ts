@@ -1,0 +1,95 @@
+// Checks, across every restaurant, that the figures which must agree do agree. Each check works the
+// answer out a second way, from the raw records, so it also catches faults in the code that wrote them.
+// It only reads and reports: nothing is ever corrected automatically.
+import type pg from 'pg';
+import { withPlatform } from './db.ts';
+
+export interface Problem { check: string; tenantId: string; tenant: string; count: number; example: string }
+interface Check { code: string; about: string; sql: string }
+
+// Ledger balance of an account per tenant, debits less credits.
+const LEDGER = `ledger AS (SELECT a.tenant_id, a.code, SUM(l.debit_minor - l.credit_minor) AS net FROM journal_lines l JOIN accounts a ON a.id = l.account_id GROUP BY a.tenant_id, a.code)`;
+// When a tenant's plan first included finance. What happened earlier is not in the ledger, so such a
+// tenant needs an opening entry before totals can be compared.
+// (Sources left out can carry an earlier date than the day they were posted.)
+const BOOKS = `books AS (SELECT s.tenant_id, MIN(e.at) AS since FROM subscriptions s JOIN plan_modules m ON m.plan_id = s.plan_id AND m.module = 'finance' JOIN journal_entries e ON e.tenant_id = s.tenant_id WHERE e.source NOT IN ('manual','reversal','royalty','room_night') GROUP BY s.tenant_id)`;
+const EARLIER = (at: string) => `CASE WHEN ${at} < k.since THEN 'Started before the books, so it needs an opening entry. ' ELSE '' END`;
+const FOLIO = `folio AS (SELECT b.tenant_id, b.id, b.number, b.status, COALESCE(SUM(f.amount_minor), 0) AS balance, MIN(f.at) AS first FROM bookings b LEFT JOIN folio_entries f ON f.booking_id = b.id GROUP BY b.id)`;
+
+// Every query returns one row per fault: tenant_id and a short, readable example.
+const CHECKS: Check[] = [
+  { code: 'entry_unbalanced', about: 'Every journal entry has equal debits and credits', sql: `
+    SELECT e.tenant_id, 'Entry ' || e.number AS example FROM journal_entries e JOIN journal_lines l ON l.journal_entry_id = e.id GROUP BY e.id HAVING SUM(l.debit_minor) <> SUM(l.credit_minor)` },
+  { code: 'stock_history', about: 'Stock on hand equals everything received, used and counted', sql: `
+    SELECT b.tenant_id, i.name || ': ' || b.qty || ' on hand, ' || COALESCE(m.qty, 0) || ' from its history' AS example
+    FROM stock_balances b JOIN ingredients i ON i.id = b.ingredient_id
+    LEFT JOIN (SELECT outlet_id, ingredient_id, SUM(qty) AS qty, SUM(value_minor) AS value FROM movements GROUP BY 1, 2) m ON m.outlet_id = b.outlet_id AND m.ingredient_id = b.ingredient_id
+    WHERE b.qty <> COALESCE(m.qty, 0) OR b.value_minor <> COALESCE(m.value, 0)` },
+  { code: 'stock_in_books', about: 'The stock account equals the value of stock on hand', sql: `
+    WITH ${LEDGER}, ${BOOKS}, stock AS (SELECT tenant_id, SUM(value_minor) AS value FROM stock_balances GROUP BY tenant_id)
+    SELECT k.tenant_id, ${EARLIER('(SELECT MIN(at) FROM movements WHERE tenant_id = k.tenant_id)')} || 'Books ' || COALESCE(l.net, 0) || ', stock ' || COALESCE(s.value, 0) AS example FROM books k
+    LEFT JOIN ledger l ON l.tenant_id = k.tenant_id AND l.code = '1200' LEFT JOIN stock s ON s.tenant_id = k.tenant_id
+    WHERE COALESCE(l.net, 0) <> COALESCE(s.value, 0)` },
+  { code: 'sale_not_in_books', about: 'Every payment and refund is in the books for the right amount', sql: `
+    WITH ${BOOKS}, money AS (
+      SELECT tenant_id, 'payment:' || id AS key, amount_minor, captured_at AS at, order_id FROM payments WHERE status = 'captured'
+      UNION ALL SELECT tenant_id, 'refund:' || id, amount_minor, at, order_id FROM refunds)
+    SELECT m.tenant_id, 'Order #' || o.number || ', ' || split_part(m.key, ':', 1) || ' of ' || m.amount_minor AS example
+    FROM money m JOIN books k ON k.tenant_id = m.tenant_id AND m.at >= k.since JOIN orders o ON o.id = m.order_id
+    LEFT JOIN journal_entries e ON e.tenant_id = m.tenant_id AND e.source_key = m.key
+    WHERE m.amount_minor > 0 AND m.amount_minor IS DISTINCT FROM (SELECT SUM(debit_minor) FROM journal_lines WHERE journal_entry_id = e.id)` },
+  { code: 'order_overpaid', about: 'No order has more money taken than its total, or more refunded than paid', sql: `
+    SELECT o.tenant_id, 'Order #' || o.number AS example FROM orders o
+    JOIN LATERAL (SELECT COALESCE(SUM(amount_minor), 0) AS paid FROM payments WHERE order_id = o.id AND status = 'captured') p ON true
+    JOIN LATERAL (SELECT COALESCE(SUM(amount_minor), 0) AS back FROM refunds WHERE order_id = o.id) r ON true
+    WHERE r.back > p.paid OR p.paid - r.back > CASE WHEN o.status = 'cancelled' THEN 0 ELSE o.total_minor END` },
+  { code: 'room_double_booked', about: 'No room has two guests, or two bookings for one night', sql: `
+    SELECT a.tenant_id, 'Bookings #' || a.number || ' and #' || b.number AS example FROM bookings a JOIN bookings b ON b.room_id = a.room_id AND b.number > a.number
+    WHERE a.status IN ('booked','in_house') AND b.status IN ('booked','in_house') AND (daterange(a.arrival, a.departure) && daterange(b.arrival, b.departure) OR (a.status = 'in_house' AND b.status = 'in_house'))` },
+  { code: 'table_double_booked', about: 'No table has two parties at one time', sql: `
+    SELECT a.tenant_id, 'Table ' || t.label AS example FROM reservations a JOIN reservations b ON b.table_id = a.table_id AND b.id > a.id JOIN dining_tables t ON t.id = a.table_id
+    WHERE a.status IN ('booked','seated') AND b.status IN ('booked','seated') AND (tstzrange(a.starts_at, a.ends_at) && tstzrange(b.starts_at, b.ends_at) OR (a.status = 'seated' AND b.status = 'seated'))` },
+  { code: 'guest_bills_in_books', about: 'Guest accounts and deposits in the books equal the guest bills', sql: `
+    WITH ${LEDGER}, ${BOOKS}, ${FOLIO}, bills AS (
+      SELECT tenant_id, SUM(balance) FILTER (WHERE status <> 'booked') AS owed, SUM(balance) FILTER (WHERE status = 'booked') AS deposits, MIN(first) AS first FROM folio GROUP BY tenant_id)
+    SELECT b.tenant_id, ${EARLIER('b.first')} || 'Books ' || COALESCE(g.net, 0) || ' and ' || COALESCE(d.net, 0) || ', bills ' || COALESCE(b.owed, 0) || ' and ' || COALESCE(b.deposits, 0) AS example
+    FROM bills b JOIN books k ON k.tenant_id = b.tenant_id
+    LEFT JOIN ledger g ON g.tenant_id = b.tenant_id AND g.code = '1150' LEFT JOIN ledger d ON d.tenant_id = b.tenant_id AND d.code = '2300'
+    WHERE COALESCE(g.net, 0) <> COALESCE(b.owed, 0) OR COALESCE(d.net, 0) <> COALESCE(b.deposits, 0)` },
+  { code: 'closed_bill_open', about: 'A finished booking owes nothing and is owed nothing', sql: `
+    WITH ${FOLIO} SELECT tenant_id, 'Booking #' || number || ' has ' || balance || ' left' AS example FROM folio WHERE status IN ('checked_out','cancelled','no_show') AND balance <> 0` },
+  { code: 'room_payment_lost', about: 'Every order signed to a room is on that guest\'s bill', sql: `
+    WITH signed AS (
+      SELECT p.tenant_id, p.booking_id, p.order_id, SUM(p.amount_minor - COALESCE((SELECT SUM(amount_minor) FROM refunds r WHERE r.payment_id = p.id), 0)) AS due
+      FROM payments p WHERE p.booking_id IS NOT NULL AND p.status = 'captured' GROUP BY 1, 2, 3)
+    SELECT s.tenant_id, 'Order #' || o.number AS example FROM signed s JOIN orders o ON o.id = s.order_id
+    WHERE s.due <> COALESCE((SELECT SUM(amount_minor) FROM folio_entries f WHERE f.booking_id = s.booking_id AND f.order_id = s.order_id), 0)` },
+  { code: 'night_not_charged', about: 'Nights that have passed are on the guest\'s bill', sql: `
+    SELECT b.tenant_id, 'Booking #' || b.number || ', night of ' || n.night AS example FROM booking_nights n JOIN bookings b ON b.id = n.booking_id JOIN tenants t ON t.id = b.tenant_id
+    WHERE NOT n.charged AND b.status = 'in_house' AND n.night < (now() AT TIME ZONE t.timezone - interval '3 hours')::date` },
+];
+
+// Holds a lock for its whole length, so several API instances never run it at once. The result is
+// kept for 90 days.
+export async function runMonitor(pool: pg.Pool): Promise<Problem[] | undefined> {
+  const started = Date.now();
+  return withPlatform(pool, async client => {
+    if (!(await client.query('SELECT pg_try_advisory_xact_lock(727002) AS mine')).rows[0].mine) return undefined;
+    const problems: Problem[] = [];
+    for (const c of CHECKS) {
+      const found = await client.query(`SELECT f.tenant_id, t.name, COUNT(*)::int AS n, MIN(f.example) AS example FROM (${c.sql}) f JOIN tenants t ON t.id = f.tenant_id GROUP BY f.tenant_id, t.name ORDER BY t.name`);
+      for (const r of found.rows) problems.push({ check: c.code, tenantId: r.tenant_id, tenant: r.name, count: r.n, example: r.example });
+    }
+    await client.query('INSERT INTO monitor_runs (took_ms, tenants, checks, problems) SELECT $1, COUNT(*), $2, $3 FROM tenants', [Date.now() - started, CHECKS.length, JSON.stringify(problems)]);
+    await client.query(`DELETE FROM monitor_runs WHERE at < now() - interval '90 days'`);
+    for (const p of problems) console.error(`MONITOR ${p.check}: ${p.tenantId} (${p.count}) ${p.example}`);
+    return problems;
+  }, { snapshot: true });
+}
+
+export async function latestRuns(pool: pg.Pool) {
+  return withPlatform(pool, async client => ({
+    checks: CHECKS.map(({ code, about }) => ({ code, about })),
+    runs: (await client.query(`SELECT floor(extract(epoch FROM at) * 1000)::float8 AS at, took_ms AS "tookMs", tenants, checks, problems FROM monitor_runs ORDER BY id DESC LIMIT 48`)).rows,
+  }));
+}

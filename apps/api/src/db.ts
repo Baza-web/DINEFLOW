@@ -49,8 +49,18 @@ export async function withTenant<T>(db: Db, tenantId: string, fn: (client: pg.Po
 // NULL-tenant_id platform-staff rows. Must only be reached after an app-layer permission
 // check (authorizePlatform) - RLS here is a backstop, not the primary gate, by design,
 // because "list/manage every tenant" has no single tenant to scope to.
-export async function withPlatform<T>(pool: pg.Pool, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
-  return transaction(pool, 'platform', fn);
+// With `snapshot`, everything `fn` reads is as of one moment, however long it takes.
+export async function withPlatform<T>(pool: pg.Pool, fn: (client: pg.PoolClient) => Promise<T>, opts: { snapshot?: boolean } = {}): Promise<T> {
+  return transaction(pool, 'platform', fn, opts.snapshot ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN');
+}
+
+// The database refuses overlapping bookings outright; this turns that refusal into an answer. `work`
+// must own its transaction, which the refusal has already ended.
+export async function overlapAs<T>(error: string, work: Promise<T>): Promise<T | { error: string }> {
+  try { return await work; } catch (e) {
+    if ((e as { code?: string }).code === '23P01') return { error };
+    throw e;
+  }
 }
 
 // Lets one event be recorded in two tenants' books or in neither: runs `fn` as another tenant inside
@@ -66,11 +76,11 @@ export async function asOtherTenant<T>(client: pg.PoolClient, tenantId: string, 
   return result;
 }
 
-async function transaction<T>(pool: pg.Pool, scope: string, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+async function transaction<T>(pool: pg.Pool, scope: string, fn: (client: pg.PoolClient) => Promise<T>, begin = 'BEGIN'): Promise<T> {
   const client = await pool.connect();
   let broken: Error | undefined;
   try {
-    await client.query('BEGIN');
+    await client.query(begin);
     await client.query('SELECT set_config($1, $2, true)', ['app.tenant_id', scope]);
     const result = await fn(client);
     await client.query('COMMIT');

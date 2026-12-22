@@ -48,13 +48,15 @@ export async function auditFor(pool: pg.Pool, tenantId: string, opts: { before?:
 }
 
 // ---------- Plans (global catalogue - seeded once, not tenant-scoped data) ----------
-export async function seedPlans(pool: pg.Pool, plans: { code: string; name: string; modules: string[]; limits: Record<string, number> }[]) {
+export interface Plan { code: string; name: string; modules: string[]; limits: Record<string, number>; priceUsdCents?: number }
+export async function seedPlans(pool: pg.Pool, plans: Plan[]) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     for (const p of plans) {
       const existing = await client.query('SELECT id FROM plans WHERE code = $1', [p.code]);
       const planId = existing.rows[0]?.id ?? (await client.query('INSERT INTO plans (code, name) VALUES ($1,$2) RETURNING id', [p.code, p.name])).rows[0].id;
+      await client.query('UPDATE plans SET name = $2, price_usd_cents = $3 WHERE id = $1', [planId, p.name, p.priceUsdCents ?? null]);
       await client.query('DELETE FROM plan_modules WHERE plan_id = $1', [planId]);
       for (const m of p.modules) await client.query('INSERT INTO plan_modules (plan_id, module) VALUES ($1,$2)', [planId, m]);
       await client.query('DELETE FROM plan_limits WHERE plan_id = $1', [planId]);
@@ -67,6 +69,15 @@ export async function seedPlans(pool: pg.Pool, plans: { code: string; name: stri
   } finally {
     client.release();
   }
+}
+
+// Cheapest first. Plans without a price are not for sale and come last.
+export async function listPlans(pool: pg.Pool) {
+  return (await pool.query(
+    `SELECT p.code, p.name, p.price_usd_cents AS "priceUsdCents",
+            ARRAY(SELECT module FROM plan_modules WHERE plan_id = p.id ORDER BY module) AS modules,
+            COALESCE((SELECT json_object_agg(limit_key, limit_value) FROM plan_limits WHERE plan_id = p.id), '{}') AS limits
+     FROM plans p WHERE p.active ORDER BY p.price_usd_cents NULLS LAST, p.code`)).rows;
 }
 
 async function planByCode(client: pg.PoolClient, code: string) {

@@ -7,7 +7,9 @@ import { procurementRoutes } from './procurement.ts';
 import { restaurantRoutes } from './restaurant.ts';
 import { reportRoutes } from './reports.ts';
 import { franchiseRoutes } from './franchise.ts';
+import { diningRoutes } from './dining.ts';
 import { hotelRoutes } from './hotel.ts';
+import { latestRuns, runMonitor } from './monitor.ts';
 import * as F from './foundation.ts';
 import { isCountry, isCurrency } from './validate.ts';
 
@@ -202,6 +204,10 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
           return send(res, 200, await F.listTenants(pool));
         }
 
+        if (route === 'GET /platform/plans') return send(res, 200, await F.listPlans(pool));
+        if (route === 'GET /platform/monitor') return send(res, 200, await latestRuns(pool));
+        if (route === 'POST /platform/monitor') { await runMonitor(pool); return send(res, 201, await latestRuns(pool)); }
+
         if (route === 'POST /platform/tenants') {
           const b = await readJson(req);
           const [name, country, currency, timezone, planCode, ownerEmail] =
@@ -373,6 +379,7 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
       if (await reportRoutes(deps, req, res, url)) return;
       if (await franchiseRoutes(deps, req, res, url.pathname)) return;
       if (await hotelRoutes(deps, req, res, url)) return;
+      if (await diningRoutes(deps, req, res, url)) return;
 
       send(res, 404, { error: 'not_found' });
     } catch (e) {

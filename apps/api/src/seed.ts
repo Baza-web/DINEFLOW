@@ -3,27 +3,19 @@ import { OWNER_PERMISSIONS } from './app.ts';
 import * as F from './foundation.ts';
 import * as RPG from './restaurant-pg.ts';
 
-// Three tiers spanning a single roadside stall up to a multi-million-dollar franchise group.
-// Pricing itself is still an Owner decision and lives outside this code (plans/modules/limits
-// are data, never hardcoded prices) - see docs/ARCHITECTURE.md for the reasoning.
-const DEFAULT_PLANS: { code: string; name: string; modules: string[]; limits: Record<string, number> }[] = [
-  // "Street": a single-outlet vendor (a roadside chai stall, a small cafe) - full tenant,
-  // just the sales/ordering core. No inventory/procurement/finance modules: this tier isn't
-  // doing formal costing or accounting, and forcing that complexity on them would be the
-  // opposite of "basic." Deliberately tight limits (1 outlet, 2 users) since this tier is
-  // priced for a single small operator, not a team.
-  { code: 'street', name: 'Street', modules: ['organisation', 'pos'], limits: { companies: 1, brands: 1, outlets: 1, users: 2 } },
-  // "Pro": a real multi-outlet restaurant business - full operational stack (inventory,
-  // procurement, finance) plus room to grow to several outlets/brands before Enterprise.
-  { code: 'pro', name: 'Pro', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance'], limits: { companies: 3, brands: 5, outlets: 10, users: 50 } },
-  // "Enterprise": multi-million-dollar franchise groups - no limits; franchise-specific
-  // modules (royalty engine, etc.) land here first once built. A franchisEE tenant also needs
-  // 'franchise' (to view its own agreement/statements) and 'finance' (so its real sales post to
-  // account 4000, which the royalty engine reads) - plan assignment is already a per-tenant
-  // platform-admin decision (setTenantPlan), not fixed by business size, so onboarding a
-  // franchisee under an agreement should put it on this plan too even if it's a small, single-
-  // outlet business. Documented operational note, not a code gap: see docs/ARCHITECTURE.md.
-  { code: 'enterprise', name: 'Enterprise', modules: ['organisation', 'pos', 'inventory', 'procurement', 'finance', 'franchise'], limits: {} },
+// One platform, from a roadside cart to a franchise network. A plan is data: the modules it includes,
+// how much of each thing it allows (no entry = no limit) and its monthly price in US cents.
+// The lowest and highest prices are Basith's; the three between are proposals. The website repeats this list
+// (apps/web/src/site/plans.ts) and a test keeps the two the same.
+export const DEFAULT_PLANS: F.Plan[] = [
+  // Carts, stalls, food-court counters: selling only, nothing to set up beyond a menu.
+  { code: 'street', name: 'Street', priceUsdCents: 900, modules: ['organisation', 'pos'], limits: { companies: 1, brands: 1, outlets: 1, users: 2 } },
+  { code: 'restaurant', name: 'Restaurant', priceUsdCents: 4900, modules: ['organisation', 'pos', 'dining', 'inventory'], limits: { companies: 1, brands: 1, outlets: 1, users: 15 } },
+  { code: 'pro', name: 'Pro', priceUsdCents: 19900, modules: ['organisation', 'pos', 'dining', 'inventory', 'procurement', 'finance'], limits: { companies: 3, brands: 5, outlets: 10, users: 50 } },
+  { code: 'hotel', name: 'Hotel', priceUsdCents: 59900, modules: ['organisation', 'pos', 'dining', 'inventory', 'procurement', 'finance', 'hotel'], limits: { companies: 3, brands: 5, outlets: 10, users: 150 } },
+  // A franchisee also needs 'franchise', to see its own agreement and statements, and 'finance', because
+  // royalties are worked out from sales in its ledger.
+  { code: 'enterprise', name: 'Enterprise', priceUsdCents: 150000, modules: ['organisation', 'pos', 'dining', 'inventory', 'procurement', 'finance', 'hotel', 'franchise'], limits: {} },
 ];
 
 export async function seedPlatform(pool: pg.Pool, email: string, password: string): Promise<F.PgUser> {

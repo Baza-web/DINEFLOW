@@ -5,7 +5,7 @@
 // Lock order: order -> booking -> room type -> room -> cash drawer -> stock -> journal.
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
-import { withPlatform, withTenant, type Db } from './db.ts';
+import { overlapAs, withPlatform, withTenant, type Db } from './db.ts';
 import { autoPost } from './finance.ts';
 import * as F from './foundation.ts';
 import { resolveGuest, type GuestInput } from './guests-pg.ts';
@@ -217,14 +217,6 @@ export async function availability(db: Db, tenantId: string, outletId: string, a
   });
 }
 
-// The database refuses overlapping stays outright; this turns that refusal into an answer. `work`
-// must own its transaction, which the refusal has already ended.
-async function overlapAs<T>(error: string, work: Promise<T>): Promise<T | Err> {
-  try { return await work; } catch (e) {
-    if ((e as { code?: string }).code === '23P01') return { error };
-    throw e;
-  }
-}
 
 // ---------- Bookings ----------
 export interface BookingInput {
