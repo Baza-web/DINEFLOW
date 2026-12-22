@@ -8,6 +8,7 @@ import { restaurantRoutes } from './restaurant.ts';
 import { reportRoutes } from './reports.ts';
 import { franchiseRoutes } from './franchise.ts';
 import * as F from './foundation.ts';
+import { isCountry, isCurrency } from './validate.ts';
 
 const TENANT_STATUSES = new Set(['trial', 'active', 'payment_pending', 'past_due', 'grace', 'suspended', 'cancelled', 'expired']);
 
@@ -51,12 +52,12 @@ class HttpError extends Error {
 
 // Malformed input is the caller's fault (400); anything unrecognised is ours (500, logged).
 // Postgres 22P02 = text that isn't a uuid/number, 22003 = number out of range, 22021 = invalid
-// byte sequence, 22008/22007 = impossible date. 23505 = a concurrent duplicate, so 409.
+// byte sequence, 22008/22007 = impossible date, 22001 = text too long. 23505 = a concurrent duplicate, so 409.
 function clientError(e: unknown): { status: number; code: string } | undefined {
   if (e instanceof HttpError) return { status: e.status, code: e.code };
   if (e instanceof SyntaxError) return { status: 400, code: 'bad_request' };
   const pgCode = (e as { code?: string } | null)?.code;
-  if (pgCode && ['22P02', '22003', '22021', '22007', '22008'].includes(pgCode)) return { status: 400, code: 'bad_request' };
+  if (pgCode && ['22P02', '22003', '22021', '22007', '22008', '22001'].includes(pgCode)) return { status: 400, code: 'bad_request' };
   if (pgCode === '23505') return { status: 409, code: 'conflict' };
   return undefined;
 }
@@ -68,6 +69,7 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
   const loginLimit = opts.loginLimit ?? 10;
   const tooManyAttempts = (key: string) => {
     const now = Date.now();
+    if (attempts.size > 5000) for (const [k, v] of attempts) if (v.resetAt < now) attempts.delete(k);
     const a = attempts.get(key);
     if (!a || a.resetAt < now) { attempts.set(key, { count: 1, resetAt: now + 60_000 }); return false; }
     return ++a.count > loginLimit;
@@ -112,7 +114,7 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
     const permissions = await F.permissionsForUser(pool, user);
     const modules = user.tenantId ? await F.tenantModules(pool, user.tenantId) : [];
     return {
-      token: issueToken(user, sat), tenantId: user.tenantId, tenantName: tenant?.name, email: user.email, plan: tenant?.plan,
+      token: issueToken(user, sat), userId: user.id, tenantId: user.tenantId, tenantName: tenant?.name, email: user.email, plan: tenant?.plan,
       timezone: tenant?.timezone, currency: tenant?.currency, permissions: [...permissions], modules,
     };
   }
@@ -149,15 +151,18 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
 
       if (route === 'POST /auth/login') {
         const { tenantId, email, password } = await readJson(req);
-        if (tooManyAttempts(`${req.socket.remoteAddress}|${String(email).toLowerCase()}`)) return send(res, 429, { error: 'too_many_attempts' });
+        if (typeof email !== 'string' || email.length > 254) return send(res, 401, { error: 'invalid_credentials' });
+        // Taken before the password is checked, so a password change in the meantime ends this session.
+        const startedAt = Date.now();
+        if (tooManyAttempts(`${req.socket.remoteAddress}|${email.toLowerCase()}`)) return send(res, 429, { error: 'too_many_attempts' });
         // Accept a tenant id, or an exact, unique tenant name (for the login form).
         const scope: string | null | undefined = tenantId === 'platform' ? null : str(tenantId);
-        const user = scope !== undefined && str(email) ? await F.findUserForLogin(pool, scope, email as string) : undefined;
+        const user = scope !== undefined && str(email) ? await F.findUserForLogin(pool, scope, email) : undefined;
         if (!user || !user.active || typeof password !== 'string' || !F.verifyPassword(password, user.passwordHash)) {
           return send(res, 401, { error: 'invalid_credentials' });
         }
         await F.logLogin(pool, user);
-        return send(res, 200, await sessionView(user, Date.now()));
+        return send(res, 200, await sessionView(user, startedAt));
       }
 
       if (route === 'POST /auth/refresh') {
@@ -194,6 +199,8 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
           if (!name || !country || !currency || !timezone || !planCode || !ownerEmail || typeof b.ownerPassword !== 'string' || b.ownerPassword.length < MIN_PASSWORD) {
             return send(res, 400, { error: 'invalid_input' });
           }
+          if (!isCountry(country) || !isCurrency(currency)) return send(res, 400, { error: 'invalid_country_or_currency' });
+          if (!(await F.isTimezone(pool, timezone))) return send(res, 400, { error: 'invalid_timezone' });
           const r = await F.createTenant(pool, admin, { name, country, currency, timezone, planCode, ownerEmail, ownerPassword: b.ownerPassword, ownerPermissions: [...OWNER_PERMISSIONS] });
           if ('error' in r) return send(res, 400, { error: r.error });
           return send(res, 201, r);
@@ -241,7 +248,9 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
         const b = await readJson(req);
         const name = str(b.name);
         if (!name) return send(res, 400, { error: 'invalid_name' });
-        const r = await F.createCompany(pool, ctx, { name, country: str(b.country), currency: str(b.currency) });
+        const country = str(b.country), currency = str(b.currency);
+        if ((country && !isCountry(country)) || (currency && !isCurrency(currency))) return send(res, 400, { error: 'invalid_country_or_currency' });
+        const r = await F.createCompany(pool, ctx, { name, country, currency });
         if ('error' in r) return send(res, 402, { error: r.error });
         return send(res, 201, r);
       }

@@ -9,7 +9,11 @@ import { withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 
 export interface SupplierRow { id: string; tenantId: string; name: string; contact?: string; active: boolean }
-export interface PoLineRow { ingredientId: string; qty: number; unitCostMinor: number; receivedQty: number }
+// receivedMinor is the value of what has arrived: its share of the line total, so that receiving a
+// line in parts always adds up to exactly the agreed price.
+export interface PoLineRow { ingredientId: string; qty: number; totalMinor: number; receivedQty: number; receivedMinor: number }
+
+export const lineValue = (l: { qty: number; totalMinor: number }, received: number) => Math.round((l.totalMinor * received) / l.qty);
 export interface PurchaseOrderRow {
   id: string; tenantId: string; number: number; supplierId: string; outletId: string;
   status: 'draft' | 'approved' | 'partial' | 'received' | 'cancelled';
@@ -19,11 +23,11 @@ export interface PurchaseOrderRow {
 const toSupplier = (r: { id: string; tenant_id: string; name: string; contact: string | null; active: boolean }): SupplierRow =>
   ({ id: r.id, tenantId: r.tenant_id, name: r.name, contact: r.contact ?? undefined, active: r.active });
 
-const toLine = (r: { ingredient_id: string; qty: string; unit_cost_minor: string; received_qty: string }): PoLineRow =>
-  ({ ingredientId: r.ingredient_id, qty: Number(r.qty), unitCostMinor: Number(r.unit_cost_minor), receivedQty: Number(r.received_qty) });
+const toLine = (r: { ingredient_id: string; qty: string; total_minor: string; received_qty: string }): PoLineRow => {
+  const line = { ingredientId: r.ingredient_id, qty: Number(r.qty), totalMinor: Number(r.total_minor), receivedQty: Number(r.received_qty) };
+  return { ...line, receivedMinor: lineValue(line, line.receivedQty) };
+};
 
-// totalMinor is derived from ordered qty x unit cost (never receivedQty), same as the
-// in-memory Store's view() - never stored redundantly.
 function buildView(
   row: { id: string; tenant_id: string; number: string; supplier_id: string; outlet_id: string; status: PurchaseOrderRow['status']; created_by: string; approved_by: string | null },
   lines: PoLineRow[],
@@ -31,13 +35,13 @@ function buildView(
   return {
     id: row.id, tenantId: row.tenant_id, number: Number(row.number), supplierId: row.supplier_id, outletId: row.outlet_id,
     status: row.status, createdBy: row.created_by, approvedBy: row.approved_by ?? undefined, lines,
-    totalMinor: lines.reduce((s, l) => s + l.qty * l.unitCostMinor, 0),
+    totalMinor: lines.reduce((s, l) => s + l.totalMinor, 0),
   };
 }
 
 async function linesFor(client: pg.PoolClient, poId: string): Promise<PoLineRow[]> {
   const r = await client.query(
-    'SELECT ingredient_id, qty, unit_cost_minor, received_qty FROM purchase_order_lines WHERE purchase_order_id = $1 ORDER BY id',
+    'SELECT ingredient_id, qty, total_minor, received_qty FROM purchase_order_lines WHERE purchase_order_id = $1 ORDER BY id',
     [poId],
   );
   return r.rows.map(toLine);
@@ -72,7 +76,7 @@ export async function listPurchaseOrders(pool: Db, tenantId: string): Promise<Pu
   return withTenant(pool, tenantId, async client => {
     const r = await client.query('SELECT * FROM purchase_orders ORDER BY number');
     const lines = await client.query(
-      'SELECT purchase_order_id, ingredient_id, qty, unit_cost_minor, received_qty FROM purchase_order_lines WHERE purchase_order_id = ANY($1) ORDER BY id',
+      'SELECT purchase_order_id, ingredient_id, qty, total_minor, received_qty FROM purchase_order_lines WHERE purchase_order_id = ANY($1) ORDER BY id',
       [r.rows.map(row => row.id)],
     );
     const byPo = Map.groupBy(lines.rows, l => l.purchase_order_id as string);
@@ -93,7 +97,7 @@ export async function lockPurchaseOrder(pool: Db, tenantId: string, id: string):
 export async function createPurchaseOrder(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
-  input: { supplierId: string; outletId: string; lines: { ingredientId: string; qty: number; unitCostMinor: number }[] },
+  input: { supplierId: string; outletId: string; lines: { ingredientId: string; qty: number; totalMinor: number }[] },
 ): Promise<PurchaseOrderRow> {
   return withTenant(pool, ctx.tenantId, async client => {
     const seq = await client.query(
@@ -113,8 +117,8 @@ export async function createPurchaseOrder(
 
     for (const l of input.lines) {
       await client.query(
-        'INSERT INTO purchase_order_lines (purchase_order_id, ingredient_id, qty, unit_cost_minor) VALUES ($1,$2,$3,$4)',
-        [poId, l.ingredientId, l.qty, l.unitCostMinor],
+        'INSERT INTO purchase_order_lines (purchase_order_id, ingredient_id, qty, total_minor) VALUES ($1,$2,$3,$4)',
+        [poId, l.ingredientId, l.qty, l.totalMinor],
       );
     }
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'po.create', entity: 'purchase_order', entityId: poId });
@@ -175,19 +179,19 @@ export async function recordReceipt(
 
 // ---------- Supplier invoices ----------
 export interface InvoiceRow {
-  id: string; supplierId: string; purchaseOrderId: string; purchaseOrderNumber: number; invoiceNumber: string;
+  id: string; supplierId: string; purchaseOrderId: string; purchaseOrderNumber: number; outletId: string; matchedMinor: number; invoiceNumber: string;
   invoiceDate: string; dueDate: string; totalMinor: number; paidMinor: number; status: 'unpaid' | 'part_paid' | 'paid';
 }
 
 const INVOICE_SELECT = `
-  SELECT i.id, i.supplier_id, i.purchase_order_id, po.number, i.invoice_number, i.invoice_date, i.due_date, i.total_minor,
+  SELECT i.id, i.supplier_id, i.purchase_order_id, po.number, po.outlet_id, i.invoice_number, i.invoice_date, i.due_date, i.total_minor, i.matched_minor,
          COALESCE((SELECT SUM(p.amount_minor) FROM supplier_payments p WHERE p.invoice_id = i.id), 0) AS paid_minor
   FROM supplier_invoices i JOIN purchase_orders po ON po.id = i.purchase_order_id`;
 
-function toInvoice(r: { id: string; supplier_id: string; purchase_order_id: string; number: string; invoice_number: string; invoice_date: string; due_date: string; total_minor: string; paid_minor: string }): InvoiceRow {
+function toInvoice(r: { id: string; supplier_id: string; purchase_order_id: string; number: string; invoice_number: string; invoice_date: string; due_date: string; total_minor: string; matched_minor: string; outlet_id: string; paid_minor: string }): InvoiceRow {
   const totalMinor = Number(r.total_minor), paidMinor = Number(r.paid_minor);
   return {
-    id: r.id, supplierId: r.supplier_id, purchaseOrderId: r.purchase_order_id, purchaseOrderNumber: Number(r.number),
+    id: r.id, supplierId: r.supplier_id, purchaseOrderId: r.purchase_order_id, purchaseOrderNumber: Number(r.number), outletId: r.outlet_id, matchedMinor: Number(r.matched_minor),
     invoiceNumber: r.invoice_number, invoiceDate: r.invoice_date, dueDate: r.due_date, totalMinor, paidMinor,
     status: paidMinor === 0 ? 'unpaid' : paidMinor < totalMinor ? 'part_paid' : 'paid',
   };
@@ -206,9 +210,10 @@ export async function lockInvoice(pool: Db, tenantId: string, id: string): Promi
   });
 }
 
-export async function invoicedMinorFor(pool: Db, tenantId: string, poId: string): Promise<number> {
+// Value of goods received on the order that invoices have already accounted for.
+export async function matchedMinorFor(pool: Db, tenantId: string, poId: string): Promise<number> {
   return withTenant(pool, tenantId, async client =>
-    Number((await client.query('SELECT COALESCE(SUM(total_minor), 0) AS s FROM supplier_invoices WHERE purchase_order_id = $1', [poId])).rows[0].s));
+    Number((await client.query('SELECT COALESCE(SUM(matched_minor), 0) AS s FROM supplier_invoices WHERE purchase_order_id = $1', [poId])).rows[0].s));
 }
 
 export async function invoiceNumberExists(pool: Db, tenantId: string, supplierId: string, invoiceNumber: string): Promise<boolean> {
@@ -219,13 +224,13 @@ export async function invoiceNumberExists(pool: Db, tenantId: string, supplierId
 export async function createInvoice(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
-  input: { supplierId: string; purchaseOrderId: string; invoiceNumber: string; invoiceDate: string; dueDate: string; totalMinor: number },
+  input: { supplierId: string; purchaseOrderId: string; invoiceNumber: string; invoiceDate: string; dueDate: string; totalMinor: number; matchedMinor: number },
 ): Promise<InvoiceRow> {
   return withTenant(pool, ctx.tenantId, async client => {
     const r = await client.query(
-      `INSERT INTO supplier_invoices (tenant_id, supplier_id, purchase_order_id, invoice_number, invoice_date, due_date, total_minor, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
-      [ctx.tenantId, input.supplierId, input.purchaseOrderId, input.invoiceNumber, input.invoiceDate, input.dueDate, input.totalMinor, ctx.user.id],
+      `INSERT INTO supplier_invoices (tenant_id, supplier_id, purchase_order_id, invoice_number, invoice_date, due_date, total_minor, created_by, matched_minor)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+      [ctx.tenantId, input.supplierId, input.purchaseOrderId, input.invoiceNumber, input.invoiceDate, input.dueDate, input.totalMinor, ctx.user.id, input.matchedMinor],
     );
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'invoice.create', entity: 'supplier_invoice', entityId: r.rows[0].id });
     return toInvoice((await client.query(`${INVOICE_SELECT} WHERE i.id = $1`, [r.rows[0].id])).rows[0]);

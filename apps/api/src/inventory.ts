@@ -38,6 +38,13 @@ const postVariance = (db: Db, tenantId: string, m: IPG.MovementRow, name: string
   return autoPost(db, tenantId, `Stock ${(m.reason ?? 'adjustment').replaceAll('_', ' ')}: ${name}`, 'stock_adjustment', `movement:${m.id}`, by, [[dr, 'dr', amount], [cr, 'cr', amount]]);
 };
 
+// See changeStock: replenishing stock that had gone negative corrects the cost already charged.
+export const postRestatement = (db: Db, tenantId: string, m: IPG.MovementRow, by: string) => {
+  const diff = m.restatedMinor ?? 0;
+  return autoPost(db, tenantId, 'Cost correction for stock used before it was booked in', 'stock_restatement', `restated:${m.id}`, by,
+    diff < 0 ? [['5000', 'dr', -diff], ['1200', 'cr', -diff]] : [['1200', 'dr', diff], ['5000', 'cr', diff]]);
+};
+
 export async function inventoryRoutes(d: Deps, req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, url: URL): Promise<boolean> {
   const { pool, authorize, send, readJson, str } = d;
   const route = `${req.method} ${url.pathname}`;
@@ -83,12 +90,20 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
       if (!posInt(qty) || !minor(totalCostMinor)) return bad();
       // Without a purchase order: paid on the spot, or left owing until an entry clears it.
       if (b.paidFrom !== undefined && !Object.hasOwn(PAID_FROM, String(b.paidFrom))) return bad();
+      if (b.fromDrawer !== undefined && (typeof b.fromDrawer !== 'boolean' || b.paidFrom !== 'cash')) return bad();
+      const fromDrawer = b.fromDrawer as boolean | undefined;
       const credit = b.paidFrom === undefined ? '2100' : PAID_FROM[String(b.paidFrom)];
       const m = await withTenant(pool, c.tenantId, async tx => {
+        if (b.paidFrom === 'cash') {
+          const refused = await RPG.payFromDrawer(tx, c, { outletId: outlet.id, kind: 'stock', amountMinor: totalCostMinor, reason: ing.name, fromDrawer });
+          if (refused) return refused;
+        }
         const receipt = await IPG.postReceipt(tx, c, { outletId: outlet.id, ingredientId: ing.id, qty, totalCostMinor, idempotencyKey: idem });
         await autoPost(tx, c.tenantId, `Stock received: ${ing.name}`, 'stock_receipt', `movement:${receipt.id}`, c.user.id, [['1200', 'dr', totalCostMinor], [credit, 'cr', totalCostMinor]]);
+        await postRestatement(tx, c.tenantId, receipt, c.user.id);
         return receipt;
       });
+      if ('error' in m) { send(res, 409, m); return true; }
       send(res, 201, m);
       return true;
     }
@@ -99,6 +114,7 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
     const m = await withTenant(pool, c.tenantId, async tx => {
       const adjustment = await IPG.postAdjustment(tx, c, { outletId: outlet.id, ingredientId: ing.id, qtyDelta, reason, idempotencyKey: idem });
       await postVariance(tx, c.tenantId, adjustment, ing.name, c.user.id);
+      await postRestatement(tx, c.tenantId, adjustment, c.user.id);
       return adjustment;
     });
     send(res, 201, m);
@@ -117,9 +133,14 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
     const to = await outletOf(c.tenantId, b.toOutletId);
     const ing = await IPG.getIngredient(pool, c.tenantId, String(b.ingredientId));
     if (!from || !to || !ing || from.id === to.id || !posInt(b.qty)) return bad();
-    const out = await IPG.postTransfer(pool, c, { fromOutletId: from.id, toOutletId: to.id, ingredientId: ing.id, qty: b.qty, idempotencyKeyOut: `${idem}:out`, idempotencyKeyIn: `${idem}:in` });
-    if ('error' in out) return bad(out.error);
-    send(res, 201, out);
+    const { qty } = b;
+    const moved = await withTenant(pool, c.tenantId, async tx => {
+      const r = await IPG.postTransfer(tx, c, { fromOutletId: from.id, toOutletId: to.id, ingredientId: ing.id, qty, idempotencyKeyOut: `${idem}:out`, idempotencyKeyIn: `${idem}:in` });
+      if (!('error' in r)) await postRestatement(tx, c.tenantId, r.in, c.user.id);
+      return r;
+    });
+    if ('error' in moved) return bad(moved.error);
+    send(res, 201, moved.out);
     return true;
   }
 
@@ -137,10 +158,11 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
     if (!outlet || !ing || !minor(countedQty)) return bad();
     const result = await withTenant(pool, c.tenantId, async tx => {
       const count = await IPG.postStockCount(tx, c, { outletId: outlet.id, ingredientId: ing.id, countedQty, idempotencyKey: idem });
-      if (count.movement) await postVariance(tx, c.tenantId, count.movement, ing.name, c.user.id);
+      await postVariance(tx, c.tenantId, count.movement, ing.name, c.user.id);
+      await postRestatement(tx, c.tenantId, count.movement, c.user.id);
       return count;
     });
-    send(res, result.movement ? 201 : 200, result);
+    send(res, 201, result);
     return true;
   }
 
@@ -183,13 +205,13 @@ export async function inventoryRoutes(d: Deps, req: import('node:http').Incoming
     const c = await authorize(req, MODULE, 'report.food_cost.view');
     if ('error' in c) return deny(c);
     const orders = await RPG.consumedOrdersForFoodCost(pool, c.tenantId);
-    const revenue = orders.reduce((s, o) => s + o.totalMinor, 0);
-    const cost = orders.reduce((s, o) => s + o.costMinor, 0);
+    const revenue = orders.reduce((s, o) => s + o.netMinor, 0);
+    const cost = orders.reduce((s, o) => s + o.costMinor, 0) + await IPG.restatedCost(pool, c.tenantId);
     const names = new Map(orders.flatMap(o => o.lines.map(l => [l.itemId, l.name] as const)));
     const recipes = await IPG.latestRecipes(pool, c.tenantId, [...names.keys()]);
     const itemsWithoutRecipe = [...names].filter(([id]) => !recipes.has(id)).map(([, name]) => name);
     send(res, 200, {
-      basis: 'actual consumption snapshots of orders started in the kitchen, at weighted-average cost',
+      basis: 'orders started in the kitchen and not cancelled, less refunds, at weighted-average ingredient cost',
       orders: orders.length, revenueMinor: revenue, costMinor: cost,
       grossProfitMinor: revenue - cost,
       foodCostBp: revenue ? Math.round((cost * 10000) / revenue) : null,

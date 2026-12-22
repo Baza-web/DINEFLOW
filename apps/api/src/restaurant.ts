@@ -30,11 +30,15 @@ const MODULE = 'pos';
 const ORDER_TRANSITIONS: Record<string, string[]> = {
   new: ['preparing', 'cancelled'],
   preparing: ['ready', 'cancelled'],
-  ready: ['completed'],
+  ready: ['completed', 'cancelled'],
   completed: [],
   cancelled: [],
 };
 const ORDER_TYPES = new Set(['dine_in', 'takeaway', 'delivery', 'pickup']);
+
+// Reasons to move cash in or out of a drawer, and the account the other side belongs to. The safe is
+// part of cash on hand, so moving money to or from it changes nothing in the books.
+const CASH_ACCOUNTS: Record<string, string | null> = { bank: '1020', expense: '6900', to_safe: null, from_safe: null };
 
 const cashOrClearing = (method: string) => (method === 'cash' ? '1000' : '1010');
 const postSale = (pool: Db, p: RPG.PaymentRow, by: string) =>
@@ -172,6 +176,9 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
         if (next === 'cancelled') {
           if (o.paidMinor > 0) return fail(409, 'refund_before_cancelling');
           await RPG.voidPendingPayments(tx, c.tenantId, o.id);
+          // The food was made and cannot go back on the shelf: it is waste, not cost of a sale.
+          const cost = o.costMinor ?? 0;
+          await autoPost(tx, c.tenantId, `Food wasted on cancelled order #${o.number}`, 'order_waste', `order_waste:${o.id}`, c.user.id, [['5100', 'dr', cost], ['5000', 'cr', cost]]);
         }
         await RPG.appendOrderStatus(tx, c.tenantId, o.id, next, c.user.id);
         if (next === 'preparing' || next === 'ready') await RPG.advanceTickets(tx, c.tenantId, o.id, next);
@@ -248,14 +255,22 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     }
   }
 
-  const verify = pathname.match(/^\/payments\/([\w-]+)\/verify$/);
+  // `verify` confirms a card or online payment; `void` drops one that was declined or abandoned, so
+  // the customer can pay another way.
+  const verify = pathname.match(/^\/payments\/([\w-]+)\/(verify|void)$/);
   if (verify && req.method === 'POST') {
     const c = await authorize(req, MODULE, 'pos.payment.verify');
     if ('error' in c) return deny(c);
     const r = await withTenant(pool, c.tenantId, async (tx): Promise<RPG.PaymentRow | Failure> => {
       const before = await RPG.getPayment(tx, c.tenantId, verify[1]);
       if (!before) return fail(404, 'not_found');
-      await RPG.lockOrder(tx, c.tenantId, before.orderId);
+      const o = (await RPG.lockOrder(tx, c.tenantId, before.orderId))!;
+      if (verify[2] === 'void') {
+        await RPG.voidPayment(tx, c, before.id);
+        const p = (await RPG.getPayment(tx, c.tenantId, before.id))!;
+        return p.status === 'captured' ? fail(409, 'payment_already_captured') : p;
+      }
+      if (o.status === 'cancelled') return fail(409, 'payment_voided');
       const captured = await RPG.capturePayment(tx, c, before.id); // stand-in for a verified gateway callback (Gap G3)
       const payment = (await RPG.getPayment(tx, c.tenantId, before.id))!;
       if (payment.status === 'voided') return fail(409, 'payment_voided');
@@ -280,9 +295,27 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     if (!isMinor(b.openingFloatMinor)) { send(res, 400, { error: 'invalid_input' }); return true; }
     const outlet = await F.getOutlet(pool, c.tenantId, String(b.outletId));
     if (!outlet) { send(res, 400, { error: 'invalid_outlet' }); return true; }
-    const r = await RPG.openShift(pool, c, outlet.id, b.openingFloatMinor);
+    const r = await RPG.openShift(pool, c, outlet.id, b.openingFloatMinor, str(b.note)?.slice(0, 200) ?? null);
     send(res, 'error' in r ? 409 : 201, r);
     return true;
+  }
+
+  const moving = pathname.match(/^\/shifts\/([\w-]+)\/cash$/);
+  if (moving && req.method === 'POST') {
+    const c = await authorize(req, MODULE, 'pos.shift.manage');
+    if ('error' in c) return deny(c);
+    const b = await readJson(req);
+    const key = str(b.idempotencyKey), kind = str(b.kind), reason = str(b.reason);
+    const { amountMinor } = b;
+    if (!key || !kind || !Object.hasOwn(CASH_ACCOUNTS, kind) || !reason || reason.length > 200 || !isPosInt(amountMinor)) { send(res, 400, { error: 'invalid_input' }); return true; }
+    const r = await withTenant(pool, c.tenantId, async (tx): Promise<RPG.ShiftRow | Failure> => {
+      const moved = await RPG.moveCash(tx, c, { shiftId: moving[1], kind: kind as RPG.CashKind, amountMinor, reason, idempotencyKey: key });
+      if ('error' in moved) return fail(moved.error === 'not_found' ? 404 : 409, moved.error);
+      const account = CASH_ACCOUNTS[kind];
+      if (account && moved.movementId) await autoPost(tx, c.tenantId, `${kind === 'bank' ? 'Cash banked' : 'Petty cash'}: ${reason}`, 'cash_movement', `cash:${moved.movementId}`, c.user.id, [[account, 'dr', amountMinor], ['1000', 'cr', amountMinor]]);
+      return moved.shift;
+    });
+    return reply(res, 201, r);
   }
 
   const closing = pathname.match(/^\/shifts\/([\w-]+)\/close$/);
@@ -292,13 +325,15 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     const b = await readJson(req);
     const { countedMinor } = b;
     const note = str(b.note) ?? null;
-    if (!isMinor(countedMinor)) { send(res, 400, { error: 'invalid_input' }); return true; }
+    const bankedMinor = b.bankedMinor ?? 0;
+    if (!isMinor(countedMinor) || !isMinor(bankedMinor) || bankedMinor > countedMinor) { send(res, 400, { error: 'invalid_input' }); return true; }
     const r = await withTenant(pool, c.tenantId, async (tx): Promise<RPG.ShiftRow | Failure> => {
-      const shift = await RPG.closeShift(tx, c, closing[1], countedMinor, note);
+      const shift = await RPG.closeShift(tx, c, closing[1], countedMinor, bankedMinor, note);
       if ('error' in shift) return fail(shift.error === 'not_found' ? 404 : 409, shift.error);
       const variance = shift.varianceMinor!;
       const [dr, cr] = variance < 0 ? ['5200', '1000'] : ['1000', '5200'];
       await autoPost(tx, c.tenantId, 'Cash drawer over/short', 'cash_shift', `shift:${shift.id}`, c.user.id, [[dr, 'dr', Math.abs(variance)], [cr, 'cr', Math.abs(variance)]]);
+      await autoPost(tx, c.tenantId, 'Cash banked at close', 'cash_banked', `banked:${shift.id}`, c.user.id, [['1020', 'dr', bankedMinor], ['1000', 'cr', bankedMinor]]);
       return shift;
     });
     return reply(res, 200, r);

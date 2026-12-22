@@ -13,3 +13,6 @@ export function dateRange(url: URL): { from: string; to: string } | undefined {
   const from = url.searchParams.get('from'), to = url.searchParams.get('to');
   return isDate(from) && isDate(to) && from <= to ? { from, to } : undefined;
 }
+
+export const isCountry = (v: string) => /^[A-Z]{2}$/.test(v);
+export const isCurrency = (v: string) => /^[A-Z]{3}$/.test(v);

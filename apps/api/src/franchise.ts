@@ -8,10 +8,10 @@ const MODULE = 'franchise';
 
 const AGREEMENT_ERROR_STATUS: Record<string, number> = {
   same_tenant: 400, unknown_tenant: 400, invalid_flat_rate: 400, flat_model_has_no_tiers: 400,
-  tiered_model_has_no_flat_rate: 400, invalid_tiers: 400, active_agreement_exists: 409,
+  tiered_model_has_no_flat_rate: 400, invalid_tiers: 400, currencies_differ: 400, active_agreement_exists: 409,
 };
 const COMPUTE_ERROR_STATUS: Record<string, number> = {
-  not_found: 404, forbidden: 403, agreement_not_active: 409, franchisee_finance_module_required: 409, period_already_computed: 409,
+  not_found: 404, forbidden: 403, agreement_not_active: 409, franchisee_finance_module_required: 409, period_already_computed: 409, period_not_finished: 409,
 };
 
 export async function franchiseRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {

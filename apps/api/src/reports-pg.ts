@@ -1,6 +1,6 @@
 // Read-only figures for the dashboard. "Sales" means money actually received (captured payments
-// less refunds) on the day it was received, in the tenant's own time zone - the same definition
-// the ledger uses, so the dashboard and the profit and loss statement always agree.
+// less refunds) on the day it was received, in the tenant's own time zone. The ledger posts sales the
+// same way, so the two agree unless someone posts to the sales accounts by hand.
 import { withTenant, type Db } from './db.ts';
 
 export interface DashboardAccess { inventory: boolean; purchasing: boolean; invoices: boolean; cash: boolean }
@@ -45,15 +45,15 @@ export async function dashboard(db: Db, tenantId: string, days: number, outletId
       [today, tz, days, outletId],
     )).rows.map(r => ({ itemId: r.item_id, name: r.name, qty: num(r.qty), valueMinor: num(r.value) }));
 
-    const money = (group: string) => client.query(
-      `SELECT ${group} AS key, SUM(x.net) AS net FROM (
+    const money = (group: string, name: string) => client.query(
+      `SELECT ${name} AS key, SUM(x.net) AS net FROM (
          SELECT p.order_id, p.method, p.amount_minor AS net FROM payments p
          WHERE p.status = 'captured' AND (p.captured_at AT TIME ZONE $2)::date > $1::date - $3::int
          UNION ALL
          SELECT r.order_id, p.method, -r.amount_minor FROM refunds r JOIN payments p ON p.id = r.payment_id
          WHERE (r.at AT TIME ZONE $2)::date > $1::date - $3::int
        ) x JOIN orders o ON o.id = x.order_id JOIN outlets ot ON ot.id = o.outlet_id
-       WHERE $4::uuid IS NULL OR o.outlet_id = $4 GROUP BY 1 ORDER BY 2 DESC`,
+       WHERE $4::uuid IS NULL OR o.outlet_id = $4 GROUP BY ${group} ORDER BY 2 DESC`,
       [today, tz, days, outletId],
     ).then(r => r.rows.map(x => ({ name: x.key as string, salesMinor: num(x.net) })));
 
@@ -77,7 +77,7 @@ export async function dashboard(db: Db, tenantId: string, days: number, outletId
     return {
       days, today: today as string, daily: current.map(({ orderValueMinor: _, ...d }) => d),
       current: total(current), previous: total(daily.slice(0, days)), todaySalesMinor: daily.at(-1)!.salesMinor, todayOrders: daily.at(-1)!.orders,
-      topItems, byMethod: await money('x.method'), byOutlet: await money('ot.name'), attention,
+      topItems, byMethod: await money('x.method', 'x.method'), byOutlet: await money('ot.id', 'ot.name'), attention,
     };
   });
 }

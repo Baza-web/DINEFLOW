@@ -25,7 +25,7 @@ export async function ensureAccounts(pool: Db, tenantId: string): Promise<void> 
 async function postJournal(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
-  e: { memo: string; lines: { accountId: string; debitMinor: number; creditMinor: number }[]; source: string; sourceKey?: string; reverses?: string },
+  e: { memo: string; lines: { accountId: string; debitMinor: number; creditMinor: number }[]; source: string; sourceKey?: string; reverses?: string; date?: string },
 ): Promise<FPG.JournalEntryRow | { error: string }> {
   if (e.lines.length < 2) return { error: 'needs_two_lines' };
   let dr = 0, cr = 0;
@@ -45,7 +45,7 @@ async function postJournal(
 // Automatic postings only run for tenants whose plan includes finance. Call it with the client of
 // the transaction that records the business event, so the event and its ledger entry are saved
 // together or not at all; for the same reason a rejected entry throws rather than being ignored.
-export async function autoPost(pool: Db, tenantId: string, memo: string, source: string, sourceKey: string, by: string, lines: [string, 'dr' | 'cr', number][]) {
+export async function autoPost(pool: Db, tenantId: string, memo: string, source: string, sourceKey: string, by: string, lines: [string, 'dr' | 'cr', number][], date?: string) {
   if (!(await F.planIncludesModule(pool, tenantId, MODULE)) || lines.every(l => l[2] === 0)) return;
   await ensureAccounts(pool, tenantId);
   const jl: { accountId: string; debitMinor: number; creditMinor: number }[] = [];
@@ -55,7 +55,7 @@ export async function autoPost(pool: Db, tenantId: string, memo: string, source:
     jl.push({ accountId: acc!.id, debitMinor: side === 'dr' ? amt : 0, creditMinor: side === 'cr' ? amt : 0 });
   }
   const ctx = { user: { id: by } as F.PgUser, tenantId };
-  const r = await postJournal(pool, ctx, { memo, lines: jl, source, sourceKey });
+  const r = await postJournal(pool, ctx, { memo, lines: jl, source, sourceKey, date });
   if ('error' in r) throw new Error(`Automatic posting ${sourceKey} rejected: ${r.error}`);
 }
 
@@ -97,10 +97,12 @@ export async function financeRoutes(d: Deps, req: IncomingMessage, res: ServerRe
     await ensureAccounts(pool, c.tenantId);
     const b = await readJson(req);
     const memo = str(b.memo);
-    if (!memo || !Array.isArray(b.lines)) return bad();
+    if (!memo || !Array.isArray(b.lines) || (b.date !== undefined && !isDate(b.date))) return bad();
+    const date = b.date as string | undefined;
+    if (date && date > await F.tenantToday(pool, c.tenantId)) return bad('date_in_future');
     const lines = (b.lines as Record<string, unknown>[]).map(l => ({ accountId: String(l?.accountId), debitMinor: (l?.debitMinor ?? 0) as number, creditMinor: (l?.creditMinor ?? 0) as number }));
     const key = str(b.idempotencyKey);
-    const r = await postJournal(pool, c, { memo, lines, source: 'manual', sourceKey: key && `manual:${key}` });
+    const r = await postJournal(pool, c, { memo, lines, source: 'manual', sourceKey: key && `manual:${key}`, date });
     if ('error' in r) return bad(r.error);
     send(res, 201, r);
     return true;
@@ -112,6 +114,9 @@ export async function financeRoutes(d: Deps, req: IncomingMessage, res: ServerRe
     const r = await withTenant(pool, c.tenantId, async tx => {
       const orig = await FPG.lockEntry(tx, c.tenantId, rev[1]!);
       if (!orig) return { error: 'not_found' };
+      // Sales, stock and supplier entries mirror a record elsewhere; undoing only the ledger side
+      // would make the two disagree. Those are corrected with a refund, a count and so on.
+      if (orig.source !== 'manual' && orig.source !== 'reversal') return { error: 'only_manual_entries' };
       if (orig.reversedBy || orig.reverses) return { error: 'already_reversed' };
       const reversal = await postJournal(tx, c, {
         memo: `Reversal of #${orig.number}`,

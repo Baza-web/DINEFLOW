@@ -22,8 +22,10 @@ export interface IngredientRow { id: string; tenantId: string; name: string; uni
 export interface StockRow { outletId: string; ingredientId: string; name: string; unit: string; qty: number; valueMinor: number; lastUnitCostMinor: number; low: boolean; negative: boolean }
 export interface MovementRow {
   id: string; tenantId: string; outletId: string; ingredientId: string;
-  type: 'receipt' | 'consumption' | 'adjustment' | 'transfer_out' | 'transfer_in';
+  type: 'receipt' | 'consumption' | 'adjustment' | 'transfer_out' | 'transfer_in' | 'revaluation';
   reason?: string; qty: number; valueMinor: number; ref?: string; by: string; at: number; idempotencyKey?: string;
+  // Set when this movement ended a spell of negative stock: how much the value on hand was restated by.
+  restatedMinor?: number;
 }
 export interface RecipeRow { itemId: string; version: number; lines: { ingredientId: string; qty: number }[]; at: number }
 
@@ -99,10 +101,6 @@ async function lockBalance(client: pg.PoolClient, outletId: string, ingredientId
   return { qty: Number(r.rows[0].qty), valueMinor: Number(r.rows[0].value_minor), lastUnitCostMinor: Number(r.rows[0].last_unit_cost_minor) };
 }
 
-function unitCostOf(bal: { qty: number; valueMinor: number; lastUnitCostMinor: number }): number {
-  return bal.qty > 0 ? bal.valueMinor / bal.qty : bal.lastUnitCostMinor;
-}
-
 async function insertMovement(
   client: pg.PoolClient,
   tenantId: string,
@@ -129,26 +127,49 @@ export async function listMovements(pool: Db, tenantId: string, limit: number): 
     (await client.query(`SELECT * FROM (SELECT ${MOVEMENT_COLS} FROM movements ORDER BY at DESC, id DESC LIMIT $1) recent ORDER BY at, id`, [limit])).rows.map(toMovement));
 }
 
-// Stock sold before it was received leaves the balance negative. A receipt first fills that gap,
-// at the cost those sales were already charged, so only what is really on the shelf keeps value.
+// The one place a stock balance changes, so that value_minor is always exactly the sum of the
+// movements and therefore equals account 1200. `valueMinor` is given when the cost is known (goods
+// arriving); otherwise the movement is valued at the average cost, or the last known cost once
+// there is none left.
+//
+// Stock may be sold before it is booked in, which leaves quantity and value negative at an
+// estimated cost. When stock next comes in, what is on hand is restated at the current cost and
+// the difference is recorded as its own movement; the caller posts it to cost of goods sold.
+async function changeStock(
+  client: pg.PoolClient,
+  ctx: { user: { id: string }; tenantId: string },
+  c: { outletId: string; ingredientId: string; type: MovementRow['type']; qty: number; valueMinor?: number; reason?: string; ref?: string; idempotencyKey?: string },
+): Promise<MovementRow> {
+  const bal = await lockBalance(client, c.outletId, c.ingredientId);
+  const average = bal.qty > 0 ? (bal.valueMinor * c.qty) / bal.qty : bal.lastUnitCostMinor * c.qty;
+  const valueMinor = c.valueMinor ?? (Math.round(average) || 0);
+  const unitCost = c.valueMinor === undefined ? bal.lastUnitCostMinor : c.valueMinor / c.qty;
+  const qty = bal.qty + c.qty;
+  const movement = await insertMovement(client, ctx.tenantId, { ...c, valueMinor, by: ctx.user.id });
+  let value = bal.valueMinor + valueMinor;
+  if (bal.qty < 0 && c.qty > 0) {
+    const restated = Math.round(unitCost * qty) - value;
+    if (restated !== 0) {
+      await insertMovement(client, ctx.tenantId, { outletId: c.outletId, ingredientId: c.ingredientId, type: 'revaluation', qty: 0, valueMinor: restated, ref: movement.id, by: ctx.user.id });
+      movement.restatedMinor = restated;
+      value += restated;
+    }
+  }
+  await client.query(
+    'UPDATE stock_balances SET qty = $1, value_minor = $2, last_unit_cost_minor = $3 WHERE outlet_id = $4 AND ingredient_id = $5',
+    [qty, value, unitCost, c.outletId, c.ingredientId],
+  );
+  return movement;
+}
+
 export async function postReceipt(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   input: { outletId: string; ingredientId: string; qty: number; totalCostMinor: number; ref?: string; idempotencyKey: string },
 ): Promise<MovementRow> {
   return withTenant(pool, ctx.tenantId, async client => {
-    const bal = await lockBalance(client, input.outletId, input.ingredientId);
-    const qty = bal.qty + input.qty;
-    const alreadyCharged = bal.qty < 0 ? Math.min(input.totalCostMinor, -bal.qty * bal.lastUnitCostMinor) : 0;
-    const value = qty > 0 ? bal.valueMinor + input.totalCostMinor - alreadyCharged : 0;
-    await client.query(
-      'UPDATE stock_balances SET qty = $1, value_minor = $2, last_unit_cost_minor = $3 WHERE outlet_id = $4 AND ingredient_id = $5',
-      [qty, value, Math.round(input.totalCostMinor / input.qty), input.outletId, input.ingredientId],
-    );
-    const m = await insertMovement(client, ctx.tenantId, {
-      outletId: input.outletId, ingredientId: input.ingredientId, type: 'receipt',
-      qty: input.qty, valueMinor: input.totalCostMinor, ref: input.ref, by: ctx.user.id, idempotencyKey: input.idempotencyKey,
-    });
+    const { totalCostMinor, ...rest } = input;
+    const m = await changeStock(client, ctx, { ...rest, type: 'receipt', valueMinor: totalCostMinor });
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'stock.receipt', entity: 'ingredient', entityId: input.ingredientId });
     return m;
   });
@@ -160,38 +181,26 @@ export async function postAdjustment(
   input: { outletId: string; ingredientId: string; qtyDelta: number; reason: string; idempotencyKey: string },
 ): Promise<MovementRow> {
   return withTenant(pool, ctx.tenantId, async client => {
-    const bal = await lockBalance(client, input.outletId, input.ingredientId);
-    const value = Math.round(unitCostOf(bal) * input.qtyDelta);
-    const newQty = bal.qty + input.qtyDelta;
-    const newValue = newQty > 0 ? Math.max(0, bal.valueMinor + value) : 0;
-    await client.query('UPDATE stock_balances SET qty = $1, value_minor = $2 WHERE outlet_id = $3 AND ingredient_id = $4', [newQty, newValue, input.outletId, input.ingredientId]);
-    const m = await insertMovement(client, ctx.tenantId, {
-      outletId: input.outletId, ingredientId: input.ingredientId, type: 'adjustment', reason: input.reason,
-      qty: input.qtyDelta, valueMinor: value, by: ctx.user.id, idempotencyKey: input.idempotencyKey,
-    });
+    const { qtyDelta, ...rest } = input;
+    const m = await changeStock(client, ctx, { ...rest, type: 'adjustment', qty: qtyDelta });
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'stock.adjustment', entity: 'ingredient', entityId: input.ingredientId });
     return m;
   });
 }
 
+// A count that matches is recorded too, so that a repeated request is recognised rather than
+// applied again to stock that has moved on.
 export async function postStockCount(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   input: { outletId: string; ingredientId: string; countedQty: number; idempotencyKey: string },
-): Promise<{ varianceQty: number; varianceValueMinor: number; movement?: MovementRow }> {
+): Promise<{ varianceQty: number; varianceValueMinor: number; movement: MovementRow }> {
   return withTenant(pool, ctx.tenantId, async client => {
+    const { countedQty, ...rest } = input;
     const bal = await lockBalance(client, input.outletId, input.ingredientId);
-    const variance = input.countedQty - bal.qty;
-    if (variance === 0) return { varianceQty: 0, varianceValueMinor: 0 };
-    const value = Math.round(unitCostOf(bal) * variance);
-    const newValue = input.countedQty > 0 ? Math.max(0, bal.valueMinor + value) : 0;
-    await client.query('UPDATE stock_balances SET qty = $1, value_minor = $2 WHERE outlet_id = $3 AND ingredient_id = $4', [input.countedQty, newValue, input.outletId, input.ingredientId]);
-    const m = await insertMovement(client, ctx.tenantId, {
-      outletId: input.outletId, ingredientId: input.ingredientId, type: 'adjustment', reason: 'count_correction',
-      qty: variance, valueMinor: value, by: ctx.user.id, idempotencyKey: input.idempotencyKey,
-    });
+    const movement = await changeStock(client, ctx, { ...rest, type: 'adjustment', reason: 'count_correction', qty: countedQty - bal.qty });
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'stock.count', entity: 'ingredient', entityId: input.ingredientId });
-    return { varianceQty: variance, varianceValueMinor: value, movement: m };
+    return { varianceQty: movement.qty, varianceValueMinor: movement.valueMinor, movement };
   });
 }
 
@@ -199,69 +208,41 @@ export async function postTransfer(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   input: { fromOutletId: string; toOutletId: string; ingredientId: string; qty: number; idempotencyKeyOut: string; idempotencyKeyIn: string },
-): Promise<MovementRow | { error: 'insufficient_stock' }> {
+): Promise<{ out: MovementRow; in: MovementRow } | { error: 'insufficient_stock' }> {
   return withTenant(pool, ctx.tenantId, async client => {
-    // Lock both sides' balance rows in a canonical order (by outlet id) regardless of
-    // transfer direction, so two concurrent transfers in OPPOSITE directions between the
-    // same pair of outlets can never deadlock on each other's locks.
-    const [firstOutlet, secondOutlet] = [input.fromOutletId, input.toOutletId].sort();
-    const firstBal = await lockBalance(client, firstOutlet, input.ingredientId);
-    const secondBal = firstOutlet === secondOutlet ? firstBal : await lockBalance(client, secondOutlet, input.ingredientId);
-    const src = firstOutlet === input.fromOutletId ? firstBal : secondBal;
-
+    // Checked before locking, because locking creates a balance row where there was none.
+    const enough = await client.query('SELECT 1 FROM stock_balances WHERE outlet_id = $1 AND ingredient_id = $2 AND qty >= $3', [input.fromOutletId, input.ingredientId, input.qty]);
+    if (!enough.rows[0]) return { error: 'insufficient_stock' as const };
+    // Both sides are locked in a fixed order, so transfers in opposite directions cannot deadlock.
+    for (const outletId of [input.fromOutletId, input.toOutletId].sort()) await lockBalance(client, outletId, input.ingredientId);
+    const src = await lockBalance(client, input.fromOutletId, input.ingredientId);
     if (src.qty < input.qty) return { error: 'insufficient_stock' as const };
-    const value = Math.round((src.valueMinor * input.qty) / src.qty);
-    // Matches the in-memory version exactly: unlike adjustments/counts/consumption, a
-    // transfer's source side is never clamped to >=0 and never zeroed at qty=0 - it's a
-    // plain subtraction, safe because `src.qty < input.qty` above already guarantees the
-    // result can't go negative (transfers, unlike sales, ARE blocked by insufficient stock).
-    const srcNewQty = src.qty - input.qty;
-    const srcNewValue = src.valueMinor - value;
-    await client.query('UPDATE stock_balances SET qty = $1, value_minor = $2 WHERE outlet_id = $3 AND ingredient_id = $4', [srcNewQty, srcNewValue, input.fromOutletId, input.ingredientId]);
 
-    const dstUnitCost = Math.round(value / input.qty);
-    await client.query(
-      `INSERT INTO stock_balances (tenant_id, outlet_id, ingredient_id, qty, value_minor, last_unit_cost_minor)
-       VALUES (current_setting('app.tenant_id')::uuid, $1, $2, $3, $4, $5)
-       ON CONFLICT (outlet_id, ingredient_id) DO UPDATE SET
-         qty = stock_balances.qty + EXCLUDED.qty,
-         value_minor = stock_balances.value_minor + EXCLUDED.value_minor,
-         last_unit_cost_minor = EXCLUDED.last_unit_cost_minor`,
-      [input.toOutletId, input.ingredientId, input.qty, value, dstUnitCost],
-    );
-
-    await insertMovement(client, ctx.tenantId, {
-      outletId: input.toOutletId, ingredientId: input.ingredientId, type: 'transfer_in',
-      qty: input.qty, valueMinor: value, ref: input.fromOutletId, by: ctx.user.id, idempotencyKey: input.idempotencyKeyIn,
-    });
-    const out = await insertMovement(client, ctx.tenantId, {
-      outletId: input.fromOutletId, ingredientId: input.ingredientId, type: 'transfer_out',
-      qty: -input.qty, valueMinor: -value, ref: input.toOutletId, by: ctx.user.id, idempotencyKey: input.idempotencyKeyOut,
-    });
+    const common = { ingredientId: input.ingredientId };
+    const out = await changeStock(client, ctx, { ...common, outletId: input.fromOutletId, type: 'transfer_out', qty: -input.qty, ref: input.toOutletId, idempotencyKey: input.idempotencyKeyOut });
+    const arrived = await changeStock(client, ctx, { ...common, outletId: input.toOutletId, type: 'transfer_in', qty: input.qty, valueMinor: -out.valueMinor, ref: input.fromOutletId, idempotencyKey: input.idempotencyKeyIn });
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'stock.transfer', entity: 'ingredient', entityId: input.ingredientId });
-    return out;
+    return { out, in: arrived };
   });
 }
 
-// Deducts one ingredient's worth of stock for a kitchen-started order and returns its cost.
+// Deducts one ingredient's worth of stock for a kitchen-started order and returns its cost. Sales
+// are never blocked for lack of stock; the shortfall is reported.
 export async function consumeIngredient(
   pool: Db,
   tenantId: string,
   input: { outletId: string; ingredientId: string; use: number; orderId: string; by: string },
 ): Promise<number> {
   return withTenant(pool, tenantId, async client => {
-    const bal = await lockBalance(client, input.outletId, input.ingredientId);
-    const unit = unitCostOf(bal);
-    const cost = Math.round(unit * input.use);
-    const newQty = bal.qty - input.use; // may go negative: sales are never blocked, the shortfall is reported
-    const newValue = newQty > 0 ? Math.max(0, bal.valueMinor - cost) : 0;
-    await client.query('UPDATE stock_balances SET qty = $1, value_minor = $2 WHERE outlet_id = $3 AND ingredient_id = $4', [newQty, newValue, input.outletId, input.ingredientId]);
-    await insertMovement(client, tenantId, {
-      outletId: input.outletId, ingredientId: input.ingredientId, type: 'consumption',
-      qty: -input.use, valueMinor: -cost, ref: input.orderId, by: input.by,
-    });
-    return cost;
+    const m = await changeStock(client, { user: { id: input.by }, tenantId }, { outletId: input.outletId, ingredientId: input.ingredientId, type: 'consumption', qty: -input.use, ref: input.orderId });
+    return -m.valueMinor || 0;
   });
+}
+
+// What restating negative stock has added to the cost of goods sold.
+export async function restatedCost(pool: Db, tenantId: string): Promise<number> {
+  return withTenant(pool, tenantId, async client =>
+    -Number((await client.query(`SELECT COALESCE(SUM(value_minor), 0) AS v FROM movements WHERE type = 'revaluation'`)).rows[0].v) || 0);
 }
 
 // ---------- Recipes ----------

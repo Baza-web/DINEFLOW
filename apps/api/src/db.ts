@@ -53,6 +53,19 @@ export async function withPlatform<T>(pool: pg.Pool, fn: (client: pg.PoolClient)
   return transaction(pool, 'platform', fn);
 }
 
+// Lets one event be recorded in two tenants' books or in neither: runs `fn` as another tenant inside
+// a transaction that is already open, then switches back. Only for a second party the caller has
+// already established (a franchise agreement links the two).
+export async function asOtherTenant<T>(client: pg.PoolClient, tenantId: string, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+  const original = openTenant.get(client);
+  if (original === undefined) throw new Error('asOtherTenant needs an open tenant transaction');
+  const scope = async (id: string) => { await client.query('SELECT set_config($1, $2, true)', ['app.tenant_id', id]); openTenant.set(client, id); };
+  await scope(tenantId);
+  const result = await fn(client);
+  await scope(original);
+  return result;
+}
+
 async function transaction<T>(pool: pg.Pool, scope: string, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
   let broken: Error | undefined;

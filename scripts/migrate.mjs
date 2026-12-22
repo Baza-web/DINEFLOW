@@ -10,6 +10,7 @@ import pg from 'pg';
 const migrationsDir = new URL('../db/migrations/', import.meta.url);
 
 export async function migrate(connectionString, { baseline, log = console.log } = {}) {
+  if (baseline !== undefined && !/^\d{4}$/.test(baseline)) throw new Error('--baseline takes the four-digit number of the last applied migration, e.g. 0008.');
   const db = new pg.Client({ connectionString });
   await db.connect();
   try {

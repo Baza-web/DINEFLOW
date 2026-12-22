@@ -293,9 +293,10 @@ export async function tenantModules(pool: pg.Pool, tenantId: string): Promise<st
   });
 }
 
+// Holds the subscription row, so that counting and then adding cannot be beaten by a second request.
 async function limitFor(client: pg.PoolClient, tenantId: string, key: string): Promise<number | undefined> {
   const r = await client.query(
-    `SELECT pl.limit_value FROM subscriptions s JOIN plan_limits pl ON pl.plan_id = s.plan_id WHERE s.tenant_id = $1 AND pl.limit_key = $2`,
+    `SELECT pl.limit_value FROM subscriptions s JOIN plan_limits pl ON pl.plan_id = s.plan_id WHERE s.tenant_id = $1 AND pl.limit_key = $2 FOR UPDATE OF s`,
     [tenantId, key],
   );
   return r.rows[0] ? Number(r.rows[0].limit_value) : undefined;
@@ -356,6 +357,15 @@ export async function createOutlet(pool: pg.Pool, ctx: { user: PgUser; tenantId:
 
 export async function listOutlets(pool: pg.Pool, tenantId: string) {
   return withTenant(pool, tenantId, async client => (await client.query('SELECT id, tenant_id AS "tenantId", company_id AS "companyId", brand_id AS "brandId", name FROM outlets ORDER BY name')).rows);
+}
+
+// The current calendar day where the tenant is.
+export async function tenantToday(pool: Db, tenantId: string): Promise<string> {
+  return withTenant(pool, tenantId, async client => (await client.query('SELECT (now() AT TIME ZONE timezone)::date AS today FROM tenants WHERE id = $1', [tenantId])).rows[0].today);
+}
+
+export async function isTimezone(pool: pg.Pool, name: string): Promise<boolean> {
+  return (await pool.query('SELECT 1 FROM pg_timezone_names WHERE name = $1', [name])).rows.length > 0;
 }
 
 export async function getOutlet(pool: Db, tenantId: string, id: string) {
@@ -461,9 +471,10 @@ type UserErr = { error: 'not_found' | 'cannot_change_own_access' | 'cannot_manag
 // Someone may only manage accounts whose permissions they hold themselves. Without this, a
 // supervisor able to reset passwords could take over the owner's account.
 async function manageableUser(client: pg.PoolClient, ctx: { user: PgUser; tenantId: string }, targetId: string): Promise<UserErr | undefined> {
-  if (targetId === ctx.user.id) return { error: 'cannot_change_own_access' };
   const target = await client.query('SELECT id FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE', [targetId, ctx.tenantId]);
   if (!target.rows[0]) return { error: 'not_found' };
+  // Compared after loading: the id in the URL may differ in letter case and still be the same person.
+  if (target.rows[0].id === ctx.user.id) return { error: 'cannot_change_own_access' };
   if (!(await canGrant(client, ctx.user, [...await permissionsOf(client, targetId)]))) return { error: 'cannot_manage_user_with_more_access' };
   return undefined;
 }

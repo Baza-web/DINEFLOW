@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/app.ts';
-import { createPool } from '../src/db.ts';
+import { createPool, withPlatform } from '../src/db.ts';
 import * as F from '../src/foundation.ts';
 
 const pool = createPool(process.env.DATABASE_URL ?? 'postgresql://dineflow:dineflow_dev@localhost:5432/dineflow_dev');
@@ -57,17 +57,29 @@ async function sell(t: Tenant, qty: number, key: string) {
   return item;
 }
 
-// Sales post with a real `now()` timestamp (finance's journal_entries.at), so a period window
-// must actually bound "now" rather than some arbitrary fixed calendar date - a hardcoded 2026
-// date range would silently miss every sale this test run actually creates. yesterday->tomorrow
-// safely brackets "now" regardless of exactly when the test runs, including across midnight.
+// Royalties can only be worked out for days that are over, while sales post at the moment they
+// happen. Tests sell as usual, then move the shop's ledger back ten days to land in this period.
 const iso = (d: Date) => d.toISOString().slice(0, 10);
 const now = new Date();
-const PERIOD_START = iso(new Date(now.getTime() - 86_400_000));
-const PERIOD_END = iso(new Date(now.getTime() + 86_400_000));
+const PERIOD_START = iso(new Date(now.getTime() - 13 * 86_400_000));
+const PERIOD_END = iso(new Date(now.getTime() - 7 * 86_400_000));
 // A period guaranteed to contain none of this run's sales - used to prove period scoping.
 const EMPTY_PERIOD_START = '2000-01-01';
 const EMPTY_PERIOD_END = '2000-01-02';
+
+const tenDaysAgo = (t: Tenant) => withPlatform(pool, async c => {
+  await c.query('ALTER TABLE journal_entries DISABLE TRIGGER journal_entries_no_change');
+  await c.query("UPDATE journal_entries SET at = at - interval '10 days' WHERE tenant_id = $1", [t.tenantId]);
+  await c.query('ALTER TABLE journal_entries ENABLE TRIGGER journal_entries_no_change');
+});
+const statement = async (hq: Tenant, shop: Tenant, agreementId: string, periodStart = PERIOD_START, periodEnd = PERIOD_END) => {
+  await tenDaysAgo(shop);
+  return api(hq.owner, 'POST', `/franchise/agreements/${agreementId}/royalty-statements`, { periodStart, periodEnd });
+};
+const net = async (t: Tenant, code: string) => {
+  const r = (await api(t.owner, 'GET', '/reports/trial-balance')).body.rows.find((x: any) => x.code === code);
+  return r ? r.debitMinor - r.creditMinor : 0;
+};
 
 async function createFlatAgreement(admin: string, franchisor: Tenant, franchisee: Tenant, rateBp = 500, minimumGuaranteedMinor?: number) {
   const r = await api(admin, 'POST', '/franchise/agreements', {
@@ -120,7 +132,7 @@ test('flat-rate royalty computes the right number and blocks double-computation 
   const agreement = await createFlatAgreement(admin, franchisor, franchisee, 500); // 5%
 
   await sell(franchisee, 10, 'flat'); // 10 * 100000 = 1,000,000 minor gross sales
-  const r = await api(franchisor.owner, 'POST', `/franchise/agreements/${agreement.id}/royalty-statements`, { periodStart: PERIOD_START, periodEnd: PERIOD_END });
+  const r = await statement(franchisor, franchisee, agreement.id);
   assert.equal(r.status, 201);
   assert.equal(r.body.grossSalesMinor, 1000000);
   assert.equal(r.body.computedRoyaltyMinor, 50000); // 5% of 1,000,000
@@ -144,7 +156,7 @@ test('minimum guarantee floor kicks in when computed royalty falls below it', as
   const agreement = await createFlatAgreement(admin, franchisor, franchisee, 500, 100000); // 5% with a 100,000 floor
 
   await sell(franchisee, 1, 'min'); // 100,000 gross -> 5% = 5,000, below the 100,000 floor
-  const r = await api(franchisor.owner, 'POST', `/franchise/agreements/${agreement.id}/royalty-statements`, { periodStart: PERIOD_START, periodEnd: PERIOD_END });
+  const r = await statement(franchisor, franchisee, agreement.id);
   assert.equal(r.status, 201);
   assert.equal(r.body.grossSalesMinor, 100000);
   assert.equal(r.body.computedRoyaltyMinor, 5000); // raw formula output, floor NOT yet applied
@@ -167,7 +179,7 @@ test('tiered royalty applies marginal rates per bracket, like a tax table', asyn
   const agreement = r0.body;
 
   await sell(franchisee, 25, 'tier'); // 25 * 100,000 = 2,500,000 gross
-  const r = await api(franchisor.owner, 'POST', `/franchise/agreements/${agreement.id}/royalty-statements`, { periodStart: PERIOD_START, periodEnd: PERIOD_END });
+  const r = await statement(franchisor, franchisee, agreement.id);
   assert.equal(r.status, 201);
   assert.equal(r.body.grossSalesMinor, 2500000);
   // 1,000,000*3% + 1,000,000*5% + 500,000*8% = 30,000 + 50,000 + 40,000 = 120,000
@@ -180,7 +192,7 @@ test('computing requires the franchisee tenant to carry the finance module', asy
   const franchisor = await onboard('nofin-hq');
   const franchisee = await onboard('nofin-store', 'pos-only'); // no finance module -> account 4000 never populated
   const agreement = await createFlatAgreement(admin, franchisor, franchisee, 500);
-  const r = await api(franchisor.owner, 'POST', `/franchise/agreements/${agreement.id}/royalty-statements`, { periodStart: PERIOD_START, periodEnd: PERIOD_END });
+  const r = await statement(franchisor, franchisee, agreement.id);
   assert.equal(r.status, 409);
   assert.equal(r.body.error, 'franchisee_finance_module_required');
 });
@@ -192,7 +204,7 @@ test('a third, unrelated tenant sees neither the agreement nor its statements', 
   const outsider = await onboard('iso-outsider');
   const agreement = await createFlatAgreement(admin, franchisor, franchisee);
   await sell(franchisee, 1, 'iso');
-  await api(franchisor.owner, 'POST', `/franchise/agreements/${agreement.id}/royalty-statements`, { periodStart: PERIOD_START, periodEnd: PERIOD_END });
+  await statement(franchisor, franchisee, agreement.id);
 
   assert.deepEqual((await api(outsider.owner, 'GET', '/franchise/agreements')).body, []);
   assert.deepEqual((await api(outsider.owner, 'GET', '/franchise/royalty-statements')).body, []);
@@ -262,8 +274,34 @@ test('royalty is due on sales less real refunds; a manual journal entry cannot l
     assert.equal((await api(franchisee.owner, 'POST', '/journal', { memo: 'x', lines: [{ accountId: id(code), debitMinor: 50000 }, { accountId: id('1000'), creditMinor: 50000 }] })).status, 201);
   }
   const agreement = await createFlatAgreement(franchisor.admin, franchisor, franchisee, 1000);
-  const st = (await api(franchisor.owner, 'POST', `/franchise/agreements/${agreement.id}/royalty-statements`, { periodStart: PERIOD_START, periodEnd: PERIOD_END })).body;
+  const st = (await statement(franchisor, franchisee, agreement.id)).body;
   assert.deepEqual([st.grossSalesMinor, st.royaltyDueMinor], [200000, 20000]);
   const seen = (await api(franchisor.owner, 'GET', '/franchise/agreements')).body[0];
   assert.equal(seen.counterpartName, 'refund-shop');
+});
+
+test('royalty periods cannot overlap or be unfinished, and both sides book what is due', async () => {
+  const hq = await onboard('book-hq'), shop = await onboard('book-shop');
+  await sell(shop, 2, 'b');
+  const accounts = (await api(shop.owner, 'GET', '/accounts')).body as any[];
+  const id = (code: string) => accounts.find(a => a.code === code).id;
+  const typo = (await api(shop.owner, 'POST', '/journal', { memo: 'typo', lines: [{ accountId: id('1000'), debitMinor: 900000 }, { accountId: id('4000'), creditMinor: 900000 }] })).body;
+  assert.equal((await api(shop.owner, 'POST', `/journal/${typo.id}/reverse`)).status, 201);
+  const agreement = await createFlatAgreement(hq.admin, hq, shop, 500);
+  const compute = (periodStart: string, periodEnd: string) => api(hq.owner, 'POST', `/franchise/agreements/${agreement.id}/royalty-statements`, { periodStart, periodEnd });
+
+  assert.equal((await compute(PERIOD_START, iso(new Date(now.getTime() + 86_400_000)))).body.error, 'period_not_finished');
+  const st = await statement(hq, shop, agreement.id);
+  assert.deepEqual([st.status, st.body.grossSalesMinor, st.body.royaltyDueMinor], [201, 200000, 10000], 'a reversed mistake is not billed');
+  assert.equal((await compute(iso(new Date(now.getTime() - 20 * 86_400_000)), PERIOD_START)).body.error, 'period_already_computed');
+  assert.equal((await compute(PERIOD_END, iso(new Date(now.getTime() - 5 * 86_400_000)))).body.error, 'period_already_computed');
+
+  assert.deepEqual([await net(hq, '1100'), await net(hq, '4200')], [10000, -10000]);
+  assert.deepEqual([await net(shop, '6400'), await net(shop, '2200')], [10000, -10000]);
+  const pl = (await api(hq.owner, 'GET', `/reports/profit-and-loss?from=${PERIOD_START}&to=${PERIOD_END}`)).body;
+  assert.equal(pl.revenueMinor, 10000, 'booked in the period it belongs to');
+  assert.equal((await Promise.all([1, 2, 3].map(() => compute('2001-01-01', '2001-01-31')))).filter(r => r.status === 201).length, 1);
+
+  const abroad = (await api(hq.admin, 'POST', '/platform/tenants', { name: 'abroad', country: 'AE', currency: 'AED', timezone: 'Asia/Dubai', planCode: 'enterprise', ownerEmail: 'o@abroad', ownerPassword: 'owner-pass-1' })).body.tenant;
+  assert.equal((await api(hq.admin, 'POST', '/franchise/agreements', { franchisorTenantId: hq.tenantId, franchiseeTenantId: abroad.id, royaltyModel: 'flat', flatRateBp: 500 })).body.error, 'currencies_differ');
 });

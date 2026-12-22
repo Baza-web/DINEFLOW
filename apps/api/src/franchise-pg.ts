@@ -15,7 +15,8 @@
 //   read returns a single aggregate, never raw rows, and (c) every other read in this module
 //   stays scoped to the caller's own tenant exactly like every other module in the codebase.
 import type pg from 'pg';
-import { withPlatform, withTenant } from './db.ts';
+import { asOtherTenant, withPlatform, withTenant, type Db } from './db.ts';
+import { autoPost } from './finance.ts';
 import * as F from './foundation.ts';
 
 export type RoyaltyModel = 'flat' | 'tiered';
@@ -34,8 +35,8 @@ export interface RoyaltyStatementRow {
 }
 export interface StatementWithRole extends RoyaltyStatementRow { role: 'franchisor' | 'franchisee' }
 
-type AgreementErr = { error: 'same_tenant' | 'unknown_tenant' | 'invalid_flat_rate' | 'flat_model_has_no_tiers' | 'tiered_model_has_no_flat_rate' | 'invalid_tiers' | 'active_agreement_exists' };
-type ComputeErr = { error: 'not_found' | 'forbidden' | 'agreement_not_active' | 'franchisee_finance_module_required' | 'period_already_computed' };
+type AgreementErr = { error: 'same_tenant' | 'unknown_tenant' | 'invalid_flat_rate' | 'flat_model_has_no_tiers' | 'tiered_model_has_no_flat_rate' | 'invalid_tiers' | 'currencies_differ' | 'active_agreement_exists' };
+type ComputeErr = { error: 'not_found' | 'forbidden' | 'agreement_not_active' | 'franchisee_finance_module_required' | 'period_not_finished' | 'period_already_computed' };
 
 function toTier(r: { tier_order: number; sales_from_minor: string; sales_to_minor: string | null; rate_bp: number }): TierRow {
   return { tierOrder: r.tier_order, salesFromMinor: Number(r.sales_from_minor), salesToMinor: r.sales_to_minor === null ? null : Number(r.sales_to_minor), rateBp: r.rate_bp };
@@ -101,8 +102,11 @@ export async function createAgreement(
   if (input.minimumGuaranteedMinor !== undefined && (!Number.isSafeInteger(input.minimumGuaranteedMinor) || input.minimumGuaranteedMinor < 0)) return { error: 'invalid_tiers' };
 
   return withPlatform(pool, async client => {
-    const t = await client.query('SELECT id FROM tenants WHERE id = ANY($1::uuid[])', [[input.franchisorTenantId, input.franchiseeTenantId]]);
+    const t = await client.query('SELECT id, currency FROM tenants WHERE id = ANY($1::uuid[])', [[input.franchisorTenantId, input.franchiseeTenantId]]);
     if (t.rows.length !== 2) return { error: 'unknown_tenant' as const };
+    // Royalties are worked out in the franchisee's currency and booked by both sides. Nothing here
+    // converts between currencies yet, so both must use the same one.
+    if (t.rows[0].currency !== t.rows[1].currency) return { error: 'currencies_differ' as const };
 
     const existing = await client.query(
       `SELECT 1 FROM franchise_agreements WHERE franchisor_tenant_id = $1 AND franchisee_tenant_id = $2 AND status = 'active'`,
@@ -170,8 +174,9 @@ export async function listAgreementsForTenant(pool: pg.Pool, tenantId: string): 
 // actually captured (restaurant.ts's postSale), so this figure already reflects real, settled
 // sales for the period, exactly as finance's own trial balance would show it. Customer refunds
 // are taken off, but only those made against a real order: a manual journal entry or a reversal
-// must not let a franchisee talk its own royalty down.
-async function grossSalesFor(pool: pg.Pool, franchiseeTenantId: string, periodStart: string, periodEnd: string): Promise<number> {
+// must not let a franchisee talk its own royalty down. A manual sale that was entered by mistake and
+// reversed counts for nothing either way.
+async function grossSalesFor(pool: Db, franchiseeTenantId: string, periodStart: string, periodEnd: string): Promise<number> {
   return withTenant(pool, franchiseeTenantId, async client => {
     const r = await client.query(
       `SELECT GREATEST(0, COALESCE(SUM(CASE WHEN a.code = '4000' THEN jl.credit_minor ELSE -jl.debit_minor END), 0)) AS total
@@ -179,6 +184,7 @@ async function grossSalesFor(pool: pg.Pool, franchiseeTenantId: string, periodSt
        JOIN journal_entries je ON je.id = jl.journal_entry_id
        JOIN accounts a ON a.id = jl.account_id
        WHERE (a.code = '4000' OR (a.code = '4100' AND je.source = 'refund'))
+         AND je.source <> 'reversal' AND NOT (je.source = 'manual' AND je.reversed_by IS NOT NULL)
          AND je.at >= ($1::date)::timestamp AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3)
          AND je.at < ($2::date + 1)::timestamp AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3)`,
       [periodStart, periodEnd, franchiseeTenantId],
@@ -227,28 +233,39 @@ export async function computeRoyaltyStatement(
   // rather than letting a zero slip through unexplained.
   if (!(await F.planIncludesModule(pool, agreement.franchiseeTenantId, 'finance'))) return { error: 'franchisee_finance_module_required' };
 
-  const grossSalesMinor = await grossSalesFor(pool, agreement.franchiseeTenantId, periodStart, periodEnd);
-  const computedRoyaltyMinor = agreement.royaltyModel === 'flat'
-    ? royaltyForFlat(agreement.flatRateBp!, grossSalesMinor)
-    : royaltyForTiers(agreement.tiers, grossSalesMinor);
-  const royaltyDueMinor = agreement.minimumGuaranteedMinor !== null ? Math.max(computedRoyaltyMinor, agreement.minimumGuaranteedMinor) : computedRoyaltyMinor;
+  if (periodEnd >= await F.tenantToday(pool, agreement.franchiseeTenantId)) return { error: 'period_not_finished' };
 
-  const result = await withTenant(pool, ctx.tenantId, async client => {
-    try {
-      const r = await client.query(
-        `INSERT INTO royalty_statements (agreement_id, period_start, period_end, gross_sales_minor, computed_royalty_minor, royalty_due_minor, computed_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-        [agreementId, periodStart, periodEnd, grossSalesMinor, computedRoyaltyMinor, royaltyDueMinor, ctx.user.id],
-      );
-      await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'royalty.compute', entity: 'royalty_statement', entityId: r.rows[0].id });
-      return toStatement(r.rows[0]);
-    } catch (e) {
-      if (e instanceof Error && 'code' in e && (e as { code: string }).code === '23505') return { error: 'period_already_computed' as const };
-      throw e;
-    }
+  return withTenant(pool, ctx.tenantId, async client => {
+    // Statements are permanent, so two for the same days would bill the same sales twice. The lock
+    // makes simultaneous requests for one agreement take turns.
+    await client.query('SELECT 1 FROM franchise_agreements WHERE id = $1 FOR UPDATE', [agreementId]);
+    const overlap = await client.query('SELECT 1 FROM royalty_statements WHERE agreement_id = $1 AND period_start <= $3 AND period_end >= $2', [agreementId, periodStart, periodEnd]);
+    if (overlap.rows[0]) return { error: 'period_already_computed' as const };
+
+    const grossSalesMinor = await asOtherTenant(client, agreement.franchiseeTenantId, tx => grossSalesFor(tx, agreement.franchiseeTenantId, periodStart, periodEnd));
+    const computedRoyaltyMinor = agreement.royaltyModel === 'flat'
+      ? royaltyForFlat(agreement.flatRateBp!, grossSalesMinor)
+      : royaltyForTiers(agreement.tiers, grossSalesMinor);
+    const royaltyDueMinor = Math.max(computedRoyaltyMinor, agreement.minimumGuaranteedMinor ?? 0);
+
+    const r = await client.query(
+      `INSERT INTO royalty_statements (agreement_id, period_start, period_end, gross_sales_minor, computed_royalty_minor, royalty_due_minor, computed_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [agreementId, periodStart, periodEnd, grossSalesMinor, computedRoyaltyMinor, royaltyDueMinor, ctx.user.id],
+    );
+    const statement = toStatement(r.rows[0]);
+    // Booked by both sides on the last day of the period it belongs to.
+    const book = (tx: pg.PoolClient, tenantId: string, dr: string, cr: string) =>
+      autoPost(tx, tenantId, `Royalty ${periodStart} to ${periodEnd}`, 'royalty', `royalty:${statement.id}`, ctx.user.id, [[dr, 'dr', royaltyDueMinor], [cr, 'cr', royaltyDueMinor]], periodEnd);
+    const audit = { userId: ctx.user.id, action: 'royalty.compute', entity: 'royalty_statement', entityId: statement.id };
+    await book(client, ctx.tenantId, '1100', '4200');
+    await F.log(client, { tenantId: ctx.tenantId, ...audit });
+    await asOtherTenant(client, agreement.franchiseeTenantId, async tx => {
+      await book(tx, agreement.franchiseeTenantId, '6400', '2200');
+      await F.log(tx, { tenantId: agreement.franchiseeTenantId, ...audit });
+    });
+    return statement;
   });
-  if (!('error' in result)) await F.logEvent(pool, agreement.franchiseeTenantId, { userId: ctx.user.id, action: 'royalty.compute', entity: 'royalty_statement', entityId: result.id });
-  return result;
 }
 
 // Either party may list: a franchisor sees every statement across all its franchisees (the

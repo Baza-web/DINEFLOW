@@ -245,7 +245,7 @@ async function receivedPo(t: T, name: string) {
   const manager = await login(t.tenantId, `m@${name}`, 'manager-pass-1');
   const po = (await api(t.owner, 'POST', '/purchase-orders', { supplierId: sup.id, outletId: t.outlet.id, lines: [{ ingredientId: beef.id, qty: 100, unitCostMinor: 50 }] })).body;
   await api(manager, 'POST', `/purchase-orders/${po.id}/approve`);
-  return { po, beef };
+  return { po, beef, manager };
 }
 
 test('two people receiving the same delivery at once cannot over-receive it', async () => {
@@ -350,4 +350,192 @@ test('menu items can be edited and taken off sale; the open list leaves out fini
   assert.deepEqual((await api(t.owner, 'GET', '/orders?open=true')).body.map((o: any) => o.id), [b.id]);
   assert.equal((await api(t.owner, 'GET', '/orders')).body.length, 2);
   assert.equal((await api(t.owner, 'GET', '/orders?limit=0')).status, 400);
+});
+
+// ---------- The books agree with the shelves and the drawer ----------
+const stockAt = async (t: T, outletId = t.outlet.id) => (await api(t.owner, 'GET', '/stock')).body.find((s: any) => s.outletId === outletId);
+const stockValue = async (t: T) => (await api(t.owner, 'GET', '/stock')).body.reduce((s: number, x: any) => s + x.valueMinor, 0);
+async function shelf(name: string) {
+  const t = await setup(name);
+  const beef = await ingredient(t);
+  await api(t.owner, 'POST', `/menu/items/${t.burger.id}/recipe`, { lines: [{ ingredientId: beef.id, qty: 10 }] });
+  const at = { outletId: t.outlet.id, ingredientId: beef.id };
+  return {
+    t, beef,
+    use: async (qty: number) => { for (let left = qty / 10; left > 0; left -= 99) await status(t, (await order(t, {}, Math.min(99, left))).body.id, 'preparing'); },
+    get: (qty: number, cost: number) => receive(t, beef.id, qty, cost),
+    count: (countedQty: number, idempotencyKey = key()) => api(t.owner, 'POST', '/stock/counts', { ...at, idempotencyKey, countedQty }),
+    adjust: (qtyDelta: number) => api(t.owner, 'POST', '/stock/adjustments', { ...at, idempotencyKey: key(), qtyDelta, reason: 'waste' }),
+    check: async (qty: number, valueMinor: number) => {
+      const s = await stockAt(t);
+      assert.deepEqual([s.qty, s.valueMinor], [qty, valueMinor]);
+      assert.equal(await bal(t, '1200'), valueMinor, 'ledger equals stock');
+    },
+  };
+}
+
+test('stock that went negative is valued correctly again, whatever replenishes it', async () => {
+  const [a, b, c, d, e, f] = await Promise.all(['neg-count', 'neg-average', 'neg-fraction', 'neg-rise', 'neg-fall', 'neg-first'].map(shelf));
+  await a.get(100, 1000); await a.use(250); await a.check(-150, -1500); await a.count(50); await a.check(50, 500);
+  await b.get(100, 1000); await b.get(100, 2000); await b.use(300); await b.get(200, 4000); await b.check(100, 2000);
+  assert.equal(await bal(b.t, '5000'), 5000, '100 at 10 and 200 at 20');
+  await c.get(1000, 1490); await c.use(1500); await c.get(1000, 1490); await c.check(500, 745);
+  await d.get(100, 1000); await d.use(200); await d.get(50, 1000); await d.get(100, 2000); await d.check(50, 1000);
+  await e.get(100, 2000); await e.use(200); await e.get(110, 1100); await e.check(10, 100);
+  await f.use(100); await f.get(200, 2000); await f.check(100, 1000);
+  assert.equal(await bal(f.t, '5000'), 1000, 'food sold before its price was known is charged once it is');
+  const report = (await api(f.t.owner, 'GET', '/reports/food-cost')).body;
+  assert.equal(report.costMinor, 1000);
+});
+
+test('a transfer into an outlet with negative stock keeps every balance equal to the ledger', async () => {
+  const { t, beef, get } = await shelf('neg-transfer');
+  const kandy = (await api(t.owner, 'POST', '/outlets', { name: 'Kandy' })).body;
+  await receive(t, beef.id, 10, 100, { outletId: kandy.id });
+  await status(t, (await order(t, { outletId: kandy.id }, 11)).body.id, 'preparing');
+  await get(500, 7500);
+  const move = (qty: number) => api(t.owner, 'POST', '/stock/transfers', { idempotencyKey: key(), fromOutletId: t.outlet.id, toOutletId: kandy.id, ingredientId: beef.id, qty });
+  assert.equal((await move(50)).status, 201);
+  assert.equal(await bal(t, '1200'), await stockValue(t));
+  assert.equal((await move(100)).status, 201);
+  const k = await stockAt(t, kandy.id);
+  assert.deepEqual([k.qty, k.valueMinor], [50, 750]);
+  assert.equal(await bal(t, '1200'), await stockValue(t));
+
+  const galle = (await api(t.owner, 'POST', '/outlets', { name: 'Galle' })).body;
+  assert.equal((await api(t.owner, 'POST', '/stock/transfers', { idempotencyKey: key(), fromOutletId: galle.id, toOutletId: kandy.id, ingredientId: beef.id, qty: 1 })).body.error, 'insufficient_stock');
+  assert.equal(await stockAt(t, galle.id), undefined, 'a refused transfer leaves nothing behind');
+});
+
+test('any mixture of receipts, sales, waste and counts leaves stock and ledger equal', async () => {
+  const s = await shelf('neg-mixture');
+  let seed = 7;
+  const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  for (let i = 0; i < 60; i++) {
+    const pick = rnd(5);
+    if (pick <= 1) await s.get(1 + rnd(400), rnd(9000));
+    else if (pick === 2) await s.use(10 * (1 + rnd(40)));
+    else if (pick === 3) await s.adjust(-(1 + rnd(60)));
+    else await s.count(rnd(300));
+    const row = await stockAt(s.t);
+    assert.equal(await bal(s.t, '1200'), row.valueMinor, `step ${i}`);
+    if (row.qty >= 0) assert.ok(row.valueMinor >= 0, `step ${i}: value ${row.valueMinor} for ${row.qty}`);
+    if (row.qty === 0) assert.equal(row.valueMinor, 0, `step ${i}`);
+  }
+});
+
+test('a count that matched is not applied again when the request is repeated', async () => {
+  const s = await shelf('count-repeat');
+  await s.get(100, 1000);
+  assert.equal((await s.count(100, 'same')).body.varianceQty, 0);
+  await s.use(10);
+  assert.equal((await s.count(100, 'same')).status, 200);
+  await s.check(90, 900);
+});
+
+test('cash paid out of the drawer is expected to be missing from it', async () => {
+  const t = await setup('drawer-out');
+  const { po, beef } = await receivedPo(t, 'drawer-out');
+  const pepper = await ingredient(t, 'Pepper');
+  assert.equal((await receive(t, pepper.id, 1, 10, { paidFrom: 'cash', fromDrawer: true })).body.error, 'no_open_shift');
+  const shift = (await api(t.owner, 'POST', '/shifts', { outletId: t.outlet.id, openingFloatMinor: 10000 })).body;
+  await pay(t, (await order(t, {}, 5)).body.id, 5000);
+  await receive(t, pepper.id, 10, 800, { paidFrom: 'cash' });
+  await receive(t, pepper.id, 10, 700, { paidFrom: 'cash', fromDrawer: false });
+  await api(t.owner, 'POST', `/purchase-orders/${po.id}/receive`, { idempotencyKey: key(), lines: [{ ingredientId: beef.id, qty: 100 }] });
+  const inv = (await api(t.owner, 'POST', '/supplier-invoices', { purchaseOrderId: po.id, invoiceNumber: 'D1', invoiceDate: '2026-12-01', dueDate: '2026-12-31', totalMinor: 5000 })).body;
+  const settle = { amountMinor: 3000, method: 'cash', idempotencyKey: 'sp' };
+  for (let i = 0; i < 2; i++) assert.equal((await api(t.owner, 'POST', `/supplier-invoices/${inv.id}/payments`, settle)).status, 200);
+  const cash = (kind: string, amountMinor: number, idempotencyKey = key()) => api(t.owner, 'POST', `/shifts/${shift.id}/cash`, { kind, amountMinor, reason: 'test', idempotencyKey });
+  assert.equal((await cash('expense', 200, 'pc')).status, 201);
+  assert.equal((await cash('expense', 200, 'pc')).body.expectedMinor, 11000, 'a repeat is not taken twice');
+  await cash('bank', 4000); await cash('to_safe', 1000); await cash('from_safe', 500);
+  assert.equal((await cash('supplier', 1)).status, 400);
+
+  const closed = (await api(t.owner, 'POST', `/shifts/${shift.id}/close`, { countedMinor: 6500, bankedMinor: 1500 })).body;
+  assert.deepEqual([closed.expectedMinor, closed.varianceMinor, closed.bankedMinor], [6500, 0, 1500]);
+  assert.equal(await bal(t, '5200'), 0);
+  assert.equal(await bal(t, '6900'), 200);
+  assert.equal(await bal(t, '1020'), 5500);
+  assert.equal(await bal(t, '1000'), 5000 - 800 - 700 - 3000 - 200 - 5500);
+  assert.equal((await cash('bank', 1)).body.error, 'shift_already_closed');
+
+  const reopen = (openingFloatMinor: number, note?: string) => api(t.owner, 'POST', '/shifts', { outletId: t.outlet.id, openingFloatMinor, note });
+  assert.equal((await reopen(4000)).body.error, 'float_differs_from_last_count');
+  assert.equal((await reopen(4000, 'took 1000 for change')).body.openingNote, 'took 1000 for change');
+});
+
+test('a declined card payment can be dropped so the customer can pay another way', async () => {
+  const t = await setup('void');
+  const o = (await order(t)).body;
+  const card = (await pay(t, o.id, 1000, 'card')).body;
+  assert.equal((await pay(t, o.id, 1000)).status, 409);
+  assert.equal((await api(t.owner, 'POST', `/payments/${card.id}/void`)).body.status, 'voided');
+  assert.equal((await api(t.owner, 'POST', `/payments/${card.id}/verify`)).status, 409);
+  const cash = (await pay(t, o.id, 1000)).body;
+  assert.equal((await api(t.owner, 'POST', `/payments/${cash.id}/void`)).body.error, 'payment_already_captured');
+  assert.equal(await bal(t, '4000'), -1000);
+});
+
+test('food made for a cancelled order becomes waste, and refunds count in the food cost report', async () => {
+  const { t, get } = await shelf('walkout');
+  await get(1000, 10000);
+  const a = (await order(t, {}, 2)).body, b = (await order(t, {}, 2)).body;
+  for (const o of [a, b]) await status(t, o.id, 'preparing');
+  await status(t, a.id, 'ready');
+  assert.equal((await status(t, a.id, 'cancelled')).status, 200, 'a customer can walk out after the food is ready');
+  assert.deepEqual([await bal(t, '5000'), await bal(t, '5100')], [200, 200]);
+  const p = (await pay(t, b.id, 2000)).body;
+  await refund(t, b.id, p.id, 500);
+  const r = (await api(t.owner, 'GET', '/reports/food-cost')).body;
+  assert.deepEqual([r.revenueMinor, r.costMinor], [1500, 200]);
+});
+
+test('purchase orders priced by the line keep fractions of a cent per gram exact', async () => {
+  const t = await setup('gram-price');
+  const { manager } = await receivedPo(t, 'gram-price');
+  const sugar = await ingredient(t, 'Sugar');
+  const supplierId = (await api(t.owner, 'GET', '/suppliers')).body[0].id;
+  const po = (await api(t.owner, 'POST', '/purchase-orders', { supplierId, outletId: t.outlet.id, lines: [{ ingredientId: sugar.id, qty: 50000, totalMinor: 1277500 }] })).body;
+  assert.equal(po.totalMinor, 1277500);
+  await api(manager, 'POST', `/purchase-orders/${po.id}/approve`);
+  for (const qty of [16667, 16667, 16666]) assert.equal((await api(t.owner, 'POST', `/purchase-orders/${po.id}/receive`, { idempotencyKey: key(), lines: [{ ingredientId: sugar.id, qty }] })).status, 200);
+  assert.equal(await bal(t, '1200'), 1277500);
+  assert.equal((await api(t.owner, 'POST', '/supplier-invoices', { purchaseOrderId: po.id, invoiceNumber: 'S1', invoiceDate: '2026-12-01', dueDate: '2026-12-31', totalMinor: 1277500 })).status, 201);
+  assert.equal(await bal(t, '2100'), 0);
+});
+
+test('a supplier price difference is accepted on purpose, by an approver when it costs more', async () => {
+  const t = await setup('price-diff');
+  const { po, beef, manager } = await receivedPo(t, 'price-diff');
+  const role = (await api(t.owner, 'POST', '/roles', { name: 'Payables', permissions: ['proc.po.approve', 'proc.invoice.create'] })).body;
+  await api(t.owner, 'POST', '/users', { email: 'ap@price-diff', password: 'payables-pass', roleIds: [role.id] });
+  const payables = await login(t.tenantId, 'ap@price-diff', 'payables-pass');
+  const receivePo = (qty: number) => api(t.owner, 'POST', `/purchase-orders/${po.id}/receive`, { idempotencyKey: key(), lines: [{ ingredientId: beef.id, qty }] });
+  const inv = (token: string, invoiceNumber: string, totalMinor: number, acceptDifference?: boolean) =>
+    api(token, 'POST', '/supplier-invoices', { purchaseOrderId: po.id, invoiceNumber, invoiceDate: '2026-12-01', dueDate: '2026-12-31', totalMinor, acceptDifference });
+  await receivePo(60);
+  assert.equal((await inv(t.owner, 'P1', 2900, true)).body.matchedMinor, 3000);
+  assert.deepEqual([await bal(t, '2100'), await bal(t, '5050'), await bal(t, '2000')], [0, -100, -2900]);
+  await receivePo(40);
+  assert.equal((await inv(payables, 'P2', 2050)).body.error, 'exceeds_received_value');
+  assert.equal((await inv(t.owner, 'P2', 2050, true)).body.error, 'higher_price_needs_approver', 'the person who raised the order');
+  assert.equal((await inv(payables, 'P2', 2050, true)).status, 201);
+  assert.deepEqual([await bal(t, '2100'), await bal(t, '5050'), await bal(t, '2000')], [0, -50, -4950]);
+  assert.equal((await inv(payables, 'P3', 1, true)).status, 409, 'nothing left to invoice');
+  assert.equal((await api(manager, 'GET', '/supplier-invoices')).status, 403);
+});
+
+test('only manual entries can be reversed, and an expense can be dated to the day it belongs to', async () => {
+  const t = await setup('manual-only');
+  await pay(t, (await order(t)).body.id, 1000);
+  const sale = (await api(t.owner, 'GET', '/journal')).body.at(-1);
+  assert.equal((await api(t.owner, 'POST', `/journal/${sale.id}/reverse`)).body.error, 'only_manual_entries');
+  const acc = (await api(t.owner, 'GET', '/accounts')).body as any[];
+  const id = (code: string) => acc.find(a => a.code === code).id;
+  const rent = (date?: string) => api(t.owner, 'POST', '/journal', { memo: 'Rent', date, lines: [{ accountId: id('6100'), debitMinor: 1500 }, { accountId: id('1020'), creditMinor: 1500 }] });
+  assert.equal((await rent('2020-11-30')).status, 201);
+  assert.equal((await api(t.owner, 'GET', '/reports/profit-and-loss?from=2020-11-30&to=2020-11-30')).body.expensesMinor, 1500);
+  assert.equal((await rent('2099-01-01')).body.error, 'date_in_future');
+  assert.equal((await rent('2020-02-30')).status, 400);
 });

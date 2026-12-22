@@ -114,3 +114,26 @@ test('the activity log is newest first, paged, per tenant, and needs permission'
   const staff = await t.addUser('staff@s5', ['iam.user.view']);
   assert.equal((await api(staff.token, 'GET', '/audit')).status, 403);
 });
+
+test('writing your own user id in capitals does not get round the current-password check', async () => {
+  const t = await setup('s6');
+  assert.equal((await api(t.owner, 'POST', `/users/${t.ownerId.toUpperCase()}/password`, { password: 'no-check-pass' })).body.error, 'cannot_change_own_access');
+  assert.equal((await api(t.owner, 'POST', `/users/${t.ownerId.toUpperCase()}/deactivate`)).body.error, 'cannot_change_own_access');
+  assert.equal((await login(t.tenantId, 'o@s6', 'owner-pass-1')).status, 200);
+});
+
+test('a plan limit holds when several people are added at the same moment', async () => {
+  const t = await setup('s7');
+  const add = (n: number) => api(t.owner, 'POST', '/users', { email: `u${n}@s7`, password: 'first-pass-1', roleIds: [] });
+  const results = await Promise.all([1, 2, 3, 4, 5, 6].map(add));
+  assert.equal(results.filter(r => r.status === 201).length, 2, 'three allowed, one is the owner');
+});
+
+test('a tenant needs a real time zone, country and currency; oversized input is refused politely', async () => {
+  const admin = (await login('platform', 'root@dineflow', 'platform-pass')).body.token;
+  const make = (over: object) => api(admin, 'POST', '/platform/tenants', { name: 'z', country: 'LK', currency: 'LKR', timezone: 'Asia/Colombo', planCode: 'pro', ownerEmail: 'o@z', ownerPassword: 'owner-pass-1', ...over });
+  assert.equal((await make({ timezone: 'Mars/Base' })).body.error, 'invalid_timezone');
+  assert.equal((await make({ currency: 'rupees' })).body.error, 'invalid_country_or_currency');
+  assert.equal((await make({ country: 'Sri Lanka' })).body.error, 'invalid_country_or_currency');
+  assert.equal((await login('platform', 'x'.repeat(5000), 'p')).status, 401);
+});

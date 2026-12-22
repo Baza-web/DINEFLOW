@@ -31,19 +31,24 @@ const DEFAULT_COA: [string, string, AccountType][] = [
   ['1000', 'Cash on hand', 'asset'],
   ['1010', 'Card & online clearing', 'asset'],
   ['1020', 'Bank', 'asset'],
+  ['1100', 'Royalties receivable', 'asset'],
   ['1200', 'Inventory', 'asset'],
   ['2000', 'Accounts payable', 'liability'],
   ['2100', 'Goods received not invoiced', 'liability'],
+  ['2200', 'Royalties payable', 'liability'],
   ['3000', "Owner's equity", 'equity'],
   ['4000', 'Food & beverage sales', 'revenue'],
   ['4100', 'Refunds & allowances', 'revenue'], // contra-revenue: normally carries a debit balance
+  ['4200', 'Royalty income', 'revenue'],
   ['5000', 'Cost of goods sold', 'expense'],
+  ['5050', 'Supplier price differences', 'expense'],
   ['5100', 'Stock waste & count variance', 'expense'],
   ['5200', 'Cash over & short', 'expense'],
   ['6000', 'Wages & salaries', 'expense'],
   ['6100', 'Rent', 'expense'],
   ['6200', 'Utilities', 'expense'],
   ['6300', 'Marketing', 'expense'],
+  ['6400', 'Franchise royalties', 'expense'],
   ['6900', 'Other operating expenses', 'expense'],
 ];
 
@@ -154,7 +159,7 @@ export async function listEntries(pool: Db, tenantId: string, limit: number): Pr
 export async function insertEntry(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
-  input: { memo: string; lines: JournalLineRow[]; source: string; sourceKey?: string; reverses?: string },
+  input: { memo: string; lines: JournalLineRow[]; source: string; sourceKey?: string; reverses?: string; date?: string },
 ): Promise<JournalEntryRow> {
   return withTenant(pool, ctx.tenantId, async client => {
     const seq = await client.query(
@@ -166,9 +171,11 @@ export async function insertEntry(
     const number = Number(seq.rows[0].number);
 
     const e = await client.query(
-      `INSERT INTO journal_entries (tenant_id, number, memo, source, source_key, reverses, by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-      [ctx.tenantId, number, input.memo, input.source, input.sourceKey ?? null, input.reverses ?? null, ctx.user.id],
+      // An entry for an earlier day is placed at the end of that day in the tenant's time zone. The
+      // number still shows the order things were posted in. LEAST ignores a missing date.
+      `INSERT INTO journal_entries (tenant_id, number, memo, source, source_key, reverses, by, at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7, LEAST(now(), ($8::date + time '23:59:59') AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $1))) RETURNING *`,
+      [ctx.tenantId, number, input.memo, input.source, input.sourceKey ?? null, input.reverses ?? null, ctx.user.id, input.date ?? null],
     );
     const entryId = e.rows[0].id;
 
@@ -262,11 +269,11 @@ export async function balanceSheet(pool: Db, tenantId: string, asOf: string) {
     // The books are never formally closed, so all profit to date is shown as one equity line.
     const earningsMinor = sum(pick('revenue')) - sum(pick('expense'));
     const assetsMinor = sum(assets), liabilitiesMinor = sum(liabilities), equityMinor = sum(equity) + earningsMinor;
-    const stock = await client.query('SELECT COALESCE(SUM(value_minor), 0) AS v FROM stock_balances');
+    const stock = await client.query('SELECT SUM(value_minor) AS v FROM movements WHERE at < ($1::date + 1)::timestamp AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $2)', [asOf, tenantId]);
     return {
       asOf, assets, liabilities, equity, earningsMinor, assetsMinor, liabilitiesMinor, equityMinor,
       balanced: assetsMinor === liabilitiesMinor + equityMinor,
-      // What the stock records say is on the shelves right now, to compare with account 1200.
+      // What the stock records say was on the shelves that day, to compare with account 1200.
       stockOnHandMinor: Number(stock.rows[0].v),
     };
   });
