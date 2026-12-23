@@ -7,7 +7,7 @@ export interface OrderLine { id: string; itemId: string; name: string; unitPrice
 export interface OrderPayment { id: string; method: string; amountMinor: number; refundedMinor: number; status: 'pending' | 'captured' | 'voided'; createdAt: number }
 export type OrderStatus = 'new' | 'preparing' | 'ready' | 'completed' | 'cancelled';
 export interface Order {
-  id: string; number: number; outletId: string; type: string; status: OrderStatus; tableLabel: string | null; note: string | null; createdAt: number;
+  id: string; number: number; outletId: string; type: string; status: OrderStatus; tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null;
   lines: OrderLine[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; totalMinor: number;
   history: { status: string; by: string; at: number }[]; payments: OrderPayment[]; paidMinor: number; pendingMinor: number;
 }
@@ -18,7 +18,7 @@ export interface Ticket {
 export interface Shift {
   id: string; outletId: string; openedBy: string; openedAt: number; openingFloatMinor: number; closedBy: string | null; closedAt: number | null;
   expectedMinor: number; countedMinor: number | null; varianceMinor: number | null; note: string | null;
-  openingNote: string | null; bankedMinor: number | null; movements: { kind: string; amountMinor: number; reason: string; at: number }[];
+  lateMinor: number; openingNote: string | null; bankedMinor: number | null; movements: { kind: string; amountMinor: number; reason: string; at: number }[];
 }
 export interface Ingredient { id: string; name: string; unit: string; reorderLevel: number }
 export interface Stock { outletId: string; ingredientId: string; name: string; unit: string; qty: number; valueMinor: number; lastUnitCostMinor: number; low: boolean; negative: boolean }

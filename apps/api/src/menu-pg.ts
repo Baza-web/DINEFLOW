@@ -1,6 +1,6 @@
 // Questions asked about a dish (option groups), combos, and turning what the till sends into priced
 // order lines. The menu items themselves are in restaurant-pg.ts.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
@@ -18,7 +18,7 @@ async function groupsOf(client: pg.PoolClient, where = 'true', args: unknown[] =
   const groups = (await client.query(`SELECT g.id, g.name, g.min_choices, g.max_choices FROM option_groups g WHERE ${where} ORDER BY g.min_choices = 0, g.name, g.id`, args)).rows;
   const ids = [groups.map(g => g.id)];
   const choices = Map.groupBy((await client.query('SELECT * FROM option_choices WHERE group_id = ANY($1) ORDER BY position', ids)).rows, c => c.group_id as string);
-  const items = Map.groupBy((await client.query('SELECT group_id, item_id FROM menu_item_options WHERE group_id = ANY($1)', ids)).rows, i => i.group_id as string);
+  const items = Map.groupBy((await client.query('SELECT group_id, item_id FROM menu_item_options WHERE group_id = ANY($1) ORDER BY item_id', ids)).rows, i => i.group_id as string);
   return groups.map(g => ({
     id: g.id, name: g.name, min: g.min_choices, max: g.max_choices, itemIds: (items.get(g.id) ?? []).map(i => i.item_id),
     choices: (choices.get(g.id) ?? []).map(c => ({ id: c.id, name: c.name, priceMinor: Number(c.price_minor), available: c.available, uses: c.uses })),
@@ -111,16 +111,46 @@ export interface LineInput { itemId: string; qty: number; choices: string[]; not
 export interface TakenChoice { group: string; name: string; priceMinor: number; uses: Use[] }
 export interface NewLine { itemId: string; name: string; unitPriceMinor: number; qty: number; station: string; choices: TakenChoice[]; note: string | null; parts: NewLine[] }
 
-// Prices always come from the menu, never from the till.
-export async function priceLines(client: pg.PoolClient, input: LineInput[]): Promise<NewLine[] | { error: 'invalid_item' | 'invalid_choice' }> {
-  const ids = [...new Set(input.flatMap(l => [l.itemId, ...l.parts.map(p => p.itemId)]))];
-  const menu = new Map((await client.query(
-    `SELECT m.id, m.name, m.station, p.price_minor FROM menu_items m
+export interface TillItem { id: string; name: string; category: string; station: string; available: boolean; priceMinor: number; parts: Part[] }
+export interface TillMenu { items: TillItem[]; groups: Group[] }
+
+async function menuOf(client: pg.PoolClient, ids: string[] | null): Promise<TillMenu> {
+  const items = (await client.query(
+    `SELECT m.id, m.name, m.category, m.station, m.available, p.price_minor FROM menu_items m
      JOIN LATERAL (SELECT price_minor FROM menu_item_prices WHERE menu_item_id = m.id ORDER BY at DESC, id DESC LIMIT 1) p ON true
-     WHERE m.available AND m.id = ANY($1::uuid[])`, [ids])).rows.map(m => [m.id as string, m]));
+     WHERE $1::uuid[] IS NULL OR m.id = ANY($1) ORDER BY m.category, m.name, m.id`, [ids])).rows;
+  const parts = await partsOf(client, ids);
+  return {
+    items: items.map(({ price_minor, ...m }) => ({ ...m, priceMinor: Number(price_minor), parts: parts.get(m.id) ?? [] })),
+    groups: await groupsOf(client, '$1::uuid[] IS NULL OR g.id IN (SELECT group_id FROM menu_item_options WHERE item_id = ANY($1))', [ids]),
+  };
+}
+
+// A till that loses its connection goes on selling from this copy, so the server keeps it as well.
+export async function menuForTill(pool: Db, tenantId: string): Promise<TillMenu & { id: string }> {
+  return withTenant(pool, tenantId, async client => {
+    const menu = await menuOf(client, null), text = JSON.stringify(menu), hash = createHash('sha256').update(text).digest('hex');
+    const find = async () => (await client.query('SELECT id, seen_at < now() - interval \'1 hour\' AS stale FROM till_menus WHERE hash = $1', [hash])).rows[0];
+    let row = await find();
+    if (!row) {
+      await client.query('DELETE FROM till_menus WHERE seen_at < now() - make_interval(days => $1)', [SALE_DAYS + 2]);
+      await client.query('INSERT INTO till_menus (tenant_id, hash, menu) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [tenantId, hash, text]);
+      row = await find();
+    } else if (row.stale) await client.query('UPDATE till_menus SET seen_at = now() WHERE id = $1', [row.id]);
+    return { id: row.id, ...menu };
+  });
+}
+// How long a till may keep a sale before sending it.
+export const SALE_DAYS = 14;
+export const keptMenu = async (client: pg.PoolClient, id: string): Promise<TillMenu | undefined> => (await client.query('SELECT menu FROM till_menus WHERE id = $1', [id])).rows[0]?.menu;
+
+// Prices always come from a menu the server made, never from the till: the one on sale now, or for a
+// sale made without internet the copy that the till was given.
+export async function priceLines(client: pg.PoolClient, input: LineInput[], kept?: TillMenu): Promise<NewLine[] | { error: 'invalid_item' | 'invalid_choice' }> {
+  const ids = [...new Set(input.flatMap(l => [l.itemId, ...l.parts.map(p => p.itemId)]))];
+  const { items, groups } = kept ?? await menuOf(client, ids);
+  const menu = new Map(items.filter(m => m.available).map(m => [m.id, m]));
   if (ids.some(id => !menu.has(id))) return { error: 'invalid_item' };
-  const groups = await groupsOf(client, 'g.id IN (SELECT group_id FROM menu_item_options WHERE item_id = ANY($1))', [ids]);
-  const combos = await partsOf(client, ids);
 
   const line = (itemId: string, qty: number, chosen: string[], base: number): NewLine | undefined => {
     const item = menu.get(itemId)!, taken: TakenChoice[] = [];
@@ -135,8 +165,8 @@ export async function priceLines(client: pg.PoolClient, input: LineInput[]): Pro
 
   const lines: NewLine[] = [];
   for (const l of input) {
-    const top = line(l.itemId, l.qty, l.choices, Number(menu.get(l.itemId)!.price_minor));
-    const parts = combos.get(l.itemId) ?? [];
+    const top = line(l.itemId, l.qty, l.choices, menu.get(l.itemId)!.priceMinor);
+    const parts = menu.get(l.itemId)!.parts;
     if (!top || l.parts.length !== parts.length) return { error: 'invalid_choice' };
     for (const p of parts) {
       const pick = l.parts.find(x => x.partId === p.id);

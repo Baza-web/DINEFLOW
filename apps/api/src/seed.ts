@@ -5,7 +5,7 @@ import * as RPG from './restaurant-pg.ts';
 
 // One platform, from a roadside cart to a franchise network. A plan is data: the modules it includes,
 // how much of each thing it allows (no entry = no limit) and its monthly price in US cents.
-// The lowest and highest prices are Basith's; the three between are proposals. The website repeats this list
+// Launch prices, confirmed by Basith. The website repeats this list
 // (apps/web/src/site/plans.ts) and a test keeps the two the same.
 export const DEFAULT_PLANS: F.Plan[] = [
   // Carts, stalls, food-court counters: selling only, nothing to set up beyond a menu.

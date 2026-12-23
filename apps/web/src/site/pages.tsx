@@ -57,6 +57,7 @@ const Restaurants = () => (
 
     <Feature plan="On every plan, from Street" title="A cart needs a phone, not a computer" picture={<Screen name="cart-home" phone alt="A kottu cart's dashboard on a phone, with today's sales and the last seven days" />}>
       <p>Tap what was ordered, take the cash, and the change is worked out for you. At closing time, count the drawer and see at once whether anything is missing.</p>
+      <p>No signal? Keep selling. The till saves each sale and sends it when the connection is back.</p>
       <p>The till asks what you would ask: which size, how spicy, any extras. It adds the price, and the kitchen sees every choice.</p>
       <p>You see only what a cart needs: the till, orders, the kitchen, the cash drawer and your menu. Stock, suppliers and accounts appear when your plan includes them.</p>
     </Feature>
@@ -72,7 +73,8 @@ const Restaurants = () => (
     <section className="next"><div><h2>Rooms as well as tables?</h2><p>Hotels run bookings, housekeeping and the guest's bill in the same system as the restaurant.</p></div><a className="cta" href="/hotels">DINEFLOW for hotels</a></section>
     <Prices />
     <Questions items={[
-      ['What do I need to buy?', 'Nothing special. It runs in the web browser of a phone, tablet or computer, and needs an internet connection.'],
+      ['What do I need to buy?', 'Nothing special. It runs in the web browser of a phone, tablet or computer.'],
+      ['What if the internet goes down?', 'Keep selling. Orders and payments are saved on the device and sent when the connection is back. The other screens need the internet.'],
       ['Does it take card payments?', 'It records them. Charge the card on your own terminal, then mark the payment as received.'],
       ['Does it work out tax?', 'Not yet. Prices are entered as the customer pays them.'],
       ['Who can see what?', 'You decide. Each person has their own sign-in, and a role that shows only the screens they need.'],

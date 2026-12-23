@@ -122,6 +122,8 @@ const MESSAGES: Record<string, string> = {
   duplicate_choice: 'Two choices have the same name.',
   combo_in_combo: 'A combo cannot be part of another combo.',
   invalid_item: 'An item on this order is no longer on sale. Remove it and try again.',
+  total_changed: 'A price has changed. Check the new total with the customer, then try again.',
+  sale_too_old: 'This was sold more than 14 days ago. Enter it as a new order, then remove it here.',
   shift_already_open: 'The cash drawer for this outlet is already open.',
   shift_already_closed: 'This cash drawer was already closed.',
   segregation_of_duties: 'You created this order, so someone else has to approve it.',

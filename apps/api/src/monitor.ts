@@ -51,6 +51,12 @@ const CHECKS: Check[] = [
       WHEN m.kind = 'stock' THEN NOT EXISTS (SELECT 1 FROM movements s WHERE s.tenant_id = m.tenant_id AND s.type = 'receipt' AND s.at = m.at)
       WHEN m.kind IN ('guest_payment','guest_refund') THEN NOT EXISTS (SELECT 1 FROM folio_entries f WHERE f.tenant_id = m.tenant_id AND f.method = 'cash' AND f.at = m.at AND f.amount_minor = -m.amount_minor)
       ELSE false END` },
+  { code: 'drawer_in_books', about: 'What each closed drawer was over or short is in the books', sql: `
+    WITH ${BOOKS} SELECT s.tenant_id, 'Drawer closed ' || s.closed_at::date || ', ' || (s.counted_minor - s.expected_minor) AS example
+    FROM cash_shifts s JOIN books k ON k.tenant_id = s.tenant_id AND s.closed_at >= k.since
+    WHERE s.counted_minor - s.expected_minor <> COALESCE((
+      SELECT SUM(l.credit_minor - l.debit_minor) FROM journal_entries e JOIN journal_lines l ON l.journal_entry_id = e.id JOIN accounts a ON a.id = l.account_id AND a.code = '5200'
+      WHERE e.tenant_id = s.tenant_id AND (e.source_key = 'shift:' || s.id OR e.source_key IN (SELECT 'late:' || p.id FROM payments p WHERE p.shift_id = s.id))), 0)` },
   { code: 'order_total', about: 'Every order adds up: its lines, less the discount, make its total', sql: `
     SELECT o.tenant_id, 'Order #' || o.number AS example FROM orders o
     LEFT JOIN (SELECT order_id, SUM(qty * unit_price_minor) AS value FROM order_lines GROUP BY order_id) l ON l.order_id = o.id

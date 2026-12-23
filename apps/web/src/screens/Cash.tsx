@@ -1,10 +1,11 @@
 import { Fragment, useState } from 'react';
 import { Banknote } from 'lucide-react';
 import { api, can, post } from '../lib/api';
-import { dateTime, money, moneyInput, parseMoney } from '../lib/format';
+import { dateTime, money, moneyInput, parseMoney, plural } from '../lib/format';
 import { useLoad, useOnceKey, useOutlets } from '../lib/hooks';
+import { useSales } from '../lib/offline';
 import type { Outlet, Shift } from '../lib/types';
-import { Badge, check, Empty, Field, FormDialog, Loading, Page, Segmented, Table, toast } from '../ui/ui';
+import { Badge, check, Empty, Field, FormDialog, Loading, Notice, Page, Segmented, Table, toast } from '../ui/ui';
 
 const KINDS: Record<string, string> = { bank: 'Banked', expense: 'Small expense', to_safe: 'Put in the safe', from_safe: 'From the safe', supplier: 'Paid to a supplier', stock: 'Bought stock', guest_payment: 'Hotel guest paid', guest_refund: 'Paid back to hotel guest' };
 const variance = (v: number) => (v === 0 ? <Badge tone="ok">Exact</Badge> : <Badge tone={v < 0 ? 'bad' : 'warn'}>{money(Math.abs(v))} {v < 0 ? 'short' : 'over'}</Badge>);
@@ -45,7 +46,7 @@ export function Cash() {
       {closed.length === 0 ? <Empty icon={Banknote} title="No closed shifts yet">Each count is kept here with any difference.</Empty> : (
         <Table caption="Past shifts" rows={closed} rowKey={s => s.id} cols={[
           { head: 'Closed', cell: s => dateTime(s.closedAt!) }, { head: 'Outlet', cell: s => nameOf(s.outletId) }, { head: 'Closed by', cell: s => <span className="clip" title={s.closedBy ?? undefined}>{s.closedBy}</span> },
-          { head: 'Expected', num: true, cell: s => money(s.expectedMinor) }, { head: 'Counted', num: true, cell: s => money(s.countedMinor!) },
+          { head: 'Expected', num: true, cell: s => <>{money(s.expectedMinor)}{s.lateMinor > 0 && <small>{money(s.lateMinor)} added after the count</small>}</> }, { head: 'Counted', num: true, cell: s => money(s.countedMinor!) },
           { head: 'Difference', cell: s => variance(s.varianceMinor!) }, { head: 'Banked', num: true, cell: s => (s.bankedMinor ? money(s.bankedMinor) : '–') }, { head: 'Note', cell: s => { const n = [s.openingNote, s.note].filter(Boolean).join('. '); return n ? <span className="clip" title={n}>{n}</span> : '–'; } },
         ]} />
       )}
@@ -76,6 +77,7 @@ function OpenDialog({ outlet, last, onClose, onDone }: { outlet: Outlet; last?: 
 function CloseDialog({ shift, onClose, onDone }: { shift: Shift; onClose: () => void; onDone: () => Promise<void> }) {
   const [amount, setAmount] = useState('');
   const [banked, setBanked] = useState('');
+  const unsent = useSales().filter(s => s.view.outletId === shift.outletId).length;
   const [note, setNote] = useState('');
   return (
     <FormDialog title="Count and close" submit="Close drawer" onClose={onClose} onSubmit={async () => {
@@ -87,6 +89,7 @@ function CloseDialog({ shift, onClose, onDone }: { shift: Shift; onClose: () => 
       const v = s.varianceMinor!;
       toast(v === 0 ? 'Drawer closed. The count was exact' : `Drawer closed, ${money(Math.abs(v))} ${v < 0 ? 'short' : 'over'}`);
     }}>
+      {unsent > 0 && <Notice tone="info">{plural(unsent, 'order')} on this device not sent yet. Wait until {unsent === 1 ? 'it is' : 'they are'} sent, or the drawer will seem to hold too much.</Notice>}
       <p>Count all the cash in the drawer, including the change you started with. You will see any difference after closing.</p>
       <Field label="Cash counted"><input data-autofocus inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
       <Field label="Going to the bank (optional)" hint="The rest stays in the drawer for next time"><input inputMode="decimal" value={banked} onChange={e => setBanked(e.target.value)} /></Field>

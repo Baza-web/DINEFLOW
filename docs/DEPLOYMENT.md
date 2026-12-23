@@ -5,6 +5,16 @@
 
 Both need your own accounts. Nothing has been deployed from this repository yet.
 
+## What it costs a month
+Compared on 2026-12-23 for one small API container, one small PostgreSQL database and the web app. Only Vercel's figure was read on its live page; check the others at sign-up.
+
+| Host | API | Database | Web app | About |
+|---|---|---|---|---|
+| Render | $7 | $6 plus storage, 3 days of point-in-time recovery | Free as a static site | $13 plus storage |
+| Railway | $5, which includes $5 of use; more is charged by use | Counted in the same use | Same | $5 to $10, varies |
+| DigitalOcean | $5 | $15.15 plus storage, daily backups | Free as a static site | $20 plus storage |
+| Vercel, web app only | – | – | Free plan is for non-commercial use; Pro is $20 | $20 on top of one above |
+
 ## Before taking real orders
 - Use a database plan with backups, and restore one backup to prove it works. Free Render databases expire and have none.
 - Set `DEMO_SEED=false`. `render.yaml` turns the demo group on.
@@ -52,7 +62,7 @@ DATABASE_URL=... PLATFORM_ADMIN_EMAIL=... PLATFORM_ADMIN_PASSWORD=... DEMO_PASSW
 ```
 
 ## Website
-The web app also serves `/restaurants` and `/hotels`. They go public with the first Vercel deployment, so confirm the prices in `apps/web/src/site/plans.ts` and `apps/api/src/seed.ts` first.
+The web app also serves `/restaurants` and `/hotels`. They go public with the first web deployment. The prices are in `apps/web/src/site/plans.ts` and `apps/api/src/seed.ts`; a test keeps the two equal.
 
 ## Tests
 `npm test` gives every test file its own temporary database, because plans are shared by all tenants and the files define them differently. The database role needs `CREATEDB` and must not be a superuser. `npm run test:nodb` runs against the database in `DATABASE_URL` instead: quicker, but files can disturb each other.

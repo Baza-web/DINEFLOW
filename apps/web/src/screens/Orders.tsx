@@ -1,10 +1,11 @@
 import { useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Plus, Printer, ReceiptText } from 'lucide-react';
-import { api, can, getSession, hasModule, post } from '../lib/api';
+import { api, can, getSession, hasModule, isCutOff, lostConnection, post, serverNow } from '../lib/api';
 import { ago, dateTime, minorPerUnit, money, moneyInput, orderType, parseMoney, timeOnly, words } from '../lib/format';
 import { go, goBackTo, onceKey, useLoad, useOnceKey, useOutlets } from '../lib/hooks';
 import { nest } from '../lib/menu';
+import type { TakenPayment } from '../lib/offline';
 import type { Order, OrderPayment, OrderStatus } from '../lib/types';
 import { Sold } from '../ui/dish';
 import { Badge, check, Dialog, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, Table, Tabs, toast, useAct } from '../ui/ui';
@@ -30,7 +31,7 @@ export function Orders({ parts }: { parts: string[] }) {
   // The list holds the latest orders only; an older one is looked up by its number.
   const older = view === 'all' && /^\d{1,9}$/.test(q) && data && !data.some(o => String(o.number) === q) ? q : '';
   const { data: found } = useLoad(() => (older ? api<Order[]>('GET', `/orders?number=${older}`) : Promise.resolve([])), [older]);
-  const rows = [...(older && found ? found : []), ...(data ?? [])].reverse().filter(o => (!outletId || o.outletId === outletId) && (!q || String(o.number) === q || (o.tableLabel ?? '').toLowerCase().includes(q) || o.lines.some(l => l.name.toLowerCase().includes(q))));
+  const rows = [...(older && found ? found : []), ...(data ?? [])].reverse().filter(o => (!outletId || o.outletId === outletId) && (!q || String(o.number) === q || o.tillRef?.toLowerCase() === q || (o.tableLabel ?? '').toLowerCase().includes(q) || o.lines.some(l => l.name.toLowerCase().includes(q))));
 
   return (
     <Page title="Orders" actions={can('pos.order.create') && <a className="button" href="#/pos"><Plus aria-hidden /> New order</a>}>
@@ -39,7 +40,7 @@ export function Orders({ parts }: { parts: string[] }) {
         <div className="toolbar"><SearchBox label="Order number, table or item" value={search} onChange={setSearch} />{view === 'all' && data.length === 200 && <span className="muted">Latest 200 orders. Search a number to find an older one</span>}</div>
         {rows.length === 0 ? <Empty icon={ReceiptText} title={q ? 'No matching orders' : view === 'open' ? 'No open orders' : 'No orders yet'}>{!q && 'New orders appear here as soon as they are placed.'}</Empty> : (
           <Table caption="Orders" rows={rows} rowKey={o => o.id} onOpen={o => go(`orders/${view}/${o.id}`)} cols={[
-            { head: 'Order', cell: o => `#${o.number}` },
+            { head: 'Order', cell: o => `#${o.number}`, under: o => o.tillRef && <small>Taken as {o.tillRef}</small> },
             { head: 'Placed', cell: o => (view === 'open' ? ago(o.createdAt) : dateTime(o.createdAt)) },
             { head: 'Type', cell: o => orderType(o.type) + (o.tableLabel ? `, table ${o.tableLabel}` : '') },
             { head: 'Items', cell: o => <span className="clip">{nest(o.lines).map(l => `${l.qty} × ${l.name}`).join(', ')}</span> },
@@ -71,6 +72,7 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
       <div className="form-body">
         <p className="badges"><Badge tone={TONE[o.status]}>{words(o.status)}</Badge> <PaidBadge o={o} /></p>
         <p className="muted">{orderType(o.type)}{o.tableLabel && `, table ${o.tableLabel}`} · {nameOf(o.outletId)} · {dateTime(o.createdAt)}</p>
+        {o.tillRef && <p className="muted">Taken without internet as {o.tillRef}.</p>}
         {o.note && <Notice tone="info">{o.note}</Notice>}
         <ul className="lines plain">{nest(o.lines).map(l => <li key={l.id}><div><span>{l.qty} × {l.name}</span><Sold line={l} /></div><strong>{money(l.totalMinor)}</strong></li>)}</ul>
         <dl className="totals">
@@ -114,10 +116,12 @@ interface InHouse { bookingId: string; roomNumber: string; guestName: string; ou
 
 // `order` is an order already placed, or a function that places it. On the till the order is created
 // only when the payment is, so leaving this dialog leaves nothing behind. `onClose` is given the order
-// if it was placed and then could not be paid.
-export function PayDialog({ title, due, order, onClose, onPaid }: { title: string; due: number; order: Order | (() => Promise<Order>); onClose: (sent?: Order) => void; onPaid: (o: Order, paid: boolean, change?: number) => void }) {
+// if it was placed and then could not be paid. `keep` saves the payment on this device when the server
+// cannot be reached; without `order` that is the only way, and without `keep` there is none.
+export const TILL_WAIT_MS = 8000;
+export function PayDialog({ title, due, order, keep, onClose, onPaid }: { title: string; due: number; order?: Order | (() => Promise<Order>); keep?: (payment: TakenPayment, change?: number) => void; onClose: (sent?: Order) => void; onPaid?: (o: Order, paid: boolean, change?: number) => void }) {
   const hotel = hasModule('hotel');
-  const { data: rooms } = useLoad(() => (hotel ? api<InHouse[]>('GET', '/hotel/in-house') : Promise.resolve([])), []);
+  const { data: rooms, error: noRooms } = useLoad(() => (hotel ? api<InHouse[]>('GET', '/hotel/in-house') : Promise.resolve([])), []);
   const [method, setMethod] = useState<'cash' | 'card' | 'room'>('cash');
   const [amount, setAmount] = useState(moneyInput(due));
   const [given, setGiven] = useState('');
@@ -137,17 +141,26 @@ export function PayDialog({ title, due, order, onClose, onPaid }: { title: strin
       check(method !== 'cash' || given.trim() === '' || givenMinor !== undefined, `Enter the cash given as an amount, for example ${moneyInput(2000 * unit)}.`);
       check(method !== 'cash' || change === undefined || change >= 0, 'The cash given is less than the amount.');
       check(method !== 'room' || bookingId, 'Choose the room to charge.');
-      const o = typeof order === 'function' ? await order() : order;
-      setSent(typeof order === 'function' ? o : undefined);
-      const payment = `${attempt.current}|${o.id}|${method}|${minor}|${bookingId}`;
-      await post(`/orders/${o.id}/payments`, { idempotencyKey: onceKey(payment), method, amountMinor: minor, ...(method === 'room' && { bookingId }) });
-      if (method === 'cash' && change) toast(`Paid. Give ${money(change)} change`, false, 10000);
+      const key = onceKey(`${attempt.current}|${method}|${minor}|${bookingId}`);
+      const paidBack = method === 'cash' ? change : undefined;
+      const keepHere = method === 'room' || !keep ? undefined : () => { keep({ key, method, amountMinor: minor, at: serverNow() }, paidBack); if (paidBack) toast(`Paid. Give ${money(paidBack)} change`, false, 10000); return 'handled'; };
+      if (keepHere && (!order || isCutOff())) return keepHere();
+      let o: Order;
+      try {
+        o = typeof order === 'function' ? await order() : check(order, 'Room bills need the connection.');
+        setSent(typeof order === 'function' ? o : undefined);
+        await post(`/orders/${o.id}/payments`, { idempotencyKey: key, method, amountMinor: minor, ...(method === 'room' && { bookingId }) }, keep && TILL_WAIT_MS);
+      } catch (e) {
+        if (keepHere && lostConnection(e)) return keepHere();
+        throw e;
+      }
+      if (paidBack) toast(`Paid. Give ${money(paidBack)} change`, false, 10000);
       else toast({ cash: 'Paid in cash', card: 'Card payment recorded. Confirm it once the money arrives', room: `Added to the bill for room ${rooms?.find(r => r.bookingId === bookingId)?.roomNumber}` }[method]);
-      onPaid(o, method !== 'card' && minor === due, method === 'cash' ? change : undefined);
+      onPaid?.(o, method !== 'card' && minor === due, paidBack);
       return 'handled';
     }}>
       <p className="amount-due"><span>To pay</span><strong>{money(due)}</strong></p>
-      <Segmented label="Payment method" value={method} options={[['cash', 'Cash'], ['card', 'Card'], ...(hotel ? [['room', 'Room'] as ['room', string]] : [])]} onChange={setMethod} />
+      <Segmented label="Payment method" value={method} options={[['cash', 'Cash'], ['card', 'Card'], ...(hotel && order ? [['room', 'Room'] as ['room', string]] : [])]} onChange={setMethod} />
       <Field label="Amount to pay now" hint="Lower it to split the bill"><input inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
       {method === 'cash' && <>
         <Field label="Cash given (optional)"><input data-autofocus inputMode="decimal" value={given} onChange={e => setGiven(e.target.value)} placeholder={moneyInput(due)} /></Field>
@@ -155,7 +168,7 @@ export function PayDialog({ title, due, order, onClose, onPaid }: { title: strin
         {change !== undefined && change > 0 && <p className="amount-due change"><span>Change</span><strong>{money(change)}</strong></p>}
       </>}
       {method === 'card' && <p className="muted">Take the card on your own terminal. The order shows as paid once someone confirms the money was received.</p>}
-      {method === 'room' && (rooms?.length ? <Field label="Room" hint="The guest pays it with their room when they leave"><select value={bookingId} onChange={e => setBooking(e.target.value)}><option value="">Choose…</option>{rooms.map(r => <option key={r.bookingId} value={r.bookingId}>{r.roomNumber}, {r.guestName}</option>)}</select></Field> : <p className="muted">No guests are checked in.</p>)}
+      {method === 'room' && (rooms?.length ? <Field label="Room" hint="The guest pays it with their room when they leave"><select value={bookingId} onChange={e => setBooking(e.target.value)}><option value="">Choose…</option>{rooms.map(r => <option key={r.bookingId} value={r.bookingId}>{r.roomNumber}, {r.guestName}</option>)}</select></Field> : <p className="muted">{noRooms ?? 'No guests are checked in.'}</p>)}
     </FormDialog>
   );
 }
@@ -188,11 +201,11 @@ function RefundDialog({ order, payment, onClose, onDone }: { order: Order; payme
 }
 
 // Hidden on screen; the print stylesheet shows only this.
-function Receipt({ o, outlet }: { o: Order; outlet: string }) {
+export function Receipt({ o, outlet }: { o: Order; outlet: string }) {
   return createPortal(
     <article className="receipt">
       <h1>{getSession()?.tenantName}</h1>
-      <p>{outlet}<br />Order #{o.number} · {orderType(o.type)}{o.tableLabel && ` · Table ${o.tableLabel}`}<br />{dateTime(o.createdAt)}</p>
+      <p>{outlet}<br />Order {o.number ? `#${o.number}` : o.tillRef} · {orderType(o.type)}{o.tableLabel && ` · Table ${o.tableLabel}`}<br />{dateTime(o.createdAt)}</p>
       <table><tbody>
         {nest(o.lines).map(l => <tr key={l.id}><td>{l.qty} × {l.name}<Sold line={l} /></td><td>{money(l.totalMinor)}</td></tr>)}
         {o.discountMinor > 0 && <tr><td>Discount</td><td>−{money(o.discountMinor)}</td></tr>}

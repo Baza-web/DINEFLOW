@@ -1,8 +1,10 @@
 import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Armchair, Banknote, BedDouble, BookOpen, Building2, ChefHat, CircleUserRound, Handshake, History, Landmark, LayoutDashboard, Menu as MenuIcon, Package, Plus, ReceiptText, Truck, Users, type LucideIcon } from 'lucide-react';
-import { can, getSession, hasModule, post, renewSession, setSession, useCutOff, useSession, type Session } from './lib/api';
+import { can, getSession, hasModule, post, renewSession, setSession, useSession, type Session } from './lib/api';
 import { chooseOutlet, loadOutlets, useOutlets, useRoute } from './lib/hooks';
-import { errorText, words } from './lib/format';
+import { errorText, plural, words } from './lib/format';
+import { useSales } from './lib/offline';
+import { ConnectionNotice, useSender } from './ui/unsent';
 import { check, Dialog, Field, FormDialog, Loading, Notice, Page, Toasts, toast } from './ui/ui';
 import { Activity, Franchise, Organisation } from './screens/Business';
 import { Cash } from './screens/Cash';
@@ -58,7 +60,7 @@ export default function App() {
 function Workspace({ session }: { session: Session }) {
   const { parts } = useRoute();
   const { outlets } = useOutlets();
-  const cutOff = useCutOff();
+  useSender();
   const [ready, setReady] = useState(false);
   const [problem, setProblem] = useState('');
   const [sheet, setSheet] = useState<'more' | 'account' | null>(null);
@@ -101,7 +103,7 @@ function Workspace({ session }: { session: Session }) {
         <button className="icon" aria-label="Account" onClick={() => setSheet('account')}><CircleUserRound aria-hidden /></button>
       </header>
       <main ref={main} tabIndex={-1}>
-        {cutOff && ready && <Notice>No connection to the server. What you see may be out of date, and nothing new is saved until it is back.</Notice>}
+        {ready && <ConnectionNotice />}
         {problem ? <Notice>{problem} <button className="link" onClick={load}>Try again</button></Notice>
           : !ready ? <Loading retry={load} />
             : screen ? <Guard key={screen.id}>{screen.show(parts.slice(1))}</Guard>
@@ -136,10 +138,12 @@ function Console({ session }: { session: Session }) {
 
 function Account({ session, onClose }: { session: Session; onClose: () => void }) {
   const [changing, setChanging] = useState(false);
+  const unsent = useSales().length;
   return (
     <Dialog title="Your account" onClose={onClose}>
       <div className="form-body">
         <dl className="totals"><dt>Signed in as</dt><dd>{session.email}</dd>{session.tenantName && <><dt>Restaurant group</dt><dd>{session.tenantName}</dd></>}{session.plan && <><dt>Plan</dt><dd>{words(session.plan)}</dd></>}</dl>
+        {unsent > 0 && <Notice tone="info">{plural(unsent, 'order')} on this device not sent yet. If you sign out, they are sent when someone from {session.tenantName} who can take orders and payments next signs in here.</Notice>}
       </div>
       <footer><button className="ghost" onClick={() => setChanging(true)}>Change password</button><button onClick={() => setSession(null)}>Sign out</button></footer>
       {changing && <ChangePassword onClose={() => setChanging(false)} />}

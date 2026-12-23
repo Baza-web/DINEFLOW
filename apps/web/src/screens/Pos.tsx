@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { ShoppingBasket, Tag, UtensilsCrossed, X } from 'lucide-react';
-import { api, can, getSession, post } from '../lib/api';
+import { can, getSession, isCutOff, lostConnection, post } from '../lib/api';
 import { errorText, money, moneyInput, orderType, parseMoney, plural } from '../lib/format';
 import { chooseOutlet, go, useLoad, useOnceKey, useOutlets } from '../lib/hooks';
-import { loadMenu, putLine, type CartLine } from '../lib/menu';
+import { loadTillMenu, putLine, type CartLine } from '../lib/menu';
+import { changeSale, keepSale, sentOrder, useSent, type Sale, type TakenPayment } from '../lib/offline';
 import type { Order } from '../lib/types';
 import { DishDialog, Stepper } from '../ui/dish';
 import { check, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, toast, useAct } from '../ui/ui';
-import { PayDialog } from './Orders';
+import { PrintSale } from '../ui/unsent';
+import { PayDialog, TILL_WAIT_MS } from './Orders';
 
 const TYPES: [string, string][] = ['dine_in', 'takeaway', 'pickup', 'delivery'].map(t => [t, orderType(t)]);
 
@@ -48,7 +50,7 @@ export function Pos() {
   const me = getSession()?.userId ?? '';
   if (draftOwner !== me) { draftOwner = me; draft = EMPTY; }
   const { cart, type, table, note, discount, seated } = useDraft();
-  const { data: menu, error, reload } = useLoad(loadMenu, [], 60_000);
+  const { data: menu, error, reload } = useLoad(loadTillMenu, [], 60_000);
   const { outlets, outletId } = useOutlets();
   const outlet = outletId || (outlets.length === 1 ? outlets[0]!.id : '');
   const [search, setSearch] = useState('');
@@ -56,7 +58,9 @@ export function Pos() {
   const [discounting, setDiscounting] = useState(false);
   const [open, setOpen] = useState(false); // the cart covers the screen on a phone
   const [paying, setPaying] = useState(false);
-  const [placed, setPlaced] = useState<{ order: Order; change?: number; paid: boolean } | null>(null);
+  const [placed, setPlaced] = useState<{ order?: Order; sale?: Sale; change?: number; paid: boolean } | null>(null);
+  const arrived = useSent(placed?.sale?.key);
+  const done = placed?.order ?? arrived; // an order taken without internet, once the server has it
   const [problem, setProblem] = useState('');
   const [asking, setAsking] = useState<{ line: Omit<CartLine, 'id'>; id?: number } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -99,16 +103,28 @@ export function Pos() {
     const line = menu!.line(itemId);
     if (menu!.asks(itemId)) setAsking({ line }); else setCart(putLine(draft.cart, line));
   };
-  const place = () => post<Order>('/orders', { ...body, idempotencyKey: once.key() });
+  const place = () => post<Order>('/orders', { ...body, totalMinor: total, idempotencyKey: once.key() }, TILL_WAIT_MS).catch(e => { if (!lostConnection(e)) void reload(); throw e; });
+  // The same key as the try that got no answer, in case it did arrive.
+  const keep = (payment?: TakenPayment, change?: number) => {
+    const sale = keepSale({
+      key: once.key(), menuId: menu!.id, body: { ...body, tableLabel: body.tableLabel ?? seated?.table }, payment,
+      view: { outletId: outlet, type: body.type, tableLabel: body.tableLabel ?? seated?.table ?? null, note: body.note ?? null, lines: menu!.lines(lines), subtotalMinor: subtotal, discountMinor: off, discountReason: off > 0 ? discount!.reason : null, totalMinor: total },
+    });
+    once.done(); clear(); setPaying(false); setPlaced({ sale, change, paid: (payment?.amountMinor ?? 0) >= total });
+  };
 
   async function send() {
     if (busy) return;
     setBusy(true); setProblem('');
     try {
+      if (isCutOff()) return keep();
       const order = await place();
       once.done(); clear(); setPlaced({ order, paid: order.totalMinor === 0 });
       toast(`Order #${order.number} sent to the kitchen`);
-    } catch (e) { setProblem(errorText(e)); void reload(); } finally { setBusy(false); }
+    } catch (e) {
+      if (!lostConnection(e)) { setProblem(errorText(e)); return; }
+      try { keep(); } catch (full) { setProblem(errorText(full)); }
+    } finally { setBusy(false); }
   }
 
   if (!menu) return <Page title="New order"><Loading error={error} retry={reload} /></Page>;
@@ -126,10 +142,18 @@ export function Pos() {
       <div className="pos">
         <div>
           {placed && <div className="placed" role="status">
-            <div><strong>Order #{placed.order.number} {placed.paid ? 'paid' : 'sent, not paid yet'}</strong>{placed.change ? <span className="change">Change {money(placed.change)}</span> : null}</div>
+            <div>
+              <strong>Order {done ? `#${done.number}` : placed.sale!.ref} {placed.paid ? 'paid' : done ? 'sent, not paid yet' : 'saved, not paid yet'}</strong>{placed.change ? <span className="change">Change {money(placed.change)}</span> : null}
+              {!done && <small>Saved on this device. The kitchen screen does not have it yet, so print it or tell the kitchen.</small>}
+            </div>
             <div className="row-buttons">
-              {placed.paid && can('pos.order.status') && <button disabled={handing} onClick={() => act(async () => { await post(`/orders/${placed.order.id}/status`, { status: 'completed' }); setPlaced(null); }, `Order #${placed.order.number} handed over`)}>Handed over</button>}
-              {can('pos.order.view') && <a className="button ghost" href={`#/orders/open/${placed.order.id}`}>View order</a>}
+              {placed.paid && can('pos.order.status') && <button disabled={handing} onClick={() => act(async () => {
+                // It can have been sent a moment ago, also by another tab.
+                const there = done ?? (changeSale(placed.sale!.key, { handedOver: true }) ? undefined : sentOrder(placed.sale!.key));
+                if (there) await post(`/orders/${there.id}/status`, { status: 'completed' });
+                setPlaced(null);
+              }, `Order ${done ? `#${done.number}` : placed.sale!.ref} handed over`)}>Handed over</button>}
+              {done ? can('pos.order.view') && <a className="button ghost" href={`#/orders/open/${done.id}`}>View order</a> : <PrintSale sale={placed.sale!} />}
             </div>
           </div>}
           <div className="pos-tools">
@@ -193,7 +217,7 @@ export function Pos() {
       {pieces > 0 && !open && <button className="cart-bar only-phone" onClick={() => setOpen(true)}><span>{plural(pieces, 'item')}</span><span>View order · {money(total)}</span></button>}
       {asking && <DishDialog card={menu} start={asking.line} editing={asking.id !== undefined} onClose={() => setAsking(null)} onDone={line => setCart(putLine(draft.cart, line, asking.id))} />}
       {discounting && <DiscountDialog subtotalMinor={subtotal} onClose={() => setDiscounting(false)} onApply={async d => setDraft({ discount: d })} />}
-      {paying && <PayDialog title="Take payment" due={total} order={place} onClose={sent => {
+      {paying && <PayDialog title="Take payment" due={total} order={place} keep={keep} onClose={sent => {
         setPaying(false);
         if (sent) { once.done(); clear(); setPlaced({ order: sent, paid: false }); toast(`Order #${sent.number} was sent to the kitchen, but is not paid`, true); }
       }} onPaid={(order, paid, change) => { once.done(); clear(); setPaying(false); setPlaced({ order, change, paid }); }} />}

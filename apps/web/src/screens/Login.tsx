@@ -38,7 +38,7 @@ export function Login() {
         <Field label="Restaurant group" hint="The name your business was set up with"><input autoFocus={!group} autoComplete="organization" value={group} onChange={e => setGroup(e.target.value)} /></Field>
         <Field label="Email"><input autoFocus={!!group} type="email" autoComplete="username" value={email} onChange={e => setEmail(e.target.value)} /></Field>
         <Field label="Password"><input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></Field>
-        <label className="check"><input type="checkbox" checked={keep} onChange={e => setKeep(e.target.checked)} /> <span>Stay signed in on this device. Leave it off on a shared one.</span></label>
+        <label className="check"><input type="checkbox" checked={keep} onChange={e => setKeep(e.target.checked)} /> <span>Stay signed in on this device. Tick it on a till, so it can open without internet. Leave it off on a shared one.</span></label>
         {error && <Notice>{error}</Notice>}
         <button className="big" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
         <p className="muted">Forgot your password? Ask your manager to reset it.<br />New here? <a href="/restaurants">See what DINEFLOW does</a></p>

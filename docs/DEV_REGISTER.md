@@ -13,7 +13,7 @@ Statuses: Not Started · Partially Implemented · Tested · Requires Configurati
 | Platform console | Add restaurants, change plan and status, create franchise agreements | Tested |
 | Organisation | Companies, brands, outlets | Tested |
 | Menu | Items, categories, stations, price history, on/off sale, recipes with food cost; options with extra prices and stock use; combos | Tested |
-| Orders and till | Dine-in, takeaway, pickup, delivery; table; notes per order and per dish; options and combos; discounts; part payments; refunds; void a declined card; receipt printing | Tested |
+| Orders and till | Dine-in, takeaway, pickup, delivery; table; notes per order and per dish; options and combos; discounts; part payments; refunds; void a declined card; receipt printing; selling without internet | Tested |
 | Kitchen | Tickets per station that drive the order's status | Tested |
 | Cash drawer | Open and close with a count, over and short, petty cash, banking, safe | Tested |
 | Inventory | Receipts at average cost, counts, waste, transfers, automatic use by recipe, low and below-zero stock | Tested |
@@ -36,9 +36,7 @@ Statuses: Not Started · Partially Implemented · Tested · Requires Configurati
 | Card gateways, subscription billing | Provider accounts (G3) |
 | WhatsApp, SMS, email, delivery platforms, AI features | Credentials (G4) |
 | Tax and VAT, payroll | Rules confirmed by a professional in each country (G5) |
-| Middle plan prices ($49, $199, $599) | Owner decision (G7); $9 and $1,500 are set |
 | Online room booking, booking sites (OTA), door locks | Provider accounts (G4) |
-| Offline till | – |
 | Employees and HR, shifts and rotas, loyalty, online ordering | – |
 | Batches and expiry dates, production and central kitchen | – |
 | Bank reconciliation, period close, several currencies in one tenant | – |

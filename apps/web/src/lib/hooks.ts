@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type DependencyList } from 'react';
-import { api, can, getSession } from './api';
+import { can, getSession } from './api';
 import { errorText } from './format';
+import { withCopy } from './offline';
 import type { Outlet } from './types';
 
 // Loads on mount and whenever deps change, keeping the last data on screen meanwhile. With
@@ -74,7 +75,7 @@ let knownTo: string | undefined;
 export async function loadOutlets() {
   // The last person's outlets must not show, even for a moment, to the next.
   if (knownTo !== getSession()?.userId) { knownTo = getSession()?.userId; known = []; outletListeners.forEach(l => l()); }
-  known = can('org.outlet.view') ? await api<Outlet[]>('GET', '/outlets') : [];
+  known = can('org.outlet.view') ? await withCopy<Outlet[]>('outlets', '/outlets') : [];
   outletListeners.forEach(l => l());
 }
 const onOutlets = (l: () => void) => { outletListeners.add(l); return () => outletListeners.delete(l); };

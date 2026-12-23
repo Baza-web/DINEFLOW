@@ -148,6 +148,7 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
   return createServer(async (req, res) => {
     if (opts.corsOrigin) {
       res.setHeader('access-control-allow-origin', opts.corsOrigin);
+      res.setHeader('access-control-expose-headers', 'date');
       res.setHeader('access-control-allow-headers', 'authorization, content-type');
       res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
       res.setHeader('vary', 'origin');

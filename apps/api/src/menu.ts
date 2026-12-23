@@ -28,14 +28,21 @@ export function readLine(raw: Record<string, unknown>, str: Deps['str']): Omit<M
 
 export async function menuRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {
   const { pool, authorize, send, readJson, str } = d;
+  const recipes = async () => !('error' in await authorize(req, 'inventory', 'inv.ingredient.view'));
+  // Recipes are not for everyone who can sell.
+  const shown = async (groups: MPG.Group[]) => (await recipes() ? groups : groups.map(g => ({ ...g, choices: g.choices.map(({ uses: _, ...rest }) => rest) })));
+  if (req.method === 'GET' && pathname === '/menu/till') {
+    const c = await authorize(req, 'pos', 'menu.item.view');
+    if ('error' in c) { send(res, c.status, { error: c.error }); return true; }
+    const menu = await MPG.menuForTill(pool, c.tenantId);
+    send(res, 200, { ...menu, groups: await shown(menu.groups) });
+    return true;
+  }
   const m = pathname.match(/^\/menu\/(?:options(?:\/([\w-]+)(\/remove)?)?|choices\/([\w-]+))$/);
   if (!m) return false;
   const [, id, remove, choiceId] = m;
   const reply = (status: number, body: unknown) => { send(res, status, body); return true; };
   const allowed = async (module: string, permission: string) => !('error' in await authorize(req, module, permission));
-
-  // Recipes are not for everyone who can sell.
-  const shown = async (groups: MPG.Group[]) => (await allowed('inventory', 'inv.ingredient.view') ? groups : groups.map(g => ({ ...g, choices: g.choices.map(({ uses: _, ...rest }) => rest) })));
 
   if (req.method === 'GET' && !id && !choiceId) {
     const c = await authorize(req, 'pos', 'menu.item.view');

@@ -6,14 +6,14 @@
 import type pg from 'pg';
 import { withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
-import { checkParts, partsOf, priceLines, writeParts, type LineInput, type Part, type PartInput, type TakenChoice, type Use } from './menu-pg.ts';
+import { checkParts, keptMenu, partsOf, priceLines, writeParts, type LineInput, type Part, type PartInput, type TakenChoice, type Use } from './menu-pg.ts';
 
 export interface MenuItemRow { id: string; tenantId: string; name: string; category: string; station: string; available: boolean; priceMinor: number; prices: { priceMinor: number; at: number }[]; parts: Part[] }
 // A combo is one line with its price, then a line for each part with only what that part adds.
 export interface OrderLineRow { id: string; itemId: string; name: string; unitPriceMinor: number; qty: number; station: string; choices: Omit<TakenChoice, 'uses'>[]; note: string | null; partOf: string | null; comboName?: string }
 export interface OrderRow {
   id: string; tenantId: string; number: number; outletId: string; type: string; idempotencyKey: string;
-  tableLabel: string | null; note: string | null; createdAt: number;
+  tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null;
   lines: OrderLineRow[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; totalMinor: number;
   status: string; consumed: boolean; costMinor: number | null;
   history: { status: string; by: string; at: number }[];
@@ -115,7 +115,7 @@ async function viewsOf(client: pg.PoolClient, orders: any[]): Promise<OrderRow[]
     const total = (status: string) => own.reduce((s, p) => (p.status === status ? s + p.amountMinor - p.refundedMinor : s), 0);
     return {
       id: o.id, tenantId: o.tenant_id, number: Number(o.number), outletId: o.outlet_id, type: o.type, idempotencyKey: o.idempotency_key,
-      tableLabel: o.table_label, note: o.note, createdAt: ms(o.created_at),
+      tableLabel: o.table_label, note: o.note, createdAt: ms(o.created_at), tillRef: o.till_ref,
       subtotalMinor: Number(o.subtotal_minor), discountMinor: Number(o.discount_minor), discountReason: o.discount_reason, totalMinor: Number(o.total_minor),
       status: o.status, consumed: o.consumed, costMinor: o.cost_minor === null ? null : Number(o.cost_minor),
       lines: (lines.get(o.id) ?? []).map(toLine),
@@ -125,8 +125,13 @@ async function viewsOf(client: pg.PoolClient, orders: any[]): Promise<OrderRow[]
   });
 }
 
-export async function findOrderByIdempotencyKey(pool: Db, tenantId: string, key: string): Promise<OrderRow | undefined> {
-  return withTenant(pool, tenantId, async client => (await viewsOf(client, (await client.query('SELECT * FROM orders WHERE idempotency_key = $1', [key])).rows))[0]);
+// `sold` comes with a sale the till believes it made without internet. If the first try did arrive and
+// only the reply was lost, the order gets the till's name for it. An older order does not.
+export async function findOrderByIdempotencyKey(pool: Db, tenantId: string, key: string, sold?: { at: Date; ref: string }): Promise<OrderRow | undefined> {
+  return withTenant(pool, tenantId, async client => {
+    if (sold) await client.query(`UPDATE orders SET till_ref = $2 WHERE idempotency_key = $1 AND till_ref IS NULL AND created_at BETWEEN $3::timestamptz - interval '15 minutes' AND $3::timestamptz + interval '15 minutes'`, [key, sold.ref, sold.at]);
+    return (await viewsOf(client, (await client.query('SELECT * FROM orders WHERE idempotency_key = $1', [key])).rows))[0];
+  });
 }
 
 export async function getOrder(pool: Db, tenantId: string, id: string): Promise<OrderRow | undefined> {
@@ -156,24 +161,30 @@ export async function listOrders(pool: Db, tenantId: string, opts: { open: boole
 export async function createOrder(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
-  input: { idempotencyKey: string; outletId: string; type: string; items: LineInput[]; tableLabel?: string; note?: string; reservationId?: string; discount?: { amountMinor: number; reason: string } },
-): Promise<OrderRow | { error: 'invalid_outlet' | 'invalid_reservation' | 'invalid_item' | 'invalid_choice' | 'discount_exceeds_total' }> {
+  input: { idempotencyKey: string; outletId: string; type: string; items: LineInput[]; tableLabel?: string; note?: string; reservationId?: string; discount?: { amountMinor: number; reason: string }; offline?: { menuId: string; at: Date; ref: string }; totalMinor?: number },
+): Promise<OrderRow | { error: 'sale_too_old' | 'total_changed' | 'invalid_outlet' | 'invalid_reservation' | 'invalid_item' | 'invalid_choice' | 'discount_exceeds_total' }> {
   return withTenant(pool, ctx.tenantId, async client => {
     const outlet = await client.query('SELECT id FROM outlets WHERE id = $1', [input.outletId]);
     if (!outlet.rows[0]) return { error: 'invalid_outlet' as const };
-    let tableLabel = input.tableLabel ?? null;
+    let tableLabel = input.tableLabel ?? null, partyId = input.reservationId ?? null;
     if (input.reservationId) {
       // Held, so the party cannot be marked as gone, or moved, while their order is being added.
       const seated = await client.query(`SELECT table_id FROM reservations WHERE id = $1 AND outlet_id = $2 AND status = 'seated' FOR SHARE`, [input.reservationId, input.outletId]);
-      if (!seated.rows[0]) return { error: 'invalid_reservation' as const };
-      tableLabel = (await client.query('SELECT label FROM dining_tables WHERE id = $1', [seated.rows[0].table_id])).rows[0].label;
+      // A party can leave before an order taken without internet arrives.
+      if (!seated.rows[0] && !input.offline) return { error: 'invalid_reservation' as const };
+      if (seated.rows[0]) tableLabel = (await client.query('SELECT label FROM dining_tables WHERE id = $1', [seated.rows[0].table_id])).rows[0].label;
+      else partyId = null;
     }
 
-    const lines = await priceLines(client, input.items);
+    const kept = input.offline && await keptMenu(client, input.offline.menuId);
+    if (input.offline && !kept) return { error: 'sale_too_old' as const };
+    const lines = await priceLines(client, input.items, kept);
     if ('error' in lines) return lines;
     const subtotalMinor = lines.reduce((s, l) => s + l.qty * l.parts.reduce((t, p) => t + p.unitPriceMinor, l.unitPriceMinor), 0);
     const discountMinor = input.discount?.amountMinor ?? 0;
     if (discountMinor > subtotalMinor) return { error: 'discount_exceeds_total' as const };
+    // The till had an older price. The customer has to hear the new total before anything is made.
+    if (!input.offline && input.totalMinor !== undefined && input.totalMinor !== subtotalMinor - discountMinor) return { error: 'total_changed' as const };
 
     const seq = await client.query(
       `INSERT INTO order_number_seq (tenant_id, next_number) VALUES ($1, 2)
@@ -184,9 +195,9 @@ export async function createOrder(
     const number = Number(seq.rows[0].number);
 
     const o = await client.query(
-      `INSERT INTO orders (tenant_id, number, outlet_id, type, idempotency_key, subtotal_minor, discount_minor, discount_reason, total_minor, table_label, note, reservation_id, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'new') RETURNING *`,
-      [ctx.tenantId, number, input.outletId, input.type, input.idempotencyKey, subtotalMinor, discountMinor, input.discount?.reason ?? null, subtotalMinor - discountMinor, tableLabel, input.note ?? null, input.reservationId ?? null],
+      `INSERT INTO orders (tenant_id, number, outlet_id, type, idempotency_key, subtotal_minor, discount_minor, discount_reason, total_minor, table_label, note, reservation_id, status, till_ref, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'new',$13, COALESCE($14::timestamptz, now())) RETURNING *`,
+      [ctx.tenantId, number, input.outletId, input.type, input.idempotencyKey, subtotalMinor, discountMinor, input.discount?.reason ?? null, subtotalMinor - discountMinor, tableLabel, input.note ?? null, partyId, input.offline?.ref ?? null, input.offline?.at ?? null],
     );
     const orderId = o.rows[0].id;
 
@@ -204,8 +215,8 @@ export async function createOrder(
       // Every cook who makes a part needs to see the note.
       for (const p of l.parts) await add(p, id, l.note);
     }
-    await client.query('INSERT INTO order_status_history (order_id, status, by) VALUES ($1,$2,$3)', [orderId, 'new', ctx.user.id]);
-    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'order.create', entity: 'order', entityId: orderId });
+    await client.query('INSERT INTO order_status_history (order_id, status, by, at) VALUES ($1,$2,$3,$4)', [orderId, 'new', ctx.user.id, o.rows[0].created_at]);
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: input.offline ? 'order.offline' : 'order.create', entity: 'order', entityId: orderId });
 
     return (await viewsOf(client, o.rows))[0]!;
   });
@@ -268,18 +279,41 @@ export async function findPaymentByIdempotencyKey(pool: Db, tenantId: string, ke
   });
 }
 
-export async function createPayment(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { orderId: string; outletId: string; method: string; amountMinor: number; idempotencyKey: string; status: 'pending' | 'captured'; bookingId?: string }): Promise<PaymentRow> {
+export async function createPayment(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { orderId: string; outletId: string; method: string; amountMinor: number; idempotencyKey: string; status: 'pending' | 'captured'; bookingId?: string; takenAt?: Date }): Promise<PaymentRow & { late?: Pick<Late, 'day' | 'countedAs'> }> {
   return withTenant(pool, ctx.tenantId, async client => {
-    const shift = await lockOpenShift(client, input.outletId);
+    const late = input.takenAt && await lateSale(client, ctx, { ...input, takenAt: input.takenAt });
+    const shift = late ? late.shift : await lockOpenShift(client, input.outletId);
     const r = await client.query(
-      `INSERT INTO payments (tenant_id, order_id, method, amount_minor, status, idempotency_key, shift_id, booking_id, captured_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8, CASE WHEN $5 = 'captured' THEN now() END)
+      `INSERT INTO payments (tenant_id, order_id, method, amount_minor, status, idempotency_key, shift_id, booking_id, created_at, captured_at, arrived_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8, COALESCE($9::timestamptz, now()), CASE WHEN $5 = 'captured' THEN COALESCE($9::timestamptz, now()) END, CASE WHEN $10 THEN now() END)
        RETURNING id, tenant_id AS "tenantId", order_id AS "orderId", method, amount_minor AS "amountMinor", status, idempotency_key AS "idempotencyKey"`,
-      [ctx.tenantId, input.orderId, input.method, input.amountMinor, input.status, input.idempotencyKey, shift, input.bookingId ?? null],
+      [ctx.tenantId, input.orderId, input.method, input.amountMinor, input.status, input.idempotencyKey, shift, input.bookingId ?? null, late?.at ?? null, !!late],
     );
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'payment.create', entity: 'payment', entityId: r.rows[0].id });
-    return { ...r.rows[0], amountMinor: Number(r.rows[0].amountMinor) };
+    return { ...r.rows[0], amountMinor: Number(r.rows[0].amountMinor), late: late && { day: late.day, countedAs: late.countedAs } };
   });
+}
+
+interface Late { shift: string | null; at: Date | null; day?: string; countedAs?: '5200' | '3000' }
+// Money taken without internet counts on the day, and in the drawer, it was taken. If that day is
+// already settled (a royalty statement covers it, or the books began later) it counts from now.
+async function lateSale(client: pg.PoolClient, ctx: { user: F.PgUser; tenantId: string }, p: { outletId: string; method: string; amountMinor: number; takenAt: Date }): Promise<Late> {
+  const shift = (await client.query(
+    `SELECT id, closed_at, closed_at < (SELECT books_since FROM subscriptions WHERE tenant_id = $3) AS before_books FROM cash_shifts
+     WHERE outlet_id = $1 AND opened_at <= $2 AND (closed_at IS NULL OR closed_at > $2) ORDER BY opened_at DESC LIMIT 1 FOR UPDATE`, [p.outletId, p.takenAt, ctx.tenantId])).rows[0];
+  const counted = p.method === 'cash' && !!shift?.closed_at;
+  if (counted) {
+    // The cash was in the drawer when it was counted, so it showed as too much.
+    await client.query('UPDATE cash_shifts SET expected_minor = expected_minor + $2 WHERE id = $1', [shift.id, p.amountMinor]);
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'shift.late_sale', entity: 'cash_shift', entityId: shift.id });
+  }
+  // A royalty statement being worked out holds its agreement, so wait to see whether it covers the day.
+  await client.query('SELECT 1 FROM franchise_agreements WHERE franchisee_tenant_id = $1 ORDER BY id FOR SHARE', [ctx.tenantId]);
+  const { day, settled } = (await client.query(
+    `SELECT d.day::text, EXISTS (SELECT 1 FROM royalty_statements s JOIN franchise_agreements a ON a.id = s.agreement_id WHERE a.franchisee_tenant_id = $1 AND s.period_end >= d.day)
+            OR EXISTS (SELECT 1 FROM subscriptions WHERE tenant_id = $1 AND books_since > $2) AS settled
+     FROM (SELECT ($2::timestamptz AT TIME ZONE timezone)::date AS day FROM tenants WHERE id = $1) d`, [ctx.tenantId, p.takenAt])).rows[0];
+  return { shift: shift?.id ?? null, countedAs: !counted ? undefined : shift.before_books ? '3000' : '5200', ...(settled ? { at: null } : { at: p.takenAt, day }) };
 }
 
 export async function getPayment(pool: Db, tenantId: string, id: string): Promise<PaymentRow | undefined> {
@@ -333,6 +367,7 @@ export async function createRefund(pool: Db, ctx: { user: F.PgUser; tenantId: st
 export interface ShiftRow {
   id: string; outletId: string; openedBy: string; openedAt: number; openingFloatMinor: number;
   closedBy: string | null; closedAt: number | null; expectedMinor: number; countedMinor: number | null; varianceMinor: number | null; note: string | null;
+  lateMinor: number; // cash sales that arrived after the drawer was counted
   openingNote: string | null; bankedMinor: number | null; movements: { kind: CashKind; amountMinor: number; reason: string; at: number }[];
 }
 export type CashKind = 'bank' | 'expense' | 'to_safe' | 'from_safe' | 'supplier' | 'stock' | 'guest_payment' | 'guest_refund';
@@ -346,6 +381,7 @@ const SHIFT_SELECT = `
            - COALESCE((SELECT SUM(r.amount_minor) FROM refunds r JOIN payments p ON p.id = r.payment_id WHERE r.shift_id = s.id AND p.method = 'cash'), 0)
            + COALESCE((SELECT SUM(m.amount_minor) FROM cash_movements m WHERE m.shift_id = s.id), 0)
          ) AS expected_now,
+         COALESCE((SELECT SUM(p.amount_minor) FROM payments p WHERE p.shift_id = s.id AND p.method = 'cash' AND p.arrived_at > s.closed_at), 0) AS late,
          COALESCE((SELECT json_agg(json_build_object('kind', m.kind, 'amountMinor', m.amount_minor, 'reason', m.reason, 'at', floor(extract(epoch FROM m.at) * 1000)) ORDER BY m.at)
                    FROM cash_movements m WHERE m.shift_id = s.id), '[]') AS movements
   FROM cash_shifts s JOIN users ou ON ou.id = s.opened_by LEFT JOIN users cu ON cu.id = s.closed_by`;
@@ -355,7 +391,7 @@ const toShift = (r: any): ShiftRow => ({
   closedBy: r.closed_email, closedAt: r.closed_at && ms(r.closed_at), expectedMinor: Number(r.expected_now),
   countedMinor: r.counted_minor === null ? null : Number(r.counted_minor),
   varianceMinor: r.counted_minor === null ? null : Number(r.counted_minor) - Number(r.expected_now), note: r.note,
-  openingNote: r.opening_note, bankedMinor: r.banked_minor === null ? null : Number(r.banked_minor), movements: r.movements,
+  openingNote: r.opening_note, bankedMinor: r.banked_minor === null ? null : Number(r.banked_minor), movements: r.movements, lateMinor: Number(r.late),
 });
 
 // A shared lock: payments don't block one another, but closing the shift waits for any payment

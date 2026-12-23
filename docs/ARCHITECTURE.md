@@ -9,7 +9,7 @@ Independent project. No code, data, credentials or infrastructure shared with an
 | API | Modular monolith, REST on `node:http`; screens poll | Simpler than microservices until scale demands otherwise |
 | DB | PostgreSQL | Transactions, RLS, decimals, JSONB |
 | Cache/queues | None yet (planned: Redis + workers) | Needed once there is more than one API instance or background work |
-| Web | React + Vite single-page app (`apps/web`) | Mobile-first; offline use is not built |
+| Web | React + Vite single-page app (`apps/web`) | Mobile-first; the till also works without internet (§28) |
 | Storage | S3-compatible object storage, tenant-prefixed keys | |
 
 Phase 1 API skeleton (`apps/api`) is dependency-free (node:http, node:crypto) so it can be tested anywhere. Framework adoption (e.g. NestJS/Fastify) is an Owner/engineering decision before Phase 2.
@@ -56,7 +56,7 @@ Unit + integration tests per module, mandatory cross-tenant and permission tests
 | G4 | WhatsApp/SMS/email, delivery platforms, AI providers | Needs credentials; untested until supplied |
 | G5 | Country tax/payroll/legal rules | Needs professional validation per country |
 | G6 | ~~PostgreSQL not available~~ — resolved for local/CI: migration 0001 applies cleanly against real Postgres 16, RLS (including forced RLS) verified with cross-tenant insert/select proving isolation and fail-closed-with-no-context behaviour. Still open: a real staging/production Postgres instance (needs G2 hosting decision), and migrations for the business tables currently only living in the in-memory store (menu/orders/KDS/inventory/procurement/finance) | CI now enforced (`.github/workflows/ci.yml`); staging/prod DB pending G2 |
-| G7 | Pricing of plans | Owner decision (data-driven, not hardcoded) |
+| G7 | Pricing of plans | Decided 2026-12-23: $9, $49, $199, $599, $1,500 (data-driven, not hardcoded) |
 
 ## 12. Development Control Centre
 See `DEV_REGISTER.md`.
@@ -330,3 +330,17 @@ Migrations `0009_operations.sql` and `0010_books_agree.sql`.
 - **Order lines** copy the choices, like the price, so a menu change never alters a past order. A combo is one line with its price and no ticket. Each part is a line of its own (`part_of`) that holds only what it adds, goes to its own station and uses its own recipe. What is asked of the combo itself is shown to every cook who makes a part, and its stock use is applied to what the parts use together. The lines of an order always add up to its subtotal; the monitor checks this (`order_total`).
 - Prices come from `priceLines` on the server. `lib/menu.ts` works them out the same way for the till; change both together.
 - Changing an extra price needs `menu.item.price`; changing stock use needs `inv.recipe.set`. Anyone else can still save the rest, and what they may not see is kept.
+
+## 28. Selling without internet
+Web: `lib/offline.ts`, `ui/unsent.tsx`, `src/sw.js`. API: `GET /menu/till`, `offline` on `POST /orders` and on its payments, migration 0014. On every plan.
+
+- **What works without internet:** opening the app, taking orders with options and combos, discounts, cash and card payments, handing over, printing. Signing to a room, refunds and every other screen need the connection. The person must have ticked "Stay signed in", or not have closed the browser.
+- **Kept on the device:** each sale is one entry in the browser's `localStorage`, written before the cashier is told it is saved. Sales are sent oldest first, by one tab at a time, when the app opens, when the connection returns and every 10 seconds. A sale leaves the device only once the server has the order, its payment and its handing over.
+- **No doubles:** a sale keeps the idempotency keys of the online try before it. If the server had received that try and only the reply was lost, the same order comes back. An online order also carries the total the till shows and is refused (`total_changed`) if the price has moved, so the two cannot differ.
+- **Prices still never come from the till.** `GET /menu/till` stores the menu it gives out (`till_menus`, one row per different menu, removed 16 days after it was last given). An offline order names that copy and is priced from it, so the customer's price stands even if the menu has changed since.
+- **When it was sold:** times are by the server's clock, which the till learns from the `Date` of every answer, so a wrong clock on the device does no harm. Sales older than 14 days are refused. The order carries the time it was sold; its payment and ledger entry carry the time it was paid (`arrived_at` is when the server got it). If a royalty statement already covers that day, or the books began later, the money counts from the day it arrives.
+- **The right drawer:** cash goes to the cash shift that was open when it was taken. If that drawer has been counted, its expected cash goes up, and the "over" its closing had posted is taken back (`late:<payment>`). Past shifts show how much was added after the count. An order that was not taken without internet cannot be paid into an earlier drawer. The monitor checks every closed drawer against the books (`drawer_in_books`).
+- **Refused sales** stay on the device, marked, until someone tries again or removes them; removing a paid one needs `pos.payment.refund`. If only the payment was refused, the list says which order is already saved.
+- **Who can send:** someone without the rights a sale needs (such as a cook) leaves it waiting for a colleague. Sales of another restaurant group are neither shown nor sent.
+- **Trust:** a till says when a sale was made, and a dishonest one could say any time in the last 14 days. Late cash is therefore always visible on the shift and in the activity log.
+- **Limits:** kitchen screens and other devices do not see a sale until it is sent. The person signed in when it is sent is recorded as having taken it. Clearing the browser's data deletes unsent sales. The service worker runs only in a production build (`npm run build`, then `vite preview`), not in `npm run dev`.

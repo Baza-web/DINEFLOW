@@ -6,7 +6,7 @@ import { addToRoomBill } from './hotel-pg.ts';
 import * as F from './foundation.ts';
 import type { PgUser } from './foundation.ts';
 import { readLine, readParts } from './menu.ts';
-import type { LineInput } from './menu-pg.ts';
+import { SALE_DAYS, type LineInput } from './menu-pg.ts';
 import * as RPG from './restaurant-pg.ts';
 import { withTenant, type Db } from './db.ts';
 import { isMinor, isPosInt } from './validate.ts';
@@ -46,8 +46,10 @@ const CASH_ACCOUNTS: Record<string, string | null> = { bank: '1020', expense: '6
 
 // Where the money for a payment sits: the drawer, the card company, or the guest's room bill.
 const heldIn = (method: string, bookingId?: string | null) => (bookingId ? '1150' : method === 'cash' ? '1000' : '1010');
-const postSale = (pool: Db, p: RPG.PaymentRow, by: string, bookingId?: string) =>
-  autoPost(pool, p.tenantId, `Sale payment (${p.method})`, 'payment', `payment:${p.id}`, by, [[heldIn(p.method, bookingId), 'dr', p.amountMinor], ['4000', 'cr', p.amountMinor]]);
+const tooOld = (at: Date) => Date.now() - at.getTime() > SALE_DAYS * 864e5;
+
+const postSale = (pool: Db, p: RPG.PaymentRow, by: string, bookingId?: string, day?: string) =>
+  autoPost(pool, p.tenantId, `Sale payment (${p.method})`, 'payment', `payment:${p.id}`, by, [[heldIn(p.method, bookingId), 'dr', p.amountMinor], ['4000', 'cr', p.amountMinor]], day);
 
 export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {
   const { pool, authorize, send, readJson, str } = d;
@@ -120,8 +122,17 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     if (!key || !type || !ORDER_TYPES.has(type) || !Array.isArray(b.items) || b.items.length === 0 || b.items.length > 100) {
       send(res, 400, { error: 'invalid_input' }); return true;
     }
-    const existing = await RPG.findOrderByIdempotencyKey(pool, c.tenantId, key);
+    // Sold while the till had no internet, at a time the till gives by the server's clock.
+    let offline: { menuId: string; at: Date; ref: string } | undefined;
+    if (b.offline !== undefined) {
+      const { menuId, at, ref } = (b.offline ?? {}) as Record<string, unknown>;
+      if (typeof menuId !== 'string' || !isMinor(at) || typeof ref !== 'string' || !/^[A-Z0-9-]{1,12}$/.test(ref)) { send(res, 400, { error: 'invalid_input' }); return true; }
+      offline = { menuId, at: new Date(Math.min(at, Date.now())), ref };
+    }
+    // The order can have arrived while the reply was lost, so the till believes it was made offline.
+    const existing = await RPG.findOrderByIdempotencyKey(pool, c.tenantId, key, offline);
     if (existing) { send(res, 200, existing); return true; }
+    if (offline && tooOld(offline.at)) { send(res, 400, { error: 'sale_too_old' }); return true; }
 
     const items: LineInput[] = [];
     for (const raw of b.items as Record<string, unknown>[]) {
@@ -142,8 +153,8 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
       discount = { amountMinor: b.discountMinor, reason };
     }
     try {
-      const order = await RPG.createOrder(pool, c, { idempotencyKey: key, outletId: String(b.outletId), type, items, tableLabel, note, reservationId: str(b.reservationId), discount });
-      if ('error' in order) { send(res, 400, { error: order.error }); return true; }
+      const order = await RPG.createOrder(pool, c, { idempotencyKey: key, outletId: String(b.outletId), type, items, tableLabel, note, reservationId: str(b.reservationId), discount, offline, totalMinor: isMinor(b.totalMinor) ? b.totalMinor : undefined });
+      if ('error' in order) { send(res, order.error === 'total_changed' ? 409 : 400, { error: order.error }); return true; }
       send(res, 201, order);
     } catch (e) {
       // The same request arriving twice at once: the loser returns the order the winner created.
@@ -228,7 +239,7 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
       const method = str(b.method);
       const { amountMinor } = b;
       const bookingId = str(b.bookingId);
-      if (!key || !method || !isPosInt(amountMinor) || (method === 'room') !== (bookingId !== undefined)) { send(res, 400, { error: 'invalid_input' }); return true; }
+      if (!key || !method || !isPosInt(amountMinor) || (method === 'room') !== (bookingId !== undefined) || (b.takenAt !== undefined && (!isMinor(b.takenAt) || bookingId))) { send(res, 400, { error: 'invalid_input' }); return true; }
       const r = await withTenant(pool, c.tenantId, async (tx): Promise<{ payment: RPG.PaymentRow; created: boolean } | Failure> => {
         const o = await RPG.lockOrder(tx, c.tenantId, id);
         if (!o) return fail(404, 'not_found');
@@ -242,8 +253,14 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
         }
         // Cash is captured at once and so is a bill signed to a room; anything else stays pending
         // until a verified confirmation.
-        const payment = await RPG.createPayment(tx, c, { orderId: o.id, outletId: o.outletId, method, amountMinor, idempotencyKey: key, bookingId, status: method === 'cash' || bookingId ? 'captured' : 'pending' });
-        if (payment.status === 'captured') await postSale(tx, payment, c.user.id, bookingId);
+        // Only an order from a till without internet can bring money from an earlier time.
+        const at = o.tillRef && isMinor(b.takenAt) ? new Date(Math.max(o.createdAt, Math.min(b.takenAt, Date.now()))) : undefined;
+        const takenAt = at && !tooOld(at) ? at : undefined;
+        const { late, ...payment } = await RPG.createPayment(tx, c, { orderId: o.id, outletId: o.outletId, method, amountMinor, idempotencyKey: key, bookingId, status: method === 'cash' || bookingId ? 'captured' : 'pending', takenAt });
+        if (payment.status === 'captured') await postSale(tx, payment, c.user.id, bookingId, late?.day);
+        // This same cash is in the books already: closing the drawer posted it as more than expected, or
+        // it was part of what the books began with.
+        if (late?.countedAs) await autoPost(tx, c.tenantId, 'Late cash sale, already counted in the drawer', 'cash_shift', `late:${payment.id}`, c.user.id, [[late.countedAs, 'dr', amountMinor], ['1000', 'cr', amountMinor]], late.day);
         return { payment, created: true };
       });
       if ('error' in r) return reply(res, 200, r);

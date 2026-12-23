@@ -1,5 +1,6 @@
 // What can be ordered right now and what it costs, worked out the same way as the server does it.
 import { api } from './api';
+import { withCopy } from './offline';
 import type { ComboPart, MenuItem, OptionGroup, OrderLine } from './types';
 
 export interface Pick { itemId: string; choices: string[] }
@@ -11,7 +12,8 @@ const only = <T,>(list: T[]) => (list.length === 1 ? list[0] : undefined);
 export class MenuCard {
   items: MenuItem[];
   groups: OptionGroup[];
-  constructor(items: MenuItem[], groups: OptionGroup[]) { this.items = items; this.groups = groups; }
+  id: string; // of the copy that the server keeps, see loadTillMenu
+  constructor(items: MenuItem[], groups: OptionGroup[], id = '') { this.items = items; this.groups = groups; this.id = id; }
 
   item = (id: string) => this.items.find(i => i.id === id);
   questions = (itemId: string) => this.groups.filter(g => g.itemIds.includes(itemId) && offered(g).length > 0);
@@ -60,7 +62,18 @@ export class MenuCard {
     const added = (p: Pick) => this.chosen(p).reduce((s, c) => s + c.priceMinor, 0);
     return (this.item(l.itemId)?.priceMinor ?? 0) + added(l) + l.parts.reduce((s, p) => s + this.extra(l.itemId, p) + added(p), 0);
   }
+
+  // The order lines the server would make of these, for a receipt before it has seen them.
+  lines(cart: CartLine[]): OrderLine[] {
+    const line = (p: Pick, id: string, base: number, qty: number, note: string, partOf: string | null): OrderLine => {
+      const item = this.item(p.itemId)!, choices = this.chosen(p).map(c => ({ group: '', name: c.name, priceMinor: c.priceMinor }));
+      return { id, itemId: p.itemId, name: item.name, station: item.station, qty, choices, note: note || null, partOf, unitPriceMinor: base + choices.reduce((s, c) => s + c.priceMinor, 0) };
+    };
+    return cart.flatMap(l => [line(l, `${l.id}`, this.item(l.itemId)!.priceMinor, l.qty, l.note, null), ...l.parts.map(p => line(p, `${l.id}.${p.partId}`, this.extra(l.itemId, p), l.qty, '', `${l.id}`))]);
+  }
 }
+// The till goes on selling from its last copy when the connection drops.
+export const loadTillMenu = async () => { const m = await withCopy<{ id: string; items: MenuItem[]; groups: OptionGroup[] }>('menu', '/menu/till', 10_000); return new MenuCard(m.items, m.groups, m.id); };
 export const loadMenu = async () => new MenuCard(...await Promise.all([api<MenuItem[]>('GET', '/menu/items'), api<OptionGroup[]>('GET', '/menu/options')]));
 
 const same = (a: Omit<CartLine, 'id'>, b: Omit<CartLine, 'id'>) => {

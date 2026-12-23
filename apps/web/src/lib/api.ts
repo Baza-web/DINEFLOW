@@ -45,23 +45,46 @@ export class ApiError extends Error {
   constructor(status: number, code: string) { super(code); this.status = status; }
 }
 
-export async function api<T = unknown>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+export const isCutOff = () => cutOff;
+// No answer came, so nobody knows whether the request arrived.
+export const lostConnection = (e: unknown) => e instanceof TypeError || (e instanceof DOMException && e.name === 'TimeoutError') || (e instanceof ApiError && e.status >= 502);
+
+// The server's time, from its last answer: the clock of a till can be hours out, and may be put right
+// between a sale and its sending.
+const CLOCK = 'dineflow.clock';
+let ahead = 0;
+try { ahead = Number(localStorage.getItem(CLOCK)) || 0; } catch { /* then this device's own clock */ }
+export const serverNow = () => Math.round(Date.now() + ahead);
+function setClock(date: string | null) {
+  const off = Date.parse(date ?? '') - Date.now();
+  if (!Number.isFinite(off) || Math.abs(off - ahead) < 3000) return;
+  ahead = off;
+  try { localStorage.setItem(CLOCK, String(off)); } catch { /* kept for this page */ }
+}
+
+export async function api<T = unknown>(method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs = 30_000): Promise<T> {
   const sentWith = session?.token;
   const res = await fetch(BASE + path, {
     method,
     body: body === undefined ? undefined : JSON.stringify(body),
     headers: sentWith ? { authorization: `Bearer ${sentWith}` } : {},
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(timeoutMs),
   }).catch(e => { setCutOff(true); throw e; });
   setCutOff(res.status >= 502);
-  const data = await res.json().catch(() => ({}));
+  if (res.status < 502) setClock(res.headers.get('date'));
+  const data = await res.json().catch(e => {
+    if (!res.ok) return {};
+    // The answer was cut off half way, which is no answer.
+    setCutOff(true);
+    throw e instanceof DOMException && e.name === 'TimeoutError' ? e : new TypeError('Incomplete answer');
+  });
   // A reply to an old token says nothing about the session that has since replaced it.
   if (res.status === 401 && sentWith && session?.token === sentWith) setSession(null, { ended: true });
   if (!res.ok) throw new ApiError(res.status, data.error ?? 'request_failed');
   return data as T;
 }
 
-export const post = <T = unknown>(path: string, body: unknown = {}) => api<T>('POST', path, body);
+export const post = <T = unknown>(path: string, body: unknown = {}, timeoutMs?: number) => api<T>('POST', path, body, timeoutMs);
 
 // Renewing keeps an app in use signed in and picks up changed permissions.
 export async function renewSession(force = false) {
