@@ -252,6 +252,7 @@ const partner = await open({ name: 'Urban Table Negombo', plan: 'pro', domain: '
 const VAT = [{ name: 'VAT', bp: 1800, onTop: false }];
 const CHARGES = new Map<Business, Rates>([[urban, { serviceBp: 1000, taxes: VAT, taxIncluded: true }], [hotel, { serviceBp: 1000, taxes: VAT, taxIncluded: false }]]);
 for (const [b, rates] of CHARGES) for (const o of b.outlets) await b.own('POST', `/outlets/${o.id}/charges`, { ...rates, taxNumber: 'DEMO-000-7000' });
+await hotel.own('POST', `/outlets/${hotel.outlets[0]!.id}/stay-charges`, { ...CHARGES.get(hotel)!, taxNumber: 'DEMO-000-7000' });
 
 await hire(urban, 'urbantable.example', [['nimal', 'Manager', MANAGER], ['ishara', 'Cashier', CASHIER], ['ruwan', 'Kitchen', KITCHEN]]);
 await hire(partner, 'negombo.example', [['nimal', 'Manager', MANAGER]]);

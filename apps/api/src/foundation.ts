@@ -398,7 +398,7 @@ export async function createOutlet(pool: pg.Pool, ctx: { user: PgUser; tenantId:
 }
 
 export async function listOutlets(pool: pg.Pool, tenantId: string) {
-  return withTenant(pool, tenantId, async client => (await client.query('SELECT id, tenant_id AS "tenantId", company_id AS "companyId", brand_id AS "brandId", name, qr_mode AS "qrMode", service_bp AS "serviceBp", taxes, tax_included AS "taxIncluded", tax_number AS "taxNumber" FROM outlets ORDER BY name')).rows);
+  return withTenant(pool, tenantId, async client => (await client.query('SELECT id, tenant_id AS "tenantId", company_id AS "companyId", brand_id AS "brandId", name, qr_mode AS "qrMode", service_bp AS "serviceBp", taxes, tax_included AS "taxIncluded", tax_number AS "taxNumber", stay_rates AS "stayRates" FROM outlets ORDER BY name')).rows);
 }
 
 // For orders made from now on. Orders already made keep the rates they were made with.
@@ -408,6 +408,16 @@ export async function setOutletCharges(pool: Db, ctx: { user: PgUser; tenantId: 
     if (!r.rows[0]) return undefined;
     await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'outlet.charges', entity: 'outlet', entityId: id });
     return c;
+  });
+}
+
+// The same for rooms and extras, for bookings made from now on.
+export async function setStayCharges(pool: Db, ctx: { user: PgUser; tenantId: string }, id: string, { taxNumber, ...rates }: Rates & { taxNumber: string | null }) {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const r = await client.query('UPDATE outlets SET stay_rates = $2, tax_number = $3 WHERE id = $1 RETURNING id', [id, JSON.stringify(rates), taxNumber]);
+    if (!r.rows[0]) return undefined;
+    await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'outlet.stay_charges', entity: 'outlet', entityId: id });
+    return { ...rates, taxNumber };
   });
 }
 

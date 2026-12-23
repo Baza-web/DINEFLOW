@@ -1,6 +1,6 @@
-import type { Charges, Tax } from './charges';
+import type { Charges, Rates, Tax } from './charges';
 
-export interface Outlet { id: string; name: string; brandId: string | null; companyId: string | null; qrMode: 'off' | 'menu' | 'order'; serviceBp: number; taxes: Tax[]; taxIncluded: boolean; taxNumber: string | null }
+export interface Outlet { id: string; name: string; brandId: string | null; companyId: string | null; qrMode: 'off' | 'menu' | 'order'; serviceBp: number; taxes: Tax[]; taxIncluded: boolean; taxNumber: string | null; stayRates: Rates }
 export interface MenuItem { id: string; name: string; category: string; station: string; available: boolean; priceMinor: number; parts: ComboPart[] }
 export interface ComboPart { id: string; name: string; items: { itemId: string; extraMinor: number }[] }
 export interface Choice { id: string; name: string; priceMinor: number; available: boolean; uses?: { ingredientId: string; qty: number }[] }
@@ -14,7 +14,7 @@ export interface Order {
   serviceBp: number; serviceMinor: number; taxes: Charges['taxes']; taxIncluded: boolean;
   history: { status: string; by: string; at: number }[]; payments: OrderPayment[]; paidMinor: number; pendingMinor: number;
 }
-export interface TaxReport { from: string; to: string; outlets: { outletId: string; name: string; taxNumber: string | null; receivedMinor: number; salesMinor: number; serviceMinor: number; taxMinor: number; taxes: { name: string; bp: number; minor: number }[] }[] }
+export interface TaxReport { from: string; to: string; outlets: { outletId: string; name: string; rooms: boolean; taxNumber: string | null; totalMinor: number; salesMinor: number; serviceMinor: number; taxMinor: number; taxes: { name: string; bp: number; minor: number }[] }[] }
 export interface Ticket {
   id: string; orderId: string; outletId: string; station: string; status: 'new' | 'preparing'; orderNumber: number; orderType: string;
   tableLabel: string | null; guestName: string | null; note: string | null; createdAt: number; lines: OrderLine[];
@@ -82,7 +82,8 @@ export interface Guest { id?: string; name: string; phone?: string | null; email
 export interface Booking {
   id: string; number: number; outletId: string; roomId: string; roomNumber: string; roomTypeId: string; roomTypeName: string; guest: Guest & { id: string }; guestsCount: number;
   arrival: string; departure: string; status: 'booked' | 'in_house' | 'checked_out' | 'cancelled' | 'no_show'; source: string; note: string | null; closedReason: string | null;
-  nights: { night: string; rateMinor: number; charged: boolean }[];
+  stayRates: Rates; stay: { totalMinor: number; serviceMinor: number; taxes: Charges['taxes'] };
+  nights: { night: string; rateMinor: number; totalMinor: number; charged: boolean }[];
   entries: { id: string; kind: string; description: string; amountMinor: number; method: 'cash' | 'card' | 'bank' | null; orderId: string | null; at: number }[];
   balanceMinor: number; toComeMinor: number; dueMinor: number; refundableMinor: number;
 }

@@ -84,8 +84,8 @@ export async function dashboard(db: Db, tenantId: string, days: number, outletId
   });
 }
 
-// Tax and service charge in the money received, less refunds, per outlet: what the owner's tax return
-// is made from. An order's tax is shared between its taxes in the way its bill shares it.
+// Tax and service charge per outlet, which the owner's tax return is made from. Orders count when the money
+// is received, less refunds; room bills when the night or extra is charged, as in the books. An order's tax is shared between its taxes in the way its bill shares it.
 export async function taxReport(db: Db, tenantId: string, from: string, to: string) {
   return withTenant(db, tenantId, async client => {
     const rows = (await client.query(
@@ -95,15 +95,21 @@ export async function taxReport(db: Db, tenantId: string, from: string, to: stri
        ), inside AS (
          SELECT o.outlet_id, o.taxes, o.tax_minor, m.* FROM money m JOIN orders o ON o.id = m.order_id
          WHERE m.at >= ($1::date)::timestamp AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3) AND m.at < ($2::date + 1)::timestamp AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3)
+       ), stays AS (
+         SELECT b.outlet_id, e.amount_minor AS amount, e.tax_minor AS tax, e.service_minor AS service, e.taxes FROM folio_entries e JOIN bookings b ON b.id = e.booking_id
+         WHERE e.kind IN ('night','extra','adjustment','cancellation') AND COALESCE(e.night, (e.at AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3))::date) BETWEEN $1 AND $2
+       ), named AS (
+         SELECT false AS rooms, i.outlet_id, e->>'name' AS name, (e->>'bp')::int AS bp, i.tax * (e->>'minor')::numeric / i.tax_minor AS minor FROM inside i CROSS JOIN jsonb_array_elements(i.taxes) e WHERE i.tax_minor > 0
+         UNION ALL SELECT true, s.outlet_id, e->>'name', (e->>'bp')::int, (e->>'minor')::numeric FROM stays s CROSS JOIN jsonb_array_elements(s.taxes) e
        )
-       SELECT ot.id, ot.name, ot.tax_number, s.amount, s.tax, s.service, COALESCE(t.taxes, '[]') AS taxes
-       FROM (SELECT outlet_id, SUM(amount) AS amount, SUM(tax) AS tax, SUM(service) AS service FROM inside GROUP BY outlet_id) s JOIN outlets ot ON ot.id = s.outlet_id
+       SELECT ot.id, ot.name, ot.tax_number, s.rooms, s.amount, s.tax, s.service, COALESCE(t.taxes, '[]') AS taxes
+       FROM (SELECT false AS rooms, outlet_id, SUM(amount) AS amount, SUM(tax) AS tax, SUM(service) AS service FROM inside GROUP BY outlet_id
+             UNION ALL SELECT true, outlet_id, SUM(amount), SUM(tax), SUM(service) FROM stays GROUP BY outlet_id) s JOIN outlets ot ON ot.id = s.outlet_id
        LEFT JOIN LATERAL (SELECT json_agg(json_build_object('name', x.name, 'bp', x.bp, 'minor', x.minor) ORDER BY x.name, x.bp) AS taxes FROM (
-         SELECT e->>'name' AS name, (e->>'bp')::int AS bp, round(SUM(i.tax * (e->>'minor')::numeric / i.tax_minor)) AS minor
-         FROM inside i CROSS JOIN jsonb_array_elements(i.taxes) e WHERE i.outlet_id = ot.id AND i.tax_minor > 0 GROUP BY 1, 2) x) t ON true
-       ORDER BY ot.name`, [from, to, tenantId])).rows;
+         SELECT n.name, n.bp, round(SUM(n.minor)) AS minor FROM named n WHERE n.outlet_id = ot.id AND n.rooms = s.rooms GROUP BY 1, 2) x) t ON true
+       ORDER BY ot.name, s.rooms`, [from, to, tenantId])).rows;
     const outlets = rows.map(r => ({
-      outletId: r.id as string, name: r.name as string, taxNumber: r.tax_number as string | null, receivedMinor: Number(r.amount),
+      outletId: r.id as string, name: r.name as string, rooms: r.rooms as boolean, taxNumber: r.tax_number as string | null, totalMinor: Number(r.amount),
       salesMinor: Number(r.amount) - Number(r.tax) - Number(r.service), serviceMinor: Number(r.service), taxMinor: Number(r.tax), taxes: r.taxes as { name: string; bp: number; minor: number }[],
     }));
     return { from, to, outlets };

@@ -14,7 +14,7 @@ export function Dashboard({ parts }: { parts: string[] }) {
   const { outlets } = useOutlets();
   const taxed = outlets.some(o => o.taxes.length > 0 || o.serviceBp > 0);
   const tabs = taxed && <Tabs base="dashboard" current={parts[0] === 'tax' ? 'tax' : 'sales'} items={[['sales', 'Sales'], ['tax', 'Tax and service charge']]} />;
-  return parts[0] === 'tax' && taxed ? <Page title="Dashboard" sub="Tax and service charge in the money you received">{tabs}<TaxCollected /></Page> : <Sales taxed={taxed} tabs={tabs} />;
+  return parts[0] === 'tax' && taxed ? <Page title="Dashboard" sub="What your sales hold for the tax office, and in service charge">{tabs}<TaxCollected /></Page> : <Sales taxed={taxed} tabs={tabs} />;
 }
 
 function Sales({ taxed, tabs }: { taxed: boolean; tabs: ReactNode }) {

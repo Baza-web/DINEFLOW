@@ -384,4 +384,11 @@ API: `qr.ts`, `qr-pg.ts`, migration 0015. Web: `order.html`, `src/guest/`, `ui/g
 - **Books:** a payment credits 4000 with the sale, 4050 with the service charge and 2400 "Tax to pay over" with the tax; a refund reverses the same shares. Part payments are split so that their shares always add up exactly. Tax is counted when the money is received. Paying it over is recorded under Finance > Record an expense.
 - **Reports:** `GET /reports/tax` (Dashboard > Tax and service charge) works without the finance module. Sales on the dashboard and franchise royalties leave out tax and service charge.
 - **Monitor:** `order_total` works every bill out again, `tax_taken` compares payments with their orders, `tax_in_books` compares payments with 2400 and 4050.
-- **Limits:** one set of rates per outlet, not per dish; tax inside purchases is not separated; hotel room bills do not use the rates yet.
+- **Limits:** one set of rates per outlet, not per dish; tax inside purchases is not separated, and neither is tax on a deposit the hotel keeps.
+
+**Rooms and extras** (migration 0019) have rates of their own, `outlets.stay_rates`, set under Rooms > Rooms and prices.
+- A booking keeps the rates it was made with, also for nights added later. The service charge applies to every night and extra.
+- Each line on the guest's bill holds the full amount with the service charge and taxes inside it. Taking money off takes the same share of each off, so taking everything off leaves none; whatever is taken off beyond rooms and extras carries none, because restaurant orders on the bill have their own.
+- Tax on a room counts on the day of the night or extra, as the income does in the books, not when it is paid. Restaurant orders count when paid or signed to the room.
+- Occupancy and average income a night are without tax and service charge.
+- Monitor: `room_charges` checks every night against the booking's rates; `tax_in_books` covers room bills too.

@@ -2,11 +2,13 @@ import { Fragment, useEffect, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { BedDouble, ChevronLeft, ChevronRight, Plus, Printer, Sparkles, Trash2 } from 'lucide-react';
 import { api, can, getSession, hasModule, post } from '../lib/api';
+import { chargesOn, NO_CHARGES } from '../lib/charges';
 import { addDays, count, dateTime, day, errorText, money, moneyInput, parseMoney, parseWhole, percent, plural } from '../lib/format';
-import { chooseOutlet, go, goBackTo, useLoad, useOnceKey, useOutlets } from '../lib/hooks';
+import { chooseOutlet, go, goBackTo, loadOutlets, useLoad, useOnceKey, useOutlets } from '../lib/hooks';
 import type { Booking, FreeType, HotelSetup, Ingredient, Occupancy, Room, RoomType } from '../lib/types';
 import { DailySales } from '../ui/charts';
 import { GuestFields, guestBody, NEW_GUEST } from '../ui/guest';
+import { ChargesDialog, chargesText } from './Charges';
 import { Badge, check, Dialog, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, Stat, Table, Tabs, toast, useAct } from '../ui/ui';
 
 const STATUS: Record<Booking['status'], [string, 'warn' | 'info' | 'ok' | 'neutral' | 'bad']> = { booked: ['Booked', 'info'], in_house: ['Checked in', 'ok'], checked_out: ['Checked out', 'neutral'], cancelled: ['Cancelled', 'bad'], no_show: ['Did not arrive', 'bad'] };
@@ -16,6 +18,8 @@ const written = (text: string) => text.replace(/\d{4}-\d\d-\d\d/, short);
 // What the guest still owes, or below zero what can really be paid back to them.
 const leftOf = (b: Booking) => (b.dueMinor < 0 ? 0 - b.refundableMinor : b.dueMinor);
 const lastMethod = (b: Booking) => b.entries.filter(e => e.kind === 'payment').at(-1)?.method ?? 'cash';
+// What of the rooms and extras on a bill is service charge and tax.
+const chargesIn = (b: Booking) => [...(b.stay.serviceMinor ? [[`Service charge ${percent(b.stayRates.serviceBp)}`, b.stay.serviceMinor] as const] : []), ...b.stay.taxes.filter(t => t.minor).map(t => [`${t.name} ${percent(t.bp)}`, t.minor] as const)];
 const nightsOf = (b: Booking) => plural(b.nights.length, 'night');
 interface Start { roomId?: string; arrival?: string }
 
@@ -160,11 +164,14 @@ function Cleaning({ s, onChange }: { s: HotelSetup; onChange: () => Promise<void
 
 // ---------- Rooms and prices ----------
 function Prices({ hotel, s, onChange }: { hotel: string; s: HotelSetup; onChange: () => Promise<void> }) {
-  const [doing, setDoing] = useState<{ what: 'type' | 'rooms' | 'rate'; type?: RoomType } | null>(null);
+  const [doing, setDoing] = useState<{ what: 'type' | 'rooms' | 'rate' | 'charges'; type?: RoomType } | null>(null);
   const { busy, act } = useAct();
+  const outlet = useOutlets().outlets.find(o => o.id === hotel), added = outlet && chargesText(outlet.stayRates);
   const close = () => setDoing(null);
   return <>
-    <div className="toolbar"><button className="ghost" onClick={() => setDoing({ what: 'type' })}><Plus aria-hidden /> Add a room type</button></div>
+    <div className="toolbar"><button className="ghost" onClick={() => setDoing({ what: 'type' })}><Plus aria-hidden /> Add a room type</button>
+      {outlet && can('org.outlet.update') && <button className="ghost" onClick={() => setDoing({ what: 'charges' })}>Service charge and tax</button>}</div>
+    <p className="muted">{!added ? 'No service charge or tax is added to these prices.' : outlet.stayRates.taxIncluded && !outlet.stayRates.serviceBp ? `Prices include ${added.replaceAll(' in the price', '')}.` : `Added to these prices: ${added}.`}</p>
     <div className="cards">{s.types.map(t => {
       const rooms = s.rooms.filter(r => r.roomTypeId === t.id);
       return (
@@ -180,6 +187,7 @@ function Prices({ hotel, s, onChange }: { hotel: string; s: HotelSetup; onChange
       );
     })}</div>
     {doing?.what === 'type' && <TypeDialog outletId={hotel} type={doing.type} onClose={close} onDone={onChange} />}
+    {doing?.what === 'charges' && outlet && <ChargesDialog rooms outlet={outlet} onClose={close} onDone={loadOutlets} />}
     {doing?.what === 'rooms' && <RoomsDialog type={doing.type!} onClose={close} onDone={onChange} />}
     {doing?.what === 'rate' && <RateDialog type={doing.type!} today={s.today} onClose={close} onDone={onChange} />}
   </>;
@@ -265,7 +273,7 @@ function Report({ hotel, today }: { hotel: string; today: string }) {
   return <>
     <div className="toolbar"><Segmented label="Period" value={view} options={[['past', 'Last 30 nights'], ['ahead', 'Next 30 nights']]} onChange={setView} /></div>
     {!r ? <Loading error={error} retry={reload} /> : <>
-      <div className="stats"><Stat label="Occupancy" value={r.occupancyBp === null ? '–' : percent(Math.round(r.occupancyBp / 10) * 10)} note={`${count(r.sold)} of ${count(r.rooms * r.daily.length)} nights`} /><Stat label="Average price a night" value={r.averageRateMinor === null ? '–' : money(r.averageRateMinor)} /><Stat label="Income per room a night" value={r.revenuePerRoomMinor === null ? '–' : money(r.revenuePerRoomMinor)} note="Empty rooms included" /><Stat label={view === 'past' ? 'Room income' : 'Booked so far'} value={money(r.revenueMinor)} /></div>
+      <div className="stats"><Stat label="Occupancy" value={r.occupancyBp === null ? '–' : percent(Math.round(r.occupancyBp / 10) * 10)} note={`${count(r.sold)} of ${count(r.rooms * r.daily.length)} nights`} /><Stat label="Average income a night" value={r.averageRateMinor === null ? '–' : money(r.averageRateMinor)} /><Stat label="Income per room a night" value={r.revenuePerRoomMinor === null ? '–' : money(r.revenuePerRoomMinor)} note="Empty rooms included" /><Stat label={view === 'past' ? 'Room income' : 'Booked so far'} value={money(r.revenueMinor)} /></div>
       <section className="card"><h2>Room income by night</h2><DailySales unit="room" days={r.daily.map(d => ({ date: d.date, salesMinor: d.revenueMinor, orders: d.sold }))} /></section>
     </>}
   </>;
@@ -292,6 +300,7 @@ function NewBooking({ hotel, s, start, onClose, onDone }: { hotel: string; s: Ho
     setTaken(s.rooms.find(r => r.id === roomId)?.number ?? ''); setRoom('');
   }, [free]);
   const nights = type?.nights.length ?? 0;
+  const stayRates = useOutlets().outlets.find(o => o.id === hotel)?.stayRates ?? NO_CHARGES;
   const own = rate.trim() ? parseMoney(rate) : undefined;
   const body = { outletId: hotel, roomTypeId: typeId, roomId: roomId || undefined, arrival, departure, guestsCount: n, note: note.trim() || undefined, source, rateMinor: own };
   const once = useOnceKey(JSON.stringify([body, guest]));
@@ -320,7 +329,8 @@ function NewBooking({ hotel, s, start, onClose, onDone }: { hotel: string; s: Ho
         {can('hotel.rate.override') && <Field label="Special price a night (optional)"><input inputMode="decimal" value={rate} onChange={e => setRate(e.target.value)} /></Field>}
       </div>
       <Field label="Note (optional)"><input value={note} maxLength={500} onChange={e => setNote(e.target.value)} placeholder="e.g. late arrival, baby cot" /></Field>
-      {type && nights > 0 && <p className="amount-due"><span>{plural(nights, 'night')}</span><strong>{money(own !== undefined ? own * nights : type.totalMinor)}</strong></p>}
+      {type && nights > 0 && <p className="amount-due"><span>{plural(nights, 'night')}</span><strong>{money(own !== undefined ? chargesOn(own, stayRates).totalMinor * nights : type.totalMinor)}</strong></p>}
+      {type && nights > 0 && chargesText(stayRates) && <p className="muted">{stayRates.taxIncluded && !stayRates.serviceBp ? 'Includes' : 'With'} {chargesText(stayRates)}</p>}
     </FormDialog>
   );
 }
@@ -330,7 +340,7 @@ type Sub = 'pay' | 'settle' | 'charge' | 'off' | 'back' | 'change' | 'early' | '
 function BookingPanel({ id, s, onClose, onChange }: { id: string; s: HotelSetup; onClose: () => void; onChange: () => Promise<void> }) {
   const { data: b, error, reload } = useLoad(() => api<Booking>('GET', `/hotel/bookings/${id}`), [id], 15_000);
   const { busy, act } = useAct();
-  const { nameOf } = useOutlets();
+  const { nameOf, outlets } = useOutlets();
   const [sub, setSub] = useState<Sub>(null);
   const refresh = async () => { await Promise.all([reload(), onChange()]); };
   if (!b) return <Dialog side title="Booking" onClose={onClose}><div className="form-body"><Loading error={error} retry={reload} /></div></Dialog>;
@@ -344,7 +354,7 @@ function BookingPanel({ id, s, onClose, onChange }: { id: string; s: HotelSetup;
   const late = inHouse && s.today > b.departure;
   const leavesOn = s.today > b.arrival ? s.today : addDays(b.arrival, 1);
   // Nights not used come off the bill, and what was paid for them goes back.
-  const backIfEarly = Math.max(0, Math.min(paid, b.nights.reduce((sum, n) => (n.night >= leavesOn ? sum + n.rateMinor : sum), 0) - b.dueMinor));
+  const backIfEarly = Math.max(0, Math.min(paid, b.nights.reduce((sum, n) => (n.night >= leavesOn ? sum + n.totalMinor : sum), 0) - b.dueMinor));
   const stuck = !inHouse || early ? '' : left > 0 && !pay ? `${money(left)} has to be paid first. Ask someone who takes payments.` : left < 0 && !adjust ? `${money(-left)} has to be paid back first. Ask a manager to do it.` : '';
   const leave = () => (left > 0 ? setSub('settle') : left < 0 ? setSub('back') : (setSub(null), void step('check-out', `${b.guest.name} checked out`, { leftOnTime: late })));
   return (
@@ -362,7 +372,7 @@ function BookingPanel({ id, s, onClose, onChange }: { id: string; s: HotelSetup;
             {live && toCome.length > 0 && <li className="muted"><div><span>{plural(toCome.length, b.entries.some(e => e.kind === 'night') ? 'more night' : 'night')}</span><small>Added to the bill after each night</small></div><strong>{money(b.toComeMinor)}</strong></li>}
             {!live && !b.entries.length && <li className="muted">Nothing was charged.</li>}
           </ul>
-          <dl className="totals"><dt>Total</dt><dd>{money(left + paid)}</dd><dt>Paid</dt><dd>{money(paid)}</dd><dt className="big">{left < 0 ? 'To give back' : live ? 'Left to pay for the stay' : 'Left to pay'}</dt><dd className="big">{money(Math.abs(left))}</dd></dl>
+          <dl className="totals"><dt>Total</dt><dd>{money(left + paid)}</dd>{chargesIn(b).length > 0 && <dt className="wide">Rooms and extras include {chargesIn(b).map(([label, minor]) => `${label}, ${money(minor)}`).join(' and ')}</dt>}<dt>Paid</dt><dd>{money(paid)}</dd><dt className="big">{left < 0 ? 'To give back' : live ? 'Left to pay for the stay' : 'Left to pay'}</dt><dd className="big">{money(Math.abs(left))}</dd></dl>
         </section>
       </div>
       <footer className="stack">
@@ -392,7 +402,7 @@ function BookingPanel({ id, s, onClose, onChange }: { id: string; s: HotelSetup;
         <button type="button" className="ghost" onClick={() => setSub('change')}>No, they stayed longer</button>
       </FormDialog>}
       {(sub === 'cancel' || sub === 'no-show') && <CloseDialog b={b} kind={sub} onClose={close} onDone={refresh} />}
-      <Bill b={b} hotel={nameOf(b.outletId)} />
+      <Bill b={b} hotel={nameOf(b.outletId)} taxNumber={outlets.find(o => o.id === b.outletId)?.taxNumber} />
     </Dialog>
   );
 }
@@ -437,17 +447,17 @@ function Method({ label, value, onChange, back }: { label: string; value: 'cash'
 function LineDialog({ b, kind, onClose, onDone }: { b: Booking; kind: 'charge' | 'off'; onClose: () => void; onDone: () => Promise<void> }) {
   const [text, setText] = useState('');
   const [amount, setAmount] = useState('');
-  const off = kind === 'off';
+  const off = kind === 'off', price = parseMoney(amount), charges = price && chargesText(b.stayRates) ? chargesOn(price, b.stayRates) : undefined;
   const once = useOnceKey(JSON.stringify([b.id, kind, text, amount, b.entries.length]));
   return (
     <FormDialog title={off ? 'Take something off the bill' : 'Add a charge'} submit={off ? 'Take off' : 'Add to bill'} onClose={onClose} onSubmit={async () => {
       const amountMinor = check(parseMoney(amount) || undefined, 'Enter an amount.');
       await post(`/hotel/bookings/${b.id}/${off ? 'adjustments' : 'charges'}`, { idempotencyKey: once.key(), amountMinor, [off ? 'reason' : 'description']: check(text.trim(), off ? 'Say why, so it can be checked later.' : 'Say what it is for.') });
-      once.done(); await onDone(); toast(off ? `${money(amountMinor)} taken off` : `${money(amountMinor)} added`);
+      once.done(); await onDone(); toast(off ? `${money(amountMinor)} taken off` : `${money(chargesOn(amountMinor, b.stayRates).totalMinor)} added`);
     }}>
       {!off && <div className="chips">{['Laundry', 'Minibar', 'Airport transfer', 'Spa', 'Extra bed'].map(x => <button type="button" key={x} onClick={() => setText(x)}>{x}</button>)}</div>}
       <Field label={off ? 'Reason' : 'What for'}><input data-autofocus value={text} maxLength={100} onChange={e => setText(e.target.value)} placeholder={off ? 'e.g. air conditioning did not work' : undefined} /></Field>
-      <Field label="Amount"><input inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
+      <Field label={off ? 'Amount' : 'Price'} hint={charges && (off ? 'Service charge and tax in it come off too.' : charges.totalMinor === price ? `Includes ${chargesText(b.stayRates)}` : `${money(charges.totalMinor)} with ${chargesText(b.stayRates)}`)}><input inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
     </FormDialog>
   );
 }
@@ -472,9 +482,9 @@ function ChangeDialog({ b, s, onClose, onDone }: { b: Booking; s: HotelSetup; on
   let price: number | undefined = 0;
   for (let d = arrival; ok && price !== undefined && d < departure; d = addDays(d, 1)) {
     const was = b.nights.find(n => n.night === d), rate = was && (was.charged || !reprice) ? was.rateMinor : prices.get(d);
-    price = rate === undefined ? undefined : price + rate;
+    price = rate === undefined ? undefined : price + chargesOn(rate, b.stayRates).totalMinor;
   }
-  const change = price === undefined ? undefined : price - b.nights.reduce((sum, n) => sum + n.rateMinor, 0);
+  const change = price === undefined ? undefined : price - b.nights.reduce((sum, n) => sum + n.totalMinor, 0);
   return (
     <FormDialog title="Change stay" submit="Save changes" onClose={onClose} disabled={!ok || (arrival === b.arrival && departure === b.departure && roomId === b.roomId)} onSubmit={async () => {
       const was = b.dueMinor;
@@ -513,18 +523,21 @@ function CloseDialog({ b, kind, onClose, onDone }: { b: Booking; kind: 'cancel' 
   );
 }
 
-function Bill({ b, hotel }: { b: Booking; hotel: string }) {
+function Bill({ b, hotel, taxNumber }: { b: Booking; hotel: string; taxNumber?: string | null }) {
   const left = leftOf(b), total = left - b.entries.reduce((sum, e) => (e.kind === 'payment' || e.kind === 'refund' ? sum + e.amountMinor : sum), 0);
   return createPortal(
     <article className="receipt" style={{ '--w': '120mm' } as CSSProperties}>
       <h1>{getSession()?.tenantName}</h1>
-      <p>{hotel}<br />{b.guest.name}<br />Room {b.roomNumber}, {day(b.arrival)} to {day(b.departure)}<br />Booking #{b.number}</p>
+      <p>{hotel}<br />{b.guest.name}<br />Room {b.roomNumber}, {day(b.arrival)} to {day(b.departure)}<br />Booking #{b.number}{taxNumber && <><br />Tax number {taxNumber}</>}</p>
       <table><tbody>
         {b.entries.map(e => <tr key={e.id}><td>{written(e.description)}</td><td>{e.amountMinor < 0 ? '−' : ''}{money(Math.abs(e.amountMinor))}</td></tr>)}
         {b.toComeMinor > 0 && <tr><td>Nights to come</td><td>{money(b.toComeMinor)}</td></tr>}
         <tr className="sum"><td>Total</td><td>{money(total)}</td></tr>
+        {chargesIn(b).length > 0 && <tr><td>Rooms and extras include</td><td /></tr>}
+        {chargesIn(b).map(([label, minor]) => <tr key={label}><td>{label}</td><td>{money(minor)}</td></tr>)}
         <tr><td>{left < 0 ? 'To give back' : 'Left to pay'}</td><td>{money(Math.abs(left))}</td></tr>
       </tbody></table>
+      {chargesIn(b).length > 0 && b.entries.some(e => e.orderId) && <p>Tax on restaurant orders is on their own receipts.</p>}
       <p>Thank you for staying with us</p>
     </article>, document.body);
 }

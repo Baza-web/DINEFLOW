@@ -5,6 +5,7 @@
 // Lock order: order -> booking -> room type -> room -> cash drawer -> stock -> journal.
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
+import { chargesOn, type Charges, type Rates } from './charges.ts';
 import { overlapAs, withPlatform, withTenant, type Db } from './db.ts';
 import { autoPost } from './finance.ts';
 import * as F from './foundation.ts';
@@ -22,7 +23,11 @@ export interface Booking {
   guest: { id: string; name: string; phone: string | null; email: string | null };
   guestsCount: number; arrival: string; departure: string; status: 'booked' | 'in_house' | 'checked_out' | 'cancelled' | 'no_show';
   source: string; note: string | null; closedReason: string | null; createdAt: number;
-  nights: { night: string; rateMinor: number; charged: boolean }[];
+  stayRates: Rates;
+  // rateMinor is the price as set, totalMinor what the guest pays for it with service charge and tax.
+  nights: { night: string; rateMinor: number; totalMinor: number; charged: boolean }[];
+  // What rooms and extras come to for the whole stay, less what was taken off, and the charges inside it.
+  stay: Part & { totalMinor: number };
   entries: { id: string; kind: string; description: string; amountMinor: number; method: Method | null; orderId: string | null; by: string; at: number }[];
   // What is on the bill now, the nights still to be added to it, and the two together: what the
   // guest has left to pay for the whole stay (negative when they have paid too much).
@@ -31,27 +36,42 @@ export interface Booking {
   refundableMinor: number;
 }
 
+// Service charge and taxes inside an amount.
+type Part = Pick<Charges, 'serviceMinor' | 'taxes'>;
+const NONE: Part = { serviceMinor: 0, taxes: [] };
+const plusPart = (a: Part, b: Part): Part => ({ serviceMinor: a.serviceMinor + b.serviceMinor, taxes: (a.taxes.length ? a : b).taxes.map((t, i) => ({ ...t, minor: (a.taxes[i]?.minor ?? 0) + (b.taxes[i]?.minor ?? 0) })) });
+// The same share of every charge as `amount` is of `whole`, so taking all of it off leaves nothing.
+const shareOf = (p: Part, amount: number, whole: number): Part => {
+  const share = (minor: number) => (whole > 0 ? Math.round((minor * amount) / whole) : 0) || 0;
+  return { serviceMinor: share(p.serviceMinor), taxes: p.taxes.map(t => ({ ...t, minor: share(t.minor) })) };
+};
+const STAY = new Set(['night', 'extra', 'adjustment']);
+
 const isLive = (status: string) => status === 'booked' || status === 'in_house';
 
 async function viewsOf(client: pg.PoolClient, rows: any[]): Promise<Booking[]> {
   const ids = [rows.map(r => r.id)];
-  const nights = Map.groupBy((await client.query('SELECT booking_id, night, rate_minor, charged FROM booking_nights WHERE booking_id = ANY($1) ORDER BY night', ids)).rows, r => r.booking_id as string);
+  const nights = Map.groupBy((await client.query('SELECT booking_id, night, rate_minor, total_minor, charged FROM booking_nights WHERE booking_id = ANY($1) ORDER BY night', ids)).rows, r => r.booking_id as string);
   const entries = Map.groupBy((await client.query(
     'SELECT e.*, u.email FROM folio_entries e JOIN users u ON u.id = e.by WHERE e.booking_id = ANY($1) ORDER BY e.at, e.kind, e.description', ids)).rows, r => r.booking_id as string);
   return rows.map(r => {
-    const own = (nights.get(r.id) ?? []).map(n => ({ night: n.night as string, rateMinor: Number(n.rate_minor), charged: n.charged as boolean }));
-    const bill = (entries.get(r.id) ?? []).map(e => ({
+    const own = (nights.get(r.id) ?? []).map(n => ({ night: n.night as string, rateMinor: Number(n.rate_minor), totalMinor: Number(n.total_minor), charged: n.charged as boolean }));
+    const rows = entries.get(r.id) ?? [];
+    const bill = rows.map(e => ({
       id: e.id, kind: e.kind, description: e.description, amountMinor: Number(e.amount_minor), method: e.method, orderId: e.order_id, by: e.email, at: e.at.getTime(),
     }));
     const balanceMinor = bill.reduce((s, e) => s + e.amountMinor, 0);
-    const toComeMinor = isLive(r.status) ? own.reduce((s, n) => (n.charged ? s : s + n.rateMinor), 0) : 0;
+    const toComeMinor = isLive(r.status) ? own.reduce((s, n) => (n.charged ? s : s + n.totalMinor), 0) : 0;
     const dueMinor = balanceMinor + toComeMinor;
+    const onStay = rows.filter(e => STAY.has(e.kind)), stayRates = r.stay_rates as Rates;
+    const parts = onStay.map(e => ({ serviceMinor: Number(e.service_minor), taxes: e.taxes })).concat(isLive(r.status) ? own.filter(n => !n.charged).map(n => chargesOn(n.rateMinor, stayRates)) : []);
+    const stay = { totalMinor: onStay.reduce((s, e) => s + Number(e.amount_minor), toComeMinor), ...parts.reduce(plusPart, NONE) };
     const paidMinor = -bill.reduce((s, e) => (e.kind === 'payment' || e.kind === 'refund' ? s + e.amountMinor : s), 0);
     return {
       id: r.id, number: Number(r.number), outletId: r.outlet_id, roomId: r.room_id, roomNumber: r.room_number, roomTypeId: r.room_type_id, roomTypeName: r.room_type_name,
       guest: { id: r.guest_id, name: r.guest_name, phone: r.guest_phone, email: r.guest_email },
       guestsCount: r.guests_count, arrival: r.arrival, departure: r.departure, status: r.status, source: r.source, note: r.note,
-      closedReason: r.closed_reason, createdAt: r.created_at.getTime(), nights: own, entries: bill,
+      closedReason: r.closed_reason, createdAt: r.created_at.getTime(), stayRates, nights: own, stay, entries: bill,
       balanceMinor, toComeMinor, dueMinor,
       refundableMinor: Math.max(0, isLive(r.status) ? Math.min(-dueMinor, paidMinor) : r.status === 'checked_out' ? paidMinor : 0),
     };
@@ -215,6 +235,9 @@ async function nightlyRates(client: pg.PoolClient, roomTypeId: string, arrival: 
     [roomTypeId, arrival, departure])).rows.map(r => ({ night: r.night, rateMinor: Number(r.rate) }));
 }
 
+const stayRatesOf = async (client: pg.PoolClient, outletId: string): Promise<Rates> =>
+  (await client.query('SELECT stay_rates FROM outlets WHERE id = $1', [outletId])).rows[0].stay_rates;
+
 // A guest who should have left but has not still has the room tonight.
 const FREE = `r.in_service AND NOT EXISTS (
   SELECT 1 FROM bookings b JOIN tenants z ON z.id = b.tenant_id CROSS JOIN LATERAL (SELECT (now() AT TIME ZONE z.timezone)::date AS today) d
@@ -224,11 +247,12 @@ const FREE = `r.in_service AND NOT EXISTS (
 export async function availability(db: Db, tenantId: string, outletId: string, arrival: string, departure: string) {
   return withTenant(db, tenantId, async client => {
     const types = (await client.query('SELECT id, name, sleeps FROM room_types WHERE outlet_id = $1 ORDER BY rate_minor, name', [outletId])).rows;
+    const rates = await stayRatesOf(client, outletId);
     const free = Map.groupBy((await client.query(`SELECT r.id, r.number, r.room_type_id, r.housekeeping FROM rooms r WHERE r.outlet_id = $1 AND ${FREE} ORDER BY length(r.number), r.number`, [outletId, arrival, departure])).rows, r => r.room_type_id as string);
     return Promise.all(types.map(async t => {
       const nights = await nightlyRates(client, t.id, arrival, departure);
       return {
-        roomTypeId: t.id, name: t.name, sleeps: t.sleeps, nights, totalMinor: nights.reduce((s, n) => s + n.rateMinor, 0),
+        roomTypeId: t.id, name: t.name, sleeps: t.sleeps, nights, totalMinor: nights.reduce((s, n) => s + chargesOn(n.rateMinor, rates).totalMinor, 0),
         rooms: (free.get(t.id) ?? []).map(r => ({ id: r.id, number: r.number, clean: r.housekeeping === 'clean' })),
       };
     }));
@@ -259,24 +283,27 @@ export async function createBooking(pool: pg.Pool, ctx: Ctx, input: BookingInput
     const guestId = await resolveGuest(client, ctx.tenantId, input.guest);
     if (!guestId) return { error: 'invalid_guest' };
 
+    const rates = await stayRatesOf(client, input.outletId);
     const number = Number((await client.query(
       `INSERT INTO booking_number_seq (tenant_id, next_number) VALUES ($1, 2)
        ON CONFLICT (tenant_id) DO UPDATE SET next_number = booking_number_seq.next_number + 1 RETURNING next_number - 1 AS number`, [ctx.tenantId])).rows[0].number);
     const id = (await client.query(
-      `INSERT INTO bookings (tenant_id, number, outlet_id, room_id, guest_id, guests_count, arrival, departure, source, note, created_by, idempotency_key)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
-      [ctx.tenantId, number, input.outletId, room.id, guestId, input.guestsCount, arrival, departure, input.source ?? 'direct', input.note ?? null, ctx.user.id, input.idempotencyKey])).rows[0].id;
+      `INSERT INTO bookings (tenant_id, number, outlet_id, room_id, guest_id, guests_count, arrival, departure, source, note, created_by, idempotency_key, stay_rates)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`,
+      [ctx.tenantId, number, input.outletId, room.id, guestId, input.guestsCount, arrival, departure, input.source ?? 'direct', input.note ?? null, ctx.user.id, input.idempotencyKey, JSON.stringify(rates)])).rows[0].id;
     const nights = await nightlyRates(client, type.id, arrival, departure);
-    await insertNights(client, ctx.tenantId, id, nights.map(n => ({ ...n, rateMinor: input.rateMinor ?? n.rateMinor })));
+    await insertNights(client, ctx.tenantId, id, rates, nights.map(n => ({ ...n, rateMinor: input.rateMinor ?? n.rateMinor })));
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'booking.create', entity: 'booking', entityId: id });
     return { booking: (await getBooking(client, ctx.tenantId, id))!, created: true };
   }));
 }
 
-const insertNights = (client: pg.PoolClient, tenantId: string, bookingId: string, nights: { night: string; rateMinor: number }[]) =>
-  client.query(
-    `INSERT INTO booking_nights (tenant_id, booking_id, night, rate_minor) SELECT $1, $2, * FROM unnest($3::date[], $4::bigint[]) ON CONFLICT (booking_id, night) DO NOTHING`,
-    [tenantId, bookingId, nights.map(n => n.night), nights.map(n => n.rateMinor)]);
+const insertNights = (client: pg.PoolClient, tenantId: string, bookingId: string, rates: Rates, nights: { night: string; rateMinor: number }[]) => {
+  const c = nights.map(n => chargesOn(n.rateMinor, rates));
+  return client.query(
+    `INSERT INTO booking_nights (tenant_id, booking_id, night, rate_minor, total_minor, net_minor) SELECT $1, $2, * FROM unnest($3::date[], $4::bigint[], $5::bigint[], $6::bigint[]) ON CONFLICT (booking_id, night) DO NOTHING`,
+    [tenantId, bookingId, nights.map(n => n.night), nights.map(n => n.rateMinor), c.map(x => x.totalMinor), c.map(x => x.netMinor)]);
+};
 
 // Moves a stay to other dates or another room. Nights already agreed keep their price unless
 // `reprice` asks for the new room's; added nights get the price that applies to them. Giving a dearer
@@ -311,7 +338,7 @@ export async function changeBooking(pool: pg.Pool, ctx: Ctx, id: string, to: { r
     await client.query('UPDATE bookings SET room_id = $2, arrival = $3, departure = $4 WHERE id = $1', [id, roomId, arrival, departure]);
     if (moving && b.status === 'in_house') await client.query(`UPDATE rooms SET housekeeping = 'dirty' WHERE id = $1`, [b.roomId]);
     await client.query('DELETE FROM booking_nights WHERE booking_id = $1 AND NOT charged AND ($4 OR night < $2 OR night >= $3)', [id, arrival, departure, to.reprice === true]);
-    await insertNights(client, ctx.tenantId, id, await nightlyRates(client, target.room_type_id, arrival, departure));
+    await insertNights(client, ctx.tenantId, id, b.stayRates, await nightlyRates(client, target.room_type_id, arrival, departure));
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'booking.change', entity: 'booking', entityId: id });
     return (await getBooking(client, ctx.tenantId, id))!;
   }));
@@ -321,22 +348,29 @@ const occupied = async (client: pg.PoolClient, roomId: string) =>
   (await client.query(`SELECT 1 FROM bookings WHERE room_id = $1 AND status = 'in_house'`, [roomId])).rows.length > 0;
 
 // ---------- The guest's bill ----------
-interface Entry { kind: string; description: string; amountMinor: number; method?: Method; orderId?: string; idempotencyKey?: string }
+// `part` is what of the amount is service charge and tax.
+interface Entry { kind: string; description: string; amountMinor: number; part?: Part; night?: string; method?: Method; orderId?: string; idempotencyKey?: string }
 
 async function addEntry(client: pg.PoolClient, ctx: Ctx, bookingId: string, e: Entry): Promise<string> {
+  const { serviceMinor, taxes } = e.part ?? NONE;
   return (await client.query(
-    'INSERT INTO folio_entries (tenant_id, booking_id, kind, description, amount_minor, method, order_id, by, idempotency_key) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id',
-    [ctx.tenantId, bookingId, e.kind, e.description, e.amountMinor, e.method ?? null, e.orderId ?? null, ctx.user.id, e.idempotencyKey ?? null])).rows[0].id;
+    'INSERT INTO folio_entries (tenant_id, booking_id, kind, description, amount_minor, method, order_id, by, idempotency_key, night, service_minor, tax_minor, taxes) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id',
+    [ctx.tenantId, bookingId, e.kind, e.description, e.amountMinor, e.method ?? null, e.orderId ?? null, ctx.user.id, e.idempotencyKey ?? null, e.night ?? null, serviceMinor, taxOf(e.part), JSON.stringify(taxes)])).rows[0].id;
 }
+
+const taxOf = (p: Part = NONE) => p.taxes.reduce((s, t) => s + t.minor, 0);
+// The other side of a line on the bill: the income in `account`, and the charges in accounts of their own.
+const incomeLines = (e: Entry, account: string) => {
+  const side = e.amountMinor > 0 ? 'cr' as const : 'dr' as const, service = Math.abs(e.part?.serviceMinor ?? 0), tax = Math.abs(taxOf(e.part));
+  return [[account, side, Math.abs(e.amountMinor) - service - tax], ['4050', side, service], ['2400', side, tax]] as [string, 'dr' | 'cr', number][];
+};
 
 // Adds a line to the bill and posts it against `account`. The guest's side is deposits before
 // check-in and their account after it.
 async function post(client: pg.PoolClient, ctx: Ctx, b: Booking, e: Entry, account: string) {
   const entryId = await addEntry(client, ctx, b.id, e);
   const guestSide = b.status === 'booked' ? '2300' : '1150';
-  const amount = Math.abs(e.amountMinor);
-  const [dr, cr] = e.amountMinor > 0 ? [guestSide, account] : [account, guestSide];
-  await autoPost(client, ctx.tenantId, `${e.description} (booking #${b.number}, room ${b.roomNumber})`, `folio_${e.kind}`, `folio:${entryId}`, ctx.user.id, [[dr, 'dr', amount], [cr, 'cr', amount]]);
+  await autoPost(client, ctx.tenantId, `${e.description} (booking #${b.number}, room ${b.roomNumber})`, `folio_${e.kind}`, `folio:${entryId}`, ctx.user.id, [[guestSide, e.amountMinor > 0 ? 'dr' : 'cr', Math.abs(e.amountMinor)], ...incomeLines(e, account)]);
 }
 
 async function moveMoney(client: pg.PoolClient, ctx: Ctx, b: Booking, e: Entry & { kind: 'payment' | 'refund'; method: Method }) {
@@ -357,18 +391,26 @@ async function billChange(db: Db, ctx: Ctx, id: string, key: string, change: (cl
   });
 }
 
+// `amountMinor` is the price; the bill gets it with service charge and tax.
 export const addCharge = (db: Db, ctx: Ctx, id: string, e: { description: string; amountMinor: number; idempotencyKey: string }) =>
   billChange(db, ctx, id, e.idempotencyKey, async (client, b) => {
     if (b.status !== 'in_house') return { error: 'guest_not_in_house' };
-    await post(client, ctx, b, { ...e, kind: 'extra' }, '4400');
+    const c = chargesOn(e.amountMinor, b.stayRates);
+    await post(client, ctx, b, { ...e, kind: 'extra', amountMinor: c.totalMinor, part: c }, '4400');
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'folio.charge', entity: 'booking', entityId: id });
   });
+
+// Taking money off a bill takes the tax and service charge in it off as well. Restaurant orders on the bill
+// have their own, so whatever is taken off beyond rooms and extras carries none.
+function takenOff(b: Booking, reason: string, amountMinor: number): Entry {
+  return { kind: 'adjustment', description: `Taken off: ${reason}`, amountMinor: -amountMinor, part: shareOf(b.stay, -Math.min(amountMinor, Math.max(0, b.stay.totalMinor)), b.stay.totalMinor) };
+}
 
 export const takeOff = (db: Db, ctx: Ctx, id: string, e: { reason: string; amountMinor: number; idempotencyKey: string }) =>
   billChange(db, ctx, id, e.idempotencyKey, async (client, b) => {
     if (b.status !== 'in_house') return { error: 'guest_not_in_house' };
     if (e.amountMinor > b.dueMinor) return { error: 'exceeds_outstanding' };
-    await post(client, ctx, b, { kind: 'adjustment', description: `Taken off: ${e.reason}`, amountMinor: -e.amountMinor, idempotencyKey: e.idempotencyKey }, '4100');
+    await post(client, ctx, b, { ...takenOff(b, e.reason, e.amountMinor), idempotencyKey: e.idempotencyKey }, '4100');
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'folio.adjust', entity: 'booking', entityId: id });
   });
 
@@ -387,7 +429,7 @@ export const refund = (db: Db, ctx: Ctx, id: string, e: { method: Method; amount
     if (b.status === 'cancelled' || b.status === 'no_show') return { error: 'booking_closed' };
     if (e.amountMinor > b.refundableMinor) return { error: 'exceeds_refundable' };
     await moveMoney(client, ctx, b, { kind: 'refund', method: e.method, description: `Refund (${e.method}): ${e.reason}`, amountMinor: e.amountMinor, idempotencyKey: e.idempotencyKey });
-    if (!isLive(b.status)) await post(client, ctx, b, { kind: 'adjustment', description: `Taken off: ${e.reason}`, amountMinor: -e.amountMinor }, '4100');
+    if (!isLive(b.status)) await post(client, ctx, b, takenOff(b, e.reason, e.amountMinor), '4100');
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'folio.refund', entity: 'booking', entityId: id });
   });
 
@@ -408,8 +450,10 @@ async function chargeNights(client: pg.PoolClient, ctx: Ctx, b: Booking, before:
     .map(r => ({ night: r.night as string, rateMinor: Number(r.rate_minor) })).sort((x, y) => (x.night < y.night ? -1 : 1));
   for (const n of due) {
     if (n.rateMinor === 0) continue;
-    await addEntry(client, ctx, b.id, { kind: 'night', description: `Room ${b.roomNumber}, night of ${n.night}`, amountMinor: n.rateMinor });
-    await autoPost(client, ctx.tenantId, `Room ${b.roomNumber}, booking #${b.number}`, 'room_night', `night:${b.id}:${n.night}`, ctx.user.id, [['1150', 'dr', n.rateMinor], ['4300', 'cr', n.rateMinor]], n.night);
+    const c = chargesOn(n.rateMinor, b.stayRates);
+    const e: Entry = { kind: 'night', description: `Room ${b.roomNumber}, night of ${n.night}`, amountMinor: c.totalMinor, part: c, night: n.night };
+    await addEntry(client, ctx, b.id, e);
+    await autoPost(client, ctx.tenantId, `Room ${b.roomNumber}, booking #${b.number}`, 'room_night', `night:${b.id}:${n.night}`, ctx.user.id, [['1150', 'dr', c.totalMinor], ...incomeLines(e, '4300')], n.night);
   }
   return due.length;
 }
@@ -455,7 +499,11 @@ export async function checkOut(db: Db, ctx: Ctx, id: string, how: { leftOnTime: 
     const unused = b.dueMinor < 0 && b.refundableMinor === 0 ? -b.dueMinor : 0;
     if (b.dueMinor + unused !== 0) return { error: 'bill_not_settled' };
     await client.query(`UPDATE rooms SET housekeeping = 'dirty' WHERE id = $1`, [b.roomId]);
-    if (unused) await post(client, ctx, b, { kind: 'adjustment', description: 'Part taken off that was not needed', amountMinor: unused }, '4100');
+    if (unused) {
+      const off = (await client.query(`SELECT amount_minor, service_minor, taxes FROM folio_entries WHERE booking_id = $1 AND kind = 'adjustment'`, [id])).rows;
+      const part = shareOf(off.map(e => ({ serviceMinor: -Number(e.service_minor), taxes: e.taxes.map((x: Charges['taxes'][number]) => ({ ...x, minor: -x.minor })) })).reduce(plusPart, NONE), unused, -off.reduce((s, e) => s + Number(e.amount_minor), 0));
+      await post(client, ctx, b, { kind: 'adjustment', description: 'Part taken off that was not needed', amountMinor: unused, part }, '4100');
+    }
     await chargeNights(client, ctx, b, b.departure);
     await client.query(`UPDATE bookings SET status = 'checked_out', checked_out_at = now() WHERE id = $1`, [id]);
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'booking.check_out', entity: 'booking', entityId: id });
@@ -512,7 +560,7 @@ export async function occupancy(db: Db, tenantId: string, q: { outletId: string 
   return withTenant(db, tenantId, async client => {
     const rooms = Number((await client.query('SELECT COUNT(*) AS n FROM rooms WHERE in_service AND ($1::uuid IS NULL OR outlet_id = $1)', [q.outletId])).rows[0].n);
     const daily = (await client.query(
-      `SELECT d::date AS date, COUNT(DISTINCT b.room_id)::int AS sold, COALESCE(SUM(n.rate_minor) FILTER (WHERE b.id IS NOT NULL), 0) AS revenue
+      `SELECT d::date AS date, COUNT(DISTINCT b.room_id)::int AS sold, COALESCE(SUM(n.net_minor) FILTER (WHERE b.id IS NOT NULL), 0) AS revenue
        FROM generate_series($2::date, $3::date, interval '1 day') d
        LEFT JOIN booking_nights n ON n.night = d::date
        LEFT JOIN bookings b ON b.id = n.booking_id AND (b.status IN ('in_house','checked_out') OR (b.status = 'booked' AND d::date >= $4::date)) AND ($1::uuid IS NULL OR b.outlet_id = $1)

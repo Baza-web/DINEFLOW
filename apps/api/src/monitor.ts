@@ -70,10 +70,11 @@ const CHECKS: Check[] = [
       UNION ALL SELECT -amount_minor, -tax_minor, -service_minor FROM refunds WHERE order_id = o.id) x) m ON m.n > 0
     -- A payment of a cent or two cannot always hold its share, so each may be out by one.
     WHERE o.total_minor > 0 AND (abs(m.tax - o.tax_minor * m.paid::numeric / o.total_minor) > m.n OR abs(m.service - (o.total_minor - o.tax_minor - o.net_minor) * m.paid::numeric / o.total_minor) > m.n)` },
-  { code: 'tax_in_books', about: 'The tax and service charge in the books are what was received', sql: `
+  { code: 'tax_in_books', about: 'The tax and service charge in the books are what was received or charged to rooms', sql: `
     WITH ${BOOKS}, money AS (
       SELECT tenant_id, 'payment:' || id AS key, tax_minor AS tax, service_minor AS service, captured_at AS at FROM payments WHERE status = 'captured'
-      UNION ALL SELECT tenant_id, 'refund:' || id, -tax_minor, -service_minor, at FROM refunds)
+      UNION ALL SELECT tenant_id, 'refund:' || id, -tax_minor, -service_minor, at FROM refunds
+      UNION ALL SELECT tenant_id, CASE WHEN kind = 'night' THEN 'night:' || booking_id || ':' || night ELSE 'folio:' || id END, tax_minor, service_minor, at FROM folio_entries WHERE kind IN ('night','extra','adjustment'))
     SELECT m.tenant_id, replace(m.key, ':', ' ') AS example FROM money m JOIN books k ON k.tenant_id = m.tenant_id AND m.at >= k.since
     JOIN journal_entries e ON e.tenant_id = m.tenant_id AND e.source_key = m.key
     JOIN LATERAL (SELECT COALESCE(SUM(l.credit_minor - l.debit_minor) FILTER (WHERE a.code = '2400'), 0) AS tax, COALESCE(SUM(l.credit_minor - l.debit_minor) FILTER (WHERE a.code = '4050'), 0) AS service
@@ -111,7 +112,14 @@ const CHECKS: Check[] = [
     SELECT b.tenant_id, 'Booking #' || b.number || ', night of ' || n.night AS example FROM booking_nights n JOIN bookings b ON b.id = n.booking_id JOIN tenants t ON t.id = b.tenant_id
     WHERE NOT n.charged AND b.status IN ('in_house','checked_out') AND n.night < (now() AT TIME ZONE t.timezone - interval '3 hours')::date
     UNION ALL SELECT b.tenant_id, 'Booking #' || b.number || ' does not add up' FROM bookings b
-    WHERE COALESCE((SELECT SUM(rate_minor) FROM booking_nights WHERE booking_id = b.id AND charged), 0) <> COALESCE((SELECT SUM(amount_minor) FROM folio_entries WHERE booking_id = b.id AND kind = 'night'), 0)` },
+    WHERE COALESCE((SELECT SUM(total_minor) FROM booking_nights WHERE booking_id = b.id AND charged), 0) <> COALESCE((SELECT SUM(amount_minor) FROM folio_entries WHERE booking_id = b.id AND kind = 'night'), 0)` },
+  { code: 'room_charges', about: 'Room bills carry the service charge and tax of the rates agreed at booking', sql: `
+    SELECT b.tenant_id, 'Booking #' || b.number || ', night of ' || n.night AS example FROM booking_nights n JOIN bookings b ON b.id = n.booking_id
+    CROSS JOIN LATERAL (SELECT round(n.rate_minor * (b.stay_rates->>'serviceBp')::numeric / 10000) AS service, (b.stay_rates->>'taxIncluded')::boolean AS included, jsonb_array_length(b.stay_rates->'taxes') AS taxes) r
+    LEFT JOIN folio_entries f ON f.booking_id = b.id AND f.night = n.night
+    WHERE (NOT r.included AND n.net_minor <> n.rate_minor) OR ((r.included OR r.taxes = 0) AND n.total_minor <> n.rate_minor + r.service)
+      OR (n.charged AND n.rate_minor > 0 AND (f.service_minor <> r.service OR (NOT r.included AND f.amount_minor - f.tax_minor - f.service_minor <> n.net_minor)
+        OR f.tax_minor <> (SELECT COALESCE(SUM((t->>'minor')::bigint), 0) FROM jsonb_array_elements(f.taxes) t)))` },
 ];
 
 // Holds a lock for its whole length, so several API instances never run it at once. The result is

@@ -332,13 +332,13 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
         return outlet ? send(res, 200, outlet) : send(res, 404, { error: 'not_found' });
       }
 
-      const bill = match(/^\/outlets\/([\w-]+)\/charges$/);
+      const bill = match(/^\/outlets\/([\w-]+)\/(stay-)?charges$/);
       if (bill && req.method === 'POST') {
         const ctx = await authorize(req, 'organisation', 'org.outlet.update');
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
         const input = readCharges(await readJson(req), str);
         if (!input) return send(res, 400, { error: 'invalid_input' });
-        const saved = await F.setOutletCharges(pool, ctx, bill[1], input);
+        const saved = await (bill[2] ? F.setStayCharges : F.setOutletCharges)(pool, ctx, bill[1], input);
         return saved ? send(res, 200, saved) : send(res, 404, { error: 'not_found' });
       }
 

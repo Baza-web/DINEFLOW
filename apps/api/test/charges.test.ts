@@ -91,7 +91,7 @@ test('part payments put exactly the tax on the bill into the books', async () =>
   const b = await t.books();
   assert.deepEqual([b['4000'], b['4050'], b['2400'], b['1000'], b['1010']], [100_00, 10_00, 23_05, -83_34, -49_71]);
   const tax = (await t.own('GET', `/reports/tax?from=${today}&to=${today}`)).body.outlets[0];
-  assert.deepEqual([tax.salesMinor, tax.serviceMinor, tax.taxMinor, tax.receivedMinor, tax.taxNumber], [100_00, 10_00, 23_05, 133_05, '134-7000']);
+  assert.deepEqual([tax.salesMinor, tax.serviceMinor, tax.taxMinor, tax.totalMinor, tax.taxNumber], [100_00, 10_00, 23_05, 133_05, '134-7000']);
   assert.deepEqual(tax.taxes.map((x: any) => [x.name, x.minor]), [['SSCL', 2_75], ['VAT', 20_30]]);
   assert.equal((await t.own('GET', '/reports/dashboard?days=7')).body.todaySalesMinor, 100_00);
   await clean();

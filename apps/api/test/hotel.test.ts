@@ -8,6 +8,7 @@ import { createApp } from '../src/app.ts';
 import { createPool, withTenant } from '../src/db.ts';
 import * as F from '../src/foundation.ts';
 import { chargePastNights } from '../src/hotel-pg.ts';
+import { runMonitor } from '../src/monitor.ts';
 
 const pool = createPool(process.env.DATABASE_URL ?? 'postgresql://dineflow:dineflow_dev@localhost:5432/dineflow_dev');
 let server: Server;
@@ -60,7 +61,7 @@ async function balances(t: T): Promise<Record<string, number>> {
 const daysPass = (t: T, id: string, days: number) => withTenant(pool, t.tenantId, async c => {
   await c.query('UPDATE bookings SET arrival = arrival - $2::int, departure = departure - $2::int WHERE id = $1', [id, days]);
   const nights = (await c.query('DELETE FROM booking_nights WHERE booking_id = $1 RETURNING *', [id])).rows;
-  for (const x of nights) await c.query('INSERT INTO booking_nights (tenant_id, booking_id, night, rate_minor, charged) VALUES ($1,$2,$3::date - $4::int,$5,$6)', [x.tenant_id, id, x.night, days, x.rate_minor, x.charged]);
+  for (const x of nights) await c.query('INSERT INTO booking_nights (tenant_id, booking_id, night, rate_minor, charged, total_minor, net_minor) VALUES ($1,$2,$3::date - $4::int,$5,$6,$7,$8)', [x.tenant_id, id, x.night, days, x.rate_minor, x.charged, x.total_minor, x.net_minor]);
 });
 
 test('the last room can be sold only once, however many people try at the same moment', async () => {
@@ -377,4 +378,75 @@ test('hotel data and actions stay inside the plan, the role and the tenant', asy
   assert.equal((await api(cleaner, 'GET', `/hotel/bookings/${booking.id}`)).status, 403);
   assert.equal((await api(cleaner, 'GET', '/guests?q=Ama')).status, 402, 'refused; this plan has no reservations module to allow it through either');
   assert.equal((await api(cleaner, 'POST', `/hotel/rooms/${booking.roomId}/housekeeping`, { status: 'dirty' })).status, 200);
+});
+
+test('service charge and tax on rooms: on every line, in the books, in the report, and off again when money is taken off', async () => {
+  const t = await setup('roomtax');
+  const VAT = { name: 'VAT', bp: 1800, onTop: false }, LEVY = { name: 'Levy', bp: 250, onTop: false };
+  const before = (await book(t, 0, 1)).body;
+  const rates = (body: object) => t.call('POST', `/outlets/${t.outlet.id}/stay-charges`, body);
+  assert.equal((await rates({ serviceBp: 1000, taxes: [{ name: '', bp: 1, onTop: false }], taxIncluded: false })).status, 400);
+  assert.equal((await rates({ serviceBp: 1000, taxes: [LEVY, VAT], taxIncluded: false, taxNumber: 'T-1' })).status, 200);
+  assert.deepEqual([before.stay.totalMinor, (await t.call('GET', `/hotel/bookings/${before.id}`)).body.dueMinor], [10000, 10000], 'a booking keeps the rates it was made with');
+  const outlet = (await t.call('GET', '/outlets')).body[0];
+  assert.deepEqual([outlet.serviceBp, outlet.stayRates.serviceBp, outlet.taxNumber], [0, 1000, 'T-1'], 'food has its own rates');
+
+  // 10,000 + 10% = 11,000; levy 275 and VAT 1,980 on that: 13,255 a night.
+  const free = (await t.call('GET', `/hotel/availability?outletId=${t.outlet.id}&arrival=${t.today}&departure=${plus(t.today, 2)}`)).body;
+  assert.equal(free[0].totalMinor, 26510);
+  const b = (await book(t, 0, 2)).body;
+  assert.deepEqual([b.dueMinor, b.stay.serviceMinor, b.stay.taxes.map((x: any) => x.minor)], [26510, 2000, [550, 3960]]);
+  assert.equal((await pay(t, b.id, 5000)).status, 201);
+  await act(t, b.id, 'check-in');
+  await daysPass(t, b.id, 1);
+  await chargePastNights(pool);
+  // Laundry at 1,000: 100 service, 27.5 levy and 198 VAT.
+  const extra = (await act(t, b.id, 'charges', { idempotencyKey: key(), description: 'Laundry', amountMinor: 1000 })).body;
+  assert.equal(extra.stay.totalMinor, 26510 + 1326);
+  let g = await balances(t);
+  assert.deepEqual([g['4300'], g['4400'], g['4050'], g['2400']], [-10000, -1000, -1100, -(2255 + 226)]);
+
+  // Half off: half of every charge comes off with it.
+  const off = (await act(t, b.id, 'adjustments', { idempotencyKey: key(), reason: 'No hot water', amountMinor: 27836 / 2 })).body;
+  assert.deepEqual([off.stay.totalMinor, off.stay.serviceMinor, off.stay.taxes.map((x: any) => x.minor)], [13918, 1050, [289, 2079]]);
+  const report = async (from = t.today, to = t.today) => (await t.call('GET', `/reports/tax?from=${from}&to=${to}`)).body.outlets;
+  const all = (await report(plus(t.today, -1)))[0];
+  g = await balances(t);
+  assert.deepEqual([all.rooms, all.taxMinor, all.serviceMinor, all.taxMinor + all.serviceMinor + all.salesMinor], [true, -g['2400']!, -g['4050']!, all.totalMinor]);
+  assert.equal(all.taxes.reduce((s: number, x: any) => s + x.minor, 0), all.taxMinor);
+  assert.equal((await report(plus(t.today, -1), plus(t.today, -1)))[0].taxMinor, 2255, 'a night counts on its own day');
+
+  // Leaving a night early: the part taken off that was not needed goes back, with its charges.
+  await act(t, b.id, 'change', { departure: t.today });
+  const left = (await t.call('GET', `/hotel/bookings/${b.id}`)).body;
+  assert.equal(left.dueMinor, 13255 + 1326 - 13918 - 5000);
+  await act(t, b.id, 'refunds', { idempotencyKey: key(), method: 'cash', amountMinor: left.refundableMinor, reason: 'Left early' });
+  const out = await act(t, b.id, 'check-out');
+  assert.equal(out.status, 200, JSON.stringify(out.body));
+  // Everything given back afterwards leaves no tax and no service charge behind.
+  const paid = out.body.refundableMinor;
+  if (paid) assert.equal((await act(t, b.id, 'refunds', { idempotencyKey: key(), method: 'cash', amountMinor: paid, reason: 'Complaint' })).status, 201);
+  const end = (await t.call('GET', `/hotel/bookings/${b.id}`)).body;
+  assert.deepEqual([end.balanceMinor, end.stay.totalMinor, end.stay.serviceMinor, end.stay.taxes.map((x: any) => x.minor)], [0, 0, 0, [0, 0]]);
+  g = await balances(t);
+  assert.deepEqual([g['4050'] ?? 0, g['2400'] ?? 0, g['1150'] ?? 0], [0, 0, 0]);
+  assert.deepEqual((await runMonitor(pool))!.filter((x: any) => x.tenant === 'roomtax'), []);
+});
+
+test('room prices that include tax, and nights added later keep the rates of the booking', async () => {
+  const t = await setup('roomtax2');
+  await t.call('POST', `/outlets/${t.outlet.id}/stay-charges`, { serviceBp: 0, taxes: [{ name: 'VAT', bp: 1800, onTop: false }], taxIncluded: true });
+  const b = (await book(t, 0, 1)).body;
+  assert.deepEqual([b.dueMinor, b.stay.taxes[0].minor], [10000, 1525]);
+  await t.call('POST', `/outlets/${t.outlet.id}/stay-charges`, { serviceBp: 1000, taxes: [], taxIncluded: false });
+  const longer = (await act(t, b.id, 'change', { departure: plus(t.today, 2) })).body;
+  assert.deepEqual([longer.dueMinor, longer.stay.serviceMinor, longer.stay.taxes[0].minor], [20000, 0, 3050]);
+  await act(t, b.id, 'check-in');
+  await daysPass(t, b.id, 1);
+  await chargePastNights(pool);
+  const g = await balances(t);
+  assert.deepEqual([g['4300'], g['2400'], g['1150']], [-8475, -1525, 10000]);
+  const r = (await t.call('GET', `/hotel/report?outletId=${t.outlet.id}&from=${plus(t.today, -1)}&to=${plus(t.today, -1)}`)).body;
+  assert.equal(r.averageRateMinor, 8475, 'income is without tax');
+  assert.deepEqual(await runMonitor(pool), []);
 });
