@@ -1,15 +1,23 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Banknote, CheckCircle2, ChevronRight, Circle, ClipboardCheck, CreditCard, FileWarning, PackageOpen, ReceiptText, type LucideIcon } from 'lucide-react';
 import { api, can, getSession, hasModule } from '../lib/api';
 import { addDays, count, day, money, percent, plural, words } from '../lib/format';
 import { useLoad, useOutlets } from '../lib/hooks';
 import type { Dashboard as Data, MenuItem, Occupancy } from '../lib/types';
 import { DailySales, RankedBars } from '../ui/charts';
-import { Loading, Page, Segmented, Stat, Table } from '../ui/ui';
+import { Loading, Page, Segmented, Stat, Table, Tabs } from '../ui/ui';
+import { TaxCollected } from './Charges';
 
 const methodName = (m: string) => ({ cash: 'Cash', card: 'Card', online: 'Online' })[m] ?? words(m);
 
-export function Dashboard() {
+export function Dashboard({ parts }: { parts: string[] }) {
+  const { outlets } = useOutlets();
+  const taxed = outlets.some(o => o.taxes.length > 0 || o.serviceBp > 0);
+  const tabs = taxed && <Tabs base="dashboard" current={parts[0] === 'tax' ? 'tax' : 'sales'} items={[['sales', 'Sales'], ['tax', 'Tax and service charge']]} />;
+  return parts[0] === 'tax' && taxed ? <Page title="Dashboard" sub="Tax and service charge in the money you received">{tabs}<TaxCollected /></Page> : <Sales taxed={taxed} tabs={tabs} />;
+}
+
+function Sales({ taxed, tabs }: { taxed: boolean; tabs: ReactNode }) {
   const { outletId, outlets } = useOutlets();
   const [days, setDays] = useState<'7' | '30' | '90'>('7');
   const [asTable, setAsTable] = useState(false);
@@ -21,6 +29,7 @@ export function Dashboard() {
   const started = d.current.orders > 0 || d.previous.orders > 0;
   return (
     <Page title="Dashboard" sub={`${outlets.find(o => o.id === outletId)?.name ?? getSession()?.tenantName} · ${day(d.today, { weekday: 'long', day: 'numeric', month: 'long' })}`} actions={picker}>
+      {tabs}
       {!started && <GetStarted />}
       <div className="stats">
         <Stat label="Sales today" value={money(d.todaySalesMinor)} note={plural(d.todayOrders, 'order')} />
@@ -32,7 +41,7 @@ export function Dashboard() {
       <div className="split">
         <section className="card">
           <header className="card-head">
-            <div><h2>Daily sales</h2><p className="muted">Money received, less refunds</p></div>
+            <div><h2>Daily sales</h2><p className="muted">Money received, less refunds{taxed && ', without tax and service charge'}</p></div>
             <button className="link" onClick={() => setAsTable(t => !t)}>{asTable ? 'Show chart' : 'Show table'}</button>
           </header>
           {asTable

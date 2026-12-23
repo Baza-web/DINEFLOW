@@ -50,6 +50,8 @@ async function setup(name: string, planCode = 'full') {
   return { admin, tenantId, own, outlet, kottu, tea, size, mode, codes, counter: codes[0].code as string, table: codes[1]?.code as string, guest, ask };
 }
 
+const brief = ({ number, status, totalMinor, paid }: any) => ({ number, status, totalMinor, paid });
+
 test('a guest orders from a table, staff accept, and the guest follows it to paid', async () => {
   const t = await setup('q1');
   assert.deepEqual(t.codes.map((c: any) => c.table), [null, '4']);
@@ -73,10 +75,10 @@ test('a guest orders from a table, staff accept, and the guest follows it to pai
   const o = both[0]!.body;
   assert.deepEqual([o.type, o.tableLabel, o.totalMinor, o.lines.length], ['dine_in', '4', 2800, 1]);
   assert.deepEqual([(await t.own('GET', '/orders')).body.length, (await t.own('GET', '/qr/orders')).body.length], [1, 0]);
-  assert.deepEqual((await look()).order, { number: 1, status: 'new', totalMinor: 2800, paid: false });
+  assert.deepEqual(brief((await look()).order), { number: 1, status: 'new', totalMinor: 2800, paid: false });
   await t.own('POST', `/orders/${o.id}/payments`, { idempotencyKey: key(), method: 'cash', amountMinor: 2800 });
   await t.own('POST', `/orders/${o.id}/status`, { status: 'completed' });
-  assert.deepEqual((await look()).order, { number: 1, status: 'completed', totalMinor: 2800, paid: true });
+  assert.deepEqual(brief((await look()).order), { number: 1, status: 'completed', totalMinor: 2800, paid: true });
   assert.equal((await api(null, 'POST', `/guest/orders/${id}/cancel`)).body.status, 'accepted');
   assert.deepEqual(await runMonitor(pool), []);
 });

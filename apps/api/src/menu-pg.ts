@@ -2,6 +2,7 @@
 // order lines. The menu items themselves are in restaurant-pg.ts.
 import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
+import type { Rates } from './charges.ts';
 import { withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 
@@ -112,9 +113,10 @@ export interface TakenChoice { group: string; name: string; priceMinor: number; 
 export interface NewLine { itemId: string; name: string; unitPriceMinor: number; qty: number; station: string; choices: TakenChoice[]; note: string | null; parts: NewLine[] }
 
 export interface TillItem { id: string; name: string; category: string; station: string; available: boolean; priceMinor: number; parts: Part[] }
-export interface TillMenu { items: TillItem[]; groups: Group[] }
+// rates: what each outlet adds to its bills.
+export interface TillMenu { items: TillItem[]; groups: Group[]; rates: Record<string, Rates> }
 
-async function menuOf(client: pg.PoolClient, ids: string[] | null): Promise<TillMenu> {
+async function menuOf(client: pg.PoolClient, ids: string[] | null): Promise<Omit<TillMenu, 'rates'>> {
   const items = (await client.query(
     `SELECT m.id, m.name, m.category, m.station, m.available, p.price_minor FROM menu_items m
      JOIN LATERAL (SELECT price_minor FROM menu_item_prices WHERE menu_item_id = m.id ORDER BY at DESC, id DESC LIMIT 1) p ON true
@@ -139,7 +141,7 @@ export const totalOf = (lines: NewLine[]) => lines.reduce((s, l) => s + l.qty * 
 // A till that loses its connection goes on selling from this copy, so the server keeps it as well.
 export async function menuForTill(pool: Db, tenantId: string): Promise<TillMenu & { id: string }> {
   return withTenant(pool, tenantId, async client => {
-    const menu = await menuOf(client, null), text = JSON.stringify(menu), hash = createHash('sha256').update(text).digest('hex');
+    const menu: TillMenu = { ...await menuOf(client, null), rates: await ratesAt(client, null) }, text = JSON.stringify(menu), hash = createHash('sha256').update(text).digest('hex');
     const find = async () => (await client.query('SELECT id, seen_at < now() - interval \'1 hour\' AS stale FROM till_menus WHERE hash = $1', [hash])).rows[0];
     let row = await find();
     if (!row) {
@@ -150,6 +152,8 @@ export async function menuForTill(pool: Db, tenantId: string): Promise<TillMenu 
     return { id: row.id, ...menu };
   });
 }
+export const ratesAt = async (client: pg.PoolClient, outletId: string | null): Promise<TillMenu['rates']> =>
+  Object.fromEntries((await client.query('SELECT id, service_bp, taxes, tax_included FROM outlets WHERE $1::uuid IS NULL OR id = $1 ORDER BY id', [outletId])).rows.map(o => [o.id, { serviceBp: o.service_bp, taxes: o.taxes, taxIncluded: o.tax_included }]));
 // How long a till may keep a sale before sending it.
 export const SALE_DAYS = 14;
 export const keptMenu = async (client: pg.PoolClient, id: string): Promise<TillMenu | undefined> => (await client.query('SELECT menu FROM till_menus WHERE id = $1', [id])).rows[0]?.menu;

@@ -6,6 +6,7 @@ import { chooseOutlet, go, useLoad, useOnceKey, useOutlets } from '../lib/hooks'
 import { loadTillMenu, putLine, type CartLine } from '../lib/menu';
 import { changeSale, keepSale, sentOrder, useSent, type Sale, type TakenPayment } from '../lib/offline';
 import type { Order } from '../lib/types';
+import { Totals } from '../ui/bill';
 import { DishDialog, Stepper } from '../ui/dish';
 import { check, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, toast, useAct } from '../ui/ui';
 import { PrintSale } from '../ui/unsent';
@@ -72,7 +73,7 @@ export function Pos() {
   const lines = menu ? cart : [];
   const subtotal = lines.reduce((s, l) => s + menu!.each(l) * l.qty, 0);
   const off = !discount ? 0 : discount.percent !== undefined ? Math.round((subtotal * discount.percent) / 100) : Math.min(discount.minor, subtotal);
-  const total = subtotal - off;
+  const bill = menu?.bill(outlet, seated ? 'dine_in' : type, subtotal, off, off > 0 ? discount!.reason : null), total = bill?.totalMinor ?? 0;
   const pieces = lines.reduce((s, l) => s + l.qty, 0);
   const inCart = (itemId: string) => cart.reduce((s, l) => (l.itemId === itemId ? s + l.qty : s), 0);
   const body = {
@@ -108,7 +109,7 @@ export function Pos() {
   const keep = (payment?: TakenPayment, change?: number) => {
     const sale = keepSale({
       key: once.key(), menuId: menu!.id, body: { ...body, tableLabel: body.tableLabel ?? seated?.table }, payment,
-      view: { outletId: outlet, type: body.type, tableLabel: body.tableLabel ?? seated?.table ?? null, note: body.note ?? null, lines: menu!.lines(lines), subtotalMinor: subtotal, discountMinor: off, discountReason: off > 0 ? discount!.reason : null, totalMinor: total },
+      view: { outletId: outlet, type: body.type, tableLabel: body.tableLabel ?? seated?.table ?? null, note: body.note ?? null, lines: menu!.lines(lines), ...bill! },
     });
     once.done(); clear(); setPaying(false); setPlaced({ sale, change, paid: (payment?.amountMinor ?? 0) >= total });
   };
@@ -203,10 +204,7 @@ export function Pos() {
             </div>}
           </div>
           <footer>
-            {lines.length > 0 && <dl className="totals">
-              {off > 0 && <><dt>Subtotal</dt><dd>{money(subtotal)}</dd><dt>Discount{discount!.percent !== undefined && ` ${discount!.percent}%`} ({discount!.reason}) <button className="link" onClick={() => setDraft({ discount: null })}>Remove</button></dt><dd>−{money(off)}</dd></>}
-              <dt className="big">Total</dt><dd className="big">{money(total)}</dd>
-            </dl>}
+            {lines.length > 0 && <Totals bill={bill!} discount={off > 0 && <>Discount{discount!.percent !== undefined && ` ${discount!.percent}%`} ({discount!.reason}) <button className="link" onClick={() => setDraft({ discount: null })}>Remove</button></>} />}
             {problem && <Notice>{problem}</Notice>}
             {lines.length > 0 && !off && can('pos.order.discount') && <button className="link" onClick={() => setDiscounting(true)}><Tag aria-hidden /> Add a discount</button>}
             {can('pos.payment.create') && <button className="big" disabled={!lines.length || busy} onClick={() => (total > 0 ? setPaying(true) : void send())}>{total > 0 || !lines.length ? 'Take payment' : 'Place free order'}</button>}

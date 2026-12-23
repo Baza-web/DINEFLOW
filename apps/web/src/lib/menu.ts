@@ -1,5 +1,6 @@
 // What can be ordered right now and what it costs, worked out the same way as the server does it.
 import { api } from './api';
+import { chargesOn, NO_CHARGES, ratesFor, type Rates } from './charges';
 import { withCopy } from './offline';
 import type { ComboPart, MenuItem, OptionGroup, OrderLine } from './types';
 
@@ -13,7 +14,14 @@ export class MenuCard {
   items: MenuItem[];
   groups: OptionGroup[];
   id: string; // of the copy that the server keeps, see loadTillMenu
-  constructor(items: MenuItem[], groups: OptionGroup[], id = '') { this.items = items; this.groups = groups; this.id = id; }
+  rates: Record<string, Rates>; // of each outlet
+  constructor(items: MenuItem[], groups: OptionGroup[], id = '', rates: Record<string, Rates> = {}) { this.items = items; this.groups = groups; this.id = id; this.rates = rates; }
+
+  bill(outletId: string, orderType: string, subtotalMinor: number, discountMinor: number, discountReason: string | null) {
+    const { taxMinor: _, netMinor: __, ...c } = chargesOn(subtotalMinor - discountMinor, ratesFor(this.rates[outletId] ?? NO_CHARGES, orderType));
+    const { serviceBp, taxIncluded } = ratesFor(this.rates[outletId] ?? NO_CHARGES, orderType);
+    return { subtotalMinor, discountMinor, discountReason, serviceBp, taxIncluded, ...c };
+  }
 
   item = (id: string) => this.items.find(i => i.id === id);
   questions = (itemId: string) => this.groups.filter(g => g.itemIds.includes(itemId) && offered(g).length > 0);
@@ -73,7 +81,7 @@ export class MenuCard {
   }
 }
 // The till goes on selling from its last copy when the connection drops.
-export const loadTillMenu = async () => { const m = await withCopy<{ id: string; items: MenuItem[]; groups: OptionGroup[] }>('menu', '/menu/till', 10_000); return new MenuCard(m.items, m.groups, m.id); };
+export const loadTillMenu = async () => { const m = await withCopy<{ id: string; items: MenuItem[]; groups: OptionGroup[]; rates: Record<string, Rates> }>('menu', '/menu/till', 10_000); return new MenuCard(m.items, m.groups, m.id, m.rates); };
 export const loadMenu = async () => new MenuCard(...await Promise.all([api<MenuItem[]>('GET', '/menu/items'), api<OptionGroup[]>('GET', '/menu/options')]));
 
 const same = (a: Omit<CartLine, 'id'>, b: Omit<CartLine, 'id'>) => {

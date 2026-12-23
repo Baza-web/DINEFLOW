@@ -34,7 +34,7 @@ export function GuestOrders({ onAccepted }: { onAccepted: () => Promise<void> })
             {!outletId && outlets.length > 1 && <p className="muted">{nameOf(g.outletId)}</p>}
             <Asks lines={g.lines} />
             {g.note && <Notice tone="info">{g.note}</Notice>}
-            <dl className="totals"><dt className="big">Total</dt><dd className="big">{money(g.totalMinor)}</dd></dl>
+            <dl className="totals">{g.totalMinor !== g.subtotalMinor && <><dt>Service charge and tax</dt><dd>{money(g.totalMinor - g.subtotalMinor)}</dd></>}<dt className="big">Total</dt><dd className="big">{money(g.totalMinor)}</dd></dl>
             <div className="row-buttons">
               <button disabled={busy} onClick={() => act(async () => {
                 try {

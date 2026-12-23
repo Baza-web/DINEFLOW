@@ -10,7 +10,7 @@ export interface Sale {
   key: string; tenantId: string; ref: string; soldAt: number; menuId: string;
   body: object;
   // As the customer was told, for the list and the printed receipt.
-  view: { outletId: string; type: string; tableLabel: string | null; note: string | null; lines: OrderLine[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; totalMinor: number };
+  view: { outletId: string; type: string; tableLabel: string | null; note: string | null; lines: OrderLine[] } & Pick<Order, 'subtotalMinor' | 'discountMinor' | 'discountReason' | 'totalMinor' | 'serviceBp' | 'serviceMinor' | 'taxes' | 'taxIncluded'>;
   payment?: TakenPayment; handedOver?: boolean;
   order?: SentOrder; // the server has the order, but not yet all that belongs to it
   problem?: string;

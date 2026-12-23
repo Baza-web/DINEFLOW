@@ -57,12 +57,30 @@ const CHECKS: Check[] = [
     WHERE s.counted_minor - s.expected_minor <> COALESCE((
       SELECT SUM(l.credit_minor - l.debit_minor) FROM journal_entries e JOIN journal_lines l ON l.journal_entry_id = e.id JOIN accounts a ON a.id = l.account_id AND a.code = '5200'
       WHERE e.tenant_id = s.tenant_id AND (e.source_key = 'shift:' || s.id OR e.source_key IN (SELECT 'late:' || p.id FROM payments p WHERE p.shift_id = s.id))), 0)` },
-  { code: 'order_total', about: 'Every order adds up: its lines, less the discount, make its total', sql: `
+  { code: 'order_total', about: 'Every order adds up: its lines, less the discount, with service charge and tax, make its total', sql: `
     SELECT o.tenant_id, 'Order #' || o.number AS example FROM orders o
     LEFT JOIN (SELECT order_id, SUM(qty * unit_price_minor) AS value FROM order_lines GROUP BY order_id) l ON l.order_id = o.id
-    WHERE o.subtotal_minor <> COALESCE(l.value, 0) OR o.total_minor <> o.subtotal_minor - o.discount_minor` },
+    WHERE o.subtotal_minor <> COALESCE(l.value, 0) OR o.tax_minor <> (SELECT COALESCE(SUM((t->>'minor')::bigint), 0) FROM jsonb_array_elements(o.taxes) t)
+      OR o.total_minor <> o.subtotal_minor - o.discount_minor + o.service_minor + CASE WHEN o.tax_included THEN 0 ELSE o.tax_minor END
+      OR (NOT o.tax_included AND o.net_minor <> o.subtotal_minor - o.discount_minor)` },
+  { code: 'tax_taken', about: 'The tax and service charge in the money received are what the bills say', sql: `
+    SELECT o.tenant_id, 'Order #' || o.number || ', tax ' || o.tax_minor || ', received ' || m.tax AS example FROM orders o
+    JOIN LATERAL (SELECT COALESCE(SUM(amount), 0) AS paid, COALESCE(SUM(tax), 0) AS tax, COALESCE(SUM(service), 0) AS service, COUNT(*) AS n FROM (
+      SELECT amount_minor AS amount, tax_minor AS tax, service_minor AS service FROM payments WHERE order_id = o.id AND status = 'captured'
+      UNION ALL SELECT -amount_minor, -tax_minor, -service_minor FROM refunds WHERE order_id = o.id) x) m ON m.n > 0
+    -- A payment of a cent or two cannot always hold its share, so each may be out by one.
+    WHERE o.total_minor > 0 AND (abs(m.tax - o.tax_minor * m.paid::numeric / o.total_minor) > m.n OR abs(m.service - (o.total_minor - o.tax_minor - o.net_minor) * m.paid::numeric / o.total_minor) > m.n)` },
+  { code: 'tax_in_books', about: 'The tax and service charge in the books are what was received', sql: `
+    WITH ${BOOKS}, money AS (
+      SELECT tenant_id, 'payment:' || id AS key, tax_minor AS tax, service_minor AS service, captured_at AS at FROM payments WHERE status = 'captured'
+      UNION ALL SELECT tenant_id, 'refund:' || id, -tax_minor, -service_minor, at FROM refunds)
+    SELECT m.tenant_id, replace(m.key, ':', ' ') AS example FROM money m JOIN books k ON k.tenant_id = m.tenant_id AND m.at >= k.since
+    JOIN journal_entries e ON e.tenant_id = m.tenant_id AND e.source_key = m.key
+    JOIN LATERAL (SELECT COALESCE(SUM(l.credit_minor - l.debit_minor) FILTER (WHERE a.code = '2400'), 0) AS tax, COALESCE(SUM(l.credit_minor - l.debit_minor) FILTER (WHERE a.code = '4050'), 0) AS service
+      FROM journal_lines l JOIN accounts a ON a.id = l.account_id WHERE l.journal_entry_id = e.id) b ON true
+    WHERE b.tax <> m.tax OR b.service <> m.service` },
   { code: 'guest_order', about: 'Every guest order that was accepted became an order for the same amount', sql: `
-    SELECT q.tenant_id, 'Order #' || o.number AS example FROM qr_orders q JOIN orders o ON o.id = q.order_id WHERE o.subtotal_minor <> q.total_minor OR o.outlet_id <> q.outlet_id OR o.tenant_id <> q.tenant_id` },
+    SELECT q.tenant_id, 'Order #' || o.number AS example FROM qr_orders q JOIN orders o ON o.id = q.order_id WHERE o.subtotal_minor <> q.subtotal_minor OR o.outlet_id <> q.outlet_id OR o.tenant_id <> q.tenant_id` },
   { code: 'order_overpaid', about: 'No order has more money taken than its total, or more refunded than paid', sql: `
     SELECT o.tenant_id, 'Order #' || o.number AS example FROM orders o
     JOIN LATERAL (SELECT COALESCE(SUM(amount_minor), 0) AS paid FROM payments WHERE order_id = o.id AND status = 'captured') p ON true

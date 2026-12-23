@@ -3,6 +3,7 @@
 import type pg from 'pg';
 import { withPlatform, withTenant, type Db } from './db.ts';
 import { hashPassword, verifyPassword } from './auth.ts';
+import type { Rates } from './charges.ts';
 
 export const ACTIVE_STATUSES = new Set(['trial', 'active', 'grace']);
 
@@ -368,7 +369,17 @@ export async function createOutlet(pool: pg.Pool, ctx: { user: PgUser; tenantId:
 }
 
 export async function listOutlets(pool: pg.Pool, tenantId: string) {
-  return withTenant(pool, tenantId, async client => (await client.query('SELECT id, tenant_id AS "tenantId", company_id AS "companyId", brand_id AS "brandId", name, qr_mode AS "qrMode" FROM outlets ORDER BY name')).rows);
+  return withTenant(pool, tenantId, async client => (await client.query('SELECT id, tenant_id AS "tenantId", company_id AS "companyId", brand_id AS "brandId", name, qr_mode AS "qrMode", service_bp AS "serviceBp", taxes, tax_included AS "taxIncluded", tax_number AS "taxNumber" FROM outlets ORDER BY name')).rows);
+}
+
+// For orders made from now on. Orders already made keep the rates they were made with.
+export async function setOutletCharges(pool: Db, ctx: { user: PgUser; tenantId: string }, id: string, c: Rates & { taxNumber: string | null }) {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const r = await client.query('UPDATE outlets SET service_bp = $2, taxes = $3, tax_included = $4, tax_number = $5 WHERE id = $1 RETURNING id', [id, c.serviceBp, JSON.stringify(c.taxes), c.taxIncluded, c.taxNumber]);
+    if (!r.rows[0]) return undefined;
+    await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'outlet.charges', entity: 'outlet', entityId: id });
+    return c;
+  });
 }
 
 // The current calendar day where the tenant is.

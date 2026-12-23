@@ -2,7 +2,8 @@ import { randomInt } from 'node:crypto';
 import type pg from 'pg';
 import { withPlatform, withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
-import { publicMenu, priceLines, totalOf, type LineInput, type NewLine } from './menu-pg.ts';
+import { chargesOn, ratesFor } from './charges.ts';
+import { publicMenu, priceLines, ratesAt, totalOf, type LineInput, type NewLine } from './menu-pg.ts';
 import { createOrder, getOrder, type OrderRow } from './restaurant-pg.ts';
 
 export type QrMode = 'off' | 'menu' | 'order';
@@ -65,7 +66,7 @@ export async function renewCode(db: Db, ctx: Ctx, id: string): Promise<{ code: s
 
 export async function waiting(db: Db, tenantId: string) {
   return withTenant(db, tenantId, async client => (await client.query(
-    `SELECT q.id, q.outlet_id AS "outletId", d.label AS "tableLabel", q.guest_name AS "guestName", q.note, q.lines, q.total_minor::float8 AS "totalMinor", floor(extract(epoch FROM q.created_at) * 1000)::float8 AS "createdAt"
+    `SELECT q.id, q.outlet_id AS "outletId", d.label AS "tableLabel", q.guest_name AS "guestName", q.note, q.lines, q.total_minor::float8 AS "totalMinor", q.subtotal_minor::float8 AS "subtotalMinor", floor(extract(epoch FROM q.created_at) * 1000)::float8 AS "createdAt"
      FROM qr_orders q JOIN qr_codes c ON c.id = q.code_id LEFT JOIN dining_tables d ON d.id = c.table_id WHERE ${WAITING} ORDER BY q.created_at LIMIT 1000`)).rows);
 }
 
@@ -81,7 +82,7 @@ export async function accept(db: Db, ctx: Ctx, id: string): Promise<OrderRow | E
     // It must not end up on the bill of whoever sits there next.
     if (q.reservation_id && q.reservation_id !== q.party) return { error: 'guest_party_left' };
     const order = await createOrder(client, ctx, {
-      idempotencyKey: `qr:${id}`, outletId: q.outlet_id, type: q.table_id ? 'dine_in' : 'takeaway', items: q.items, tableLabel: q.label ?? undefined, reservationId: q.party ?? undefined,
+      idempotencyKey: `qr:${id}`, outletId: q.outlet_id, type: typeAt(!!q.table_id), items: q.items, tableLabel: q.label ?? undefined, reservationId: q.party ?? undefined,
       note: q.note ?? undefined, guestName: q.guest_name ?? undefined, totalMinor: Number(q.total_minor),
     });
     if ('error' in order) return { error: 'guest_order_changed' };
@@ -110,13 +111,15 @@ export async function placeOf(pool: pg.Pool, code: string): Promise<Place | unde
      WHERE c.code = $1 AND o.qr_mode <> 'off' AND (d.id IS NULL OR d.active) AND t.status = ANY($2) AND s.status = ANY($2)`, [code, [...F.ACTIVE_STATUSES]])).rows[0]);
 }
 
-export const menuFor = (pool: Db, p: Place) => withTenant(pool, p.tenantId, publicMenu);
+export const menuFor = (pool: Db, p: Place) => withTenant(pool, p.tenantId, async client => ({ ...await publicMenu(client), rates: await ratesHere(client, p) }));
+const typeAt = (atTable: boolean) => (atTable ? 'dine_in' : 'takeaway');
+const ratesHere = async (client: pg.PoolClient, p: Place) => ratesFor((await ratesAt(client, p.outletId))[p.outletId]!, typeAt(!!p.table));
 
-const VIEW = `SELECT q.id, CASE WHEN q.status = 'waiting' AND q.created_at <= now() - ${WAIT} THEN 'expired' ELSE q.status END AS status, q.reason, q.total_minor::float8 AS "totalMinor", q.lines, q.order_id, EXISTS (SELECT 1 FROM qr_codes c WHERE c.id = q.code_id AND c.table_id IS NOT NULL) AS "atTable", floor(extract(epoch FROM q.created_at) * 1000)::float8 AS "createdAt" FROM qr_orders q`;
+const VIEW = `SELECT q.id, CASE WHEN q.status = 'waiting' AND q.created_at <= now() - ${WAIT} THEN 'expired' ELSE q.status END AS status, q.reason, q.total_minor::float8 AS "totalMinor", q.subtotal_minor::float8 AS "subtotalMinor", q.lines, q.order_id, EXISTS (SELECT 1 FROM qr_codes c WHERE c.id = q.code_id AND c.table_id IS NOT NULL) AS "atTable", floor(extract(epoch FROM q.created_at) * 1000)::float8 AS "createdAt" FROM qr_orders q`;
 async function guestView(client: pg.PoolClient, tenantId: string, row: any) {
   if (!row) return undefined;
   const { order_id, ...q } = row, o = order_id && await getOrder(client, tenantId, order_id);
-  return { ...q, order: o ? { number: o.number, status: o.status, totalMinor: o.totalMinor, paid: o.paidMinor >= o.totalMinor } : null };
+  return { ...q, order: o ? { number: o.number, status: o.status, totalMinor: o.totalMinor, serviceMinor: o.serviceMinor, serviceBp: o.serviceBp, taxes: o.taxes, taxIncluded: o.taxIncluded, subtotalMinor: o.subtotalMinor, discountMinor: o.discountMinor, discountReason: null, paid: o.paidMinor >= o.totalMinor } : null };
 }
 // By the request's own random id, which only the phone that sent it knows, so a guest can still follow
 // an order after the code has been replaced. With `cancel` it is taken back, unless staff were first.
@@ -140,11 +143,12 @@ export async function ask(pool: Db, p: Place, input: { idempotencyKey: string; i
     if (n >= (p.table ? 5 : 40)) return { error: 'too_many_waiting' };
     const lines = await priceLines(client, input.items);
     if ('error' in lines) return { error: 'menu_changed' };
-    if (totalOf(lines) !== input.totalMinor) return { error: 'menu_changed' };
+    const subtotalMinor = totalOf(lines);
+    if (chargesOn(subtotalMinor, await ratesHere(client, p)).totalMinor !== input.totalMinor) return { error: 'menu_changed' };
     if (tooMany()) return { error: 'too_many_attempts' };
     const r = await client.query(
-      `INSERT INTO qr_orders (tenant_id, code_id, outlet_id, idempotency_key, guest_name, note, items, lines, total_minor, reservation_id) SELECT $1,c.id,$3,$4,$5,$6,$7,$8,$9,${PARTY} FROM qr_codes c WHERE c.id = $2 RETURNING id`,
-      [p.tenantId, p.codeId, p.outletId, input.idempotencyKey, input.guestName ?? null, input.note ?? null, JSON.stringify(input.items), JSON.stringify(lines.map(shown)), input.totalMinor]);
+      `INSERT INTO qr_orders (tenant_id, code_id, outlet_id, idempotency_key, guest_name, note, items, lines, total_minor, subtotal_minor, reservation_id) SELECT $1,c.id,$3,$4,$5,$6,$7,$8,$9,$10,${PARTY} FROM qr_codes c WHERE c.id = $2 RETURNING id`,
+      [p.tenantId, p.codeId, p.outletId, input.idempotencyKey, input.guestName ?? null, input.note ?? null, JSON.stringify(input.items), JSON.stringify(lines.map(shown)), input.totalMinor, subtotalMinor]);
     return { order: await guestView(client, p.tenantId, (await client.query(`${VIEW} WHERE q.id = $1`, [r.rows[0].id])).rows[0]), created: true };
   });
 }

@@ -13,13 +13,13 @@ import { diningRoutes } from './dining.ts';
 import { hotelRoutes } from './hotel.ts';
 import { latestRuns, runMonitor } from './monitor.ts';
 import * as F from './foundation.ts';
-import { isCountry, isCurrency } from './validate.ts';
+import { isCountry, isCurrency, readCharges } from './validate.ts';
 
 const TENANT_STATUSES = new Set(['trial', 'active', 'payment_pending', 'past_due', 'grace', 'suspended', 'cancelled', 'expired']);
 
 export const OWNER_PERMISSIONS = [
   'org.company.view', 'org.company.create', 'org.brand.view', 'org.brand.create',
-  'org.outlet.view', 'org.outlet.create', 'iam.role.view', 'iam.role.create',
+  'org.outlet.view', 'org.outlet.create', 'org.outlet.update', 'iam.role.view', 'iam.role.create',
   'iam.user.view', 'iam.user.create', 'iam.user.deactivate', 'iam.audit.view',
   'menu.item.view', 'menu.item.create', 'menu.item.update', 'menu.item.price',
   'pos.order.view', 'pos.order.create', 'pos.order.status', 'pos.order.discount',
@@ -307,6 +307,16 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
         if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
         const outlet = await F.getOutlet(pool, ctx.tenantId, o[1]);
         return outlet ? send(res, 200, outlet) : send(res, 404, { error: 'not_found' });
+      }
+
+      const bill = match(/^\/outlets\/([\w-]+)\/charges$/);
+      if (bill && req.method === 'POST') {
+        const ctx = await authorize(req, 'organisation', 'org.outlet.update');
+        if ('error' in ctx) return send(res, ctx.status, { error: ctx.error });
+        const input = readCharges(await readJson(req), str);
+        if (!input) return send(res, 400, { error: 'invalid_input' });
+        const saved = await F.setOutletCharges(pool, ctx, bill[1], input);
+        return saved ? send(res, 200, saved) : send(res, 404, { error: 'not_found' });
       }
 
       // ---------- Users & roles ----------

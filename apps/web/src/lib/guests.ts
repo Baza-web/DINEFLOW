@@ -4,7 +4,7 @@ import type { AskedLine } from '../ui/dish';
 import { api, can } from './api';
 import { chosenOutlet, useOutlets } from './hooks';
 
-export interface GuestOrder { id: string; outletId: string; tableLabel: string | null; guestName: string | null; note: string | null; lines: AskedLine[]; totalMinor: number; createdAt: number }
+export interface GuestOrder { id: string; outletId: string; tableLabel: string | null; guestName: string | null; note: string | null; lines: AskedLine[]; subtotalMinor: number; totalMinor: number; createdAt: number }
 let list: GuestOrder[] = [];
 let run = 0;
 const listeners = new Set<() => void>();

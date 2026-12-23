@@ -1,4 +1,6 @@
-export interface Outlet { id: string; name: string; brandId: string | null; companyId: string | null; qrMode: 'off' | 'menu' | 'order' }
+import type { Charges, Tax } from './charges';
+
+export interface Outlet { id: string; name: string; brandId: string | null; companyId: string | null; qrMode: 'off' | 'menu' | 'order'; serviceBp: number; taxes: Tax[]; taxIncluded: boolean; taxNumber: string | null }
 export interface MenuItem { id: string; name: string; category: string; station: string; available: boolean; priceMinor: number; parts: ComboPart[] }
 export interface ComboPart { id: string; name: string; items: { itemId: string; extraMinor: number }[] }
 export interface Choice { id: string; name: string; priceMinor: number; available: boolean; uses?: { ingredientId: string; qty: number }[] }
@@ -9,8 +11,10 @@ export type OrderStatus = 'new' | 'preparing' | 'ready' | 'completed' | 'cancell
 export interface Order {
   id: string; number: number; outletId: string; type: string; status: OrderStatus; tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null; guestName: string | null;
   lines: OrderLine[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; totalMinor: number;
+  serviceBp: number; serviceMinor: number; taxes: Charges['taxes']; taxIncluded: boolean;
   history: { status: string; by: string; at: number }[]; payments: OrderPayment[]; paidMinor: number; pendingMinor: number;
 }
+export interface TaxReport { from: string; to: string; outlets: { outletId: string; name: string; taxNumber: string | null; receivedMinor: number; salesMinor: number; serviceMinor: number; taxMinor: number; taxes: { name: string; bp: number; minor: number }[] }[] }
 export interface Ticket {
   id: string; orderId: string; outletId: string; station: string; status: 'new' | 'preparing'; orderNumber: number; orderType: string;
   tableLabel: string | null; guestName: string | null; note: string | null; createdAt: number; lines: OrderLine[];

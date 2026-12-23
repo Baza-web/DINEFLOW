@@ -21,6 +21,7 @@ Statuses: Not Started · Partially Implemented · Tested · Requires Configurati
 | Finance | Double-entry ledger with automatic posting, profit and loss, balance sheet, journal, expenses, reversals | Tested |
 | Franchise | Flat and banded royalties with a minimum, booked by both sides | Tested |
 | Hotel | Room types, seasonal and weekend prices, bookings, check-in and out, moves and longer stays, guest bills, orders signed to the room, housekeeping with supplies, occupancy | Tested |
+| Service charge and tax | Owner's own rates per outlet, on orders, receipts, guests' phones and offline sales; in the books and a report | Tested (rates need confirming by a professional, G5) |
 | Ordering from the guest's phone | QR codes per table and counter, menu only or ordering, staff accept or decline, live progress for the guest, printable sheet | Tested |
 | Reservations | Tables by area, best-fitting free table, seat, move, no-show, returning guests | Tested |
 | Monitor | Hourly check of every tenant's books, stock, cash and bookings | Tested |
@@ -36,7 +37,7 @@ Statuses: Not Started · Partially Implemented · Tested · Requires Configurati
 |---|---|
 | Card gateways, subscription billing | Provider accounts (G3) |
 | WhatsApp, SMS, email, delivery platforms, AI features | Credentials (G4) |
-| Tax and VAT, payroll | Rules confirmed by a professional in each country (G5) |
+| Tax rules of each country built in, tax returns, payroll | Rules confirmed by a professional in each country (G5) |
 | Online room booking, booking sites (OTA), door locks | Provider accounts (G4) |
 | Employees and HR, shifts and rotas, loyalty, ordering for delivery from a website | – |
 | Batches and expiry dates, production and central kitchen | – |

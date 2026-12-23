@@ -3,6 +3,7 @@ import { Building2, Handshake, History, Plus } from 'lucide-react';
 import { api, can, getSession, post } from '../lib/api';
 import { addDays, dateTime, day, errorText, money, percent, plural, today, words } from '../lib/format';
 import { loadOutlets, useLoad } from '../lib/hooks';
+import { ChargesDialog, chargesText } from './Charges';
 import type { Agreement, AuditRow, Outlet, RoyaltyStatement } from '../lib/types';
 import { Badge, check, Empty, Field, FormDialog, Loading, Page, Stat, Table, Tabs, toast } from '../ui/ui';
 
@@ -18,7 +19,9 @@ export function Organisation() {
     return { companies, brands, outlets };
   }, []);
   const [adding, setAdding] = useState<Kind | null>(null);
+  const [charging, setCharging] = useState<Outlet | null>(null);
   const s = getSession()!;
+  const refresh = async () => { await Promise.all([reload(), loadOutlets().catch(() => {})]); };
   return (
     <Page title="Organisation" sub={`${s.tenantName} · ${words(s.plan ?? '')} plan · ${s.currency} · ${s.timezone}`} actions={<>
       {can('org.company.create') && <button className="ghost" onClick={() => setAdding('company')}>Add company</button>}
@@ -30,6 +33,8 @@ export function Organisation() {
           <Table caption="Outlets" rows={data.outlets} rowKey={o => o.id} cols={[
             { head: 'Outlet', cell: o => o.name }, { head: 'Brand', cell: o => data.brands.find(b => b.id === o.brandId)?.name ?? '–' },
             { head: 'Company', cell: o => data.companies.find(c => c.id === o.companyId)?.name ?? '–' },
+            { head: 'Added to bills', cell: o => chargesText(o) || 'Nothing' },
+            { head: '', cell: o => can('org.outlet.update') && <button className="ghost small" aria-label={`Service charge and tax, ${o.name}`} onClick={() => setCharging(o)}>Service charge and tax</button> },
           ]} />
         )}
         {data.companies.length > 0 && <><h2 className="gap">Companies and brands</h2>
@@ -38,7 +43,8 @@ export function Organisation() {
             { head: 'Outlets', num: true, cell: c => data.outlets.filter(o => o.companyId === c.id).length },
           ]} /></>}
       </>}
-      {adding && data && <AddPart kind={adding} parents={adding === 'brand' ? data.companies : adding === 'outlet' ? data.brands : []} onClose={() => setAdding(null)} onDone={async () => { await Promise.all([reload(), loadOutlets().catch(() => {})]); }} />}
+      {adding && data && <AddPart kind={adding} parents={adding === 'brand' ? data.companies : adding === 'outlet' ? data.brands : []} onClose={() => setAdding(null)} onDone={refresh} />}
+      {charging && <ChargesDialog outlet={charging} onClose={() => setCharging(null)} onDone={refresh} />}
     </Page>
   );
 }
@@ -126,7 +132,7 @@ const ACTIONS: Record<string, string> = {
   'stock.receipt': 'Received stock', 'stock.adjustment': 'Adjusted stock', 'stock.count': 'Counted stock', 'stock.transfer': 'Transferred stock', 'supplier.create': 'Added a supplier', 'po.create': 'Raised a purchase order', 'po.approve': 'Approved a purchase order', 'po.receive': 'Received a delivery', 'po.cancel': 'Cancelled a purchase order',
   'invoice.create': 'Entered a supplier invoice', 'invoice.pay': 'Paid a supplier invoice', 'journal.post': 'Posted a journal entry', 'journal.reverse': 'Reversed a journal entry', 'account.create': 'Added an account',
   'user.create': 'Added a person', 'user.deactivate': "Turned off someone's access", 'user.reactivate': "Turned on someone's access", 'user.password_reset': "Reset someone's password", 'user.password_change': 'Changed their password', 'role.create': 'Created a role',
-  'company.create': 'Added a company', 'brand.create': 'Added a brand', 'outlet.create': 'Added an outlet', 'royalty.compute': 'Worked out a royalty', 'tenant.create': 'Set up this account', 'tenant.status': 'Changed the account status', 'tenant.subscription': 'Changed the plan', 'franchise.agreement.create': 'Created a franchise agreement',
+  'company.create': 'Added a company', 'brand.create': 'Added a brand', 'outlet.create': 'Added an outlet', 'outlet.charges': 'Changed service charge or tax', 'order.no_service': 'Took the service charge off an order', 'royalty.compute': 'Worked out a royalty', 'tenant.create': 'Set up this account', 'tenant.status': 'Changed the account status', 'tenant.subscription': 'Changed the plan', 'franchise.agreement.create': 'Created a franchise agreement',
 };
 export function Activity() {
   const { data, error, reload } = useLoad(() => api<AuditRow[]>('GET', '/audit'), []);

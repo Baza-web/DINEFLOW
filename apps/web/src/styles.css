@@ -367,6 +367,8 @@ table { width: 100%; border-collapse: collapse; }
 .room-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .room-chips .closed { color: var(--muted); text-decoration: line-through; background: var(--surface-2); }
 .totals dt .link { font-size: 13px; }
+.totals .wide { grid-column: 1 / -1; font-size: 14px; }
+.tax-row .pair { align-items: end; grid-template-columns: 1fr 110px 44px; }
 .checked { display: grid; gap: 10px; }
 .checked li { display: flex; gap: 10px; }
 .checked svg { width: 18px; height: 18px; margin-top: 2px; color: var(--ok); }

@@ -2,17 +2,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Check, ShoppingBasket, UtensilsCrossed } from 'lucide-react';
 import { api, ApiError, post, useCutOff } from '../lib/api';
+import { chargesOn, type Rates } from '../lib/charges';
 import { errorText, money, plural, setCurrency } from '../lib/format';
 import { useLoad } from '../lib/hooks';
 import { MenuCard, putLine, type CartLine } from '../lib/menu';
 import type { MenuItem, OptionGroup } from '../lib/types';
+import { Totals, type Bill } from '../ui/bill';
 import { Asks, DishDialog, Stepper, type AskedLine } from '../ui/dish';
 import { Empty, Field, Loading, Notice, SearchBox, toast, useAct } from '../ui/ui';
 
-interface Place { business: string; outlet: string; table: string | null; currency: string; mode: 'menu' | 'order'; items: MenuItem[]; groups: OptionGroup[] }
+interface Place { business: string; outlet: string; table: string | null; currency: string; mode: 'menu' | 'order'; items: MenuItem[]; groups: OptionGroup[]; rates: Rates }
 interface Asked {
-  id: string; status: 'waiting' | 'accepted' | 'declined' | 'cancelled' | 'expired'; reason: string | null; atTable: boolean; totalMinor: number; lines: AskedLine[]; createdAt: number;
-  order: { number: number; status: 'new' | 'preparing' | 'ready' | 'completed' | 'cancelled'; totalMinor: number; paid: boolean } | null;
+  id: string; status: 'waiting' | 'accepted' | 'declined' | 'cancelled' | 'expired'; reason: string | null; atTable: boolean; subtotalMinor: number; totalMinor: number; lines: AskedLine[]; createdAt: number;
+  order: { number: number; status: 'new' | 'preparing' | 'ready' | 'completed' | 'cancelled'; paid: boolean } & Bill | null;
 }
 type Draft = Omit<CartLine, 'id'>;
 
@@ -105,7 +107,8 @@ function Menu({ code, place, reload, visit, onChange }: { code: string; place: P
   }, [sending]);
 
   const onSale = card.items.filter(i => card.canSell(i.id));
-  const pieces = cart.reduce((s, l) => s + l.qty, 0), total = cart.reduce((s, l) => s + l.qty * card.each(l), 0);
+  const pieces = cart.reduce((s, l) => s + l.qty, 0), subtotal = cart.reduce((s, l) => s + l.qty * card.each(l), 0);
+  const bill: Bill = { subtotalMinor: subtotal, discountMinor: 0, discountReason: null, serviceBp: place.rates.serviceBp, taxIncluded: place.rates.taxIncluded, ...chargesOn(subtotal, place.rates) }, total = bill.totalMinor;
   const q = search.trim().toLowerCase();
   const categories = [...new Set(onSale.map(i => i.category))];
   const shown = onSale.filter(i => (q ? `${i.name} ${i.category}`.toLowerCase().includes(q) : !category || i.category === category));
@@ -131,7 +134,7 @@ function Menu({ code, place, reload, visit, onChange }: { code: string; place: P
         <Yours visit={visit} onChange={onChange} />
         <button className={ordering ? 'big' : 'ghost big'} onClick={() => setView('menu')}>{ordering ? 'Order something else' : 'See the menu'}</button>
       </> : view === 'cart' ? (
-        <Cart {...{ place, card, visit, total, problem, setCart, onChange }} onEdit={l => setAsking({ line: l, id: l.id })} onBack={() => setView('menu')} onSend={send} />
+        <Cart {...{ place, card, visit, bill, problem, setCart, onChange }} onEdit={l => setAsking({ line: l, id: l.id })} onBack={() => setView('menu')} onSend={send} />
       ) : <>
         {!ordering && <p className="muted lead">Ask our staff when you are ready to order.</p>}
         {onSale.length === 0 ? <Empty icon={UtensilsCrossed} title="Nothing on sale right now">Ask the staff what they can make for you.</Empty> : (
@@ -158,8 +161,8 @@ function Menu({ code, place, reload, visit, onChange }: { code: string; place: P
   );
 }
 
-function Cart({ place, card, visit, total, problem, setCart, onChange, onEdit, onBack, onSend }: {
-  place: Place; card: MenuCard; visit: Visit; total: number; problem: string; setCart: (cart: CartLine[]) => void;
+function Cart({ place, card, visit, bill, problem, setCart, onChange, onEdit, onBack, onSend }: {
+  place: Place; card: MenuCard; visit: Visit; bill: Bill; problem: string; setCart: (cart: CartLine[]) => void;
   onChange: (v: Partial<Visit>) => void; onEdit: (l: CartLine) => void; onBack: () => void; onSend: () => void;
 }) {
   const { cart, sending } = visit, busy = !!sending, cutOff = useCutOff();
@@ -189,7 +192,7 @@ function Cart({ place, card, visit, total, problem, setCart, onChange, onEdit, o
       </ul>
       {!place.table && <Field label="Your name" hint="We call it when your order is ready."><input value={visit.name} maxLength={40} disabled={busy} autoComplete="given-name" onChange={e => onChange({ name: e.target.value })} /></Field>}
       <Field label="Note (optional)"><input value={visit.note} maxLength={200} disabled={busy} onChange={e => onChange({ note: e.target.value })} placeholder="e.g. serve together" /></Field>
-      <dl className="totals"><dt className="big">Total</dt><dd className="big">{money(total)}</dd></dl>
+      <Totals bill={bill} />
       {said}
       {busy && cutOff && <Notice tone="info">No connection. We keep trying to send your order, and it will only be sent once.</Notice>}
       <button className="big" disabled={busy}>{busy ? 'Sending…' : 'Send order'}</button>
@@ -224,7 +227,7 @@ function Progress({ id, onGone }: { id: string; onGone: () => void }) {
       <div role="status"><h2>{title}{o.order && ` · #${o.order.number}`}</h2><p className={bad ? 'bad' : 'muted'}>{text}</p></div>
       {!bad && <ol className="steps">{['Accepted', 'Being prepared', 'Ready', 'Done'].map((t, i) => <li key={t} className={i <= step ? 'done' : ''} aria-current={i === step ? 'step' : undefined}><i>{i <= step && <Check aria-hidden />}</i>{t}</li>)}</ol>}
       <Asks lines={o.lines} />
-      <dl className="totals"><dt className="big">Total</dt><dd className="big">{money(o.order?.totalMinor ?? o.totalMinor)}</dd></dl>
+      {o.order ? <Totals bill={o.order} /> : <dl className="totals">{o.totalMinor !== o.subtotalMinor && <><dt>Service charge and tax</dt><dd>{money(o.totalMinor - o.subtotalMinor)}</dd></>}<dt className="big">Total</dt><dd className="big">{money(o.totalMinor)}</dd></dl>}
       {!bad && o.order && <p className="muted">{o.order.paid ? 'Paid. Thank you!' : atTable ? 'Not paid yet. Pay our staff when you are ready.' : 'Not paid yet. Pay at the counter.'}</p>}
       {o.status === 'waiting' && <button className="ghost" disabled={busy} onClick={() => act(async () => { try { await post(`/guest/orders/${id}/cancel`); } finally { await reload(); } })}>Take it back</button>}
       {over && <button className="link" onClick={onGone}>Remove from this list</button>}

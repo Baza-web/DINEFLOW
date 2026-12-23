@@ -82,7 +82,7 @@ const Restaurants = () => (
       ['What if the internet goes down?', 'Keep selling. Orders and payments are saved on the device and sent when the connection is back. The other screens need the internet.'],
       ['Can guests pay on their phone?', 'Not yet. They order on their phone and pay your staff.'],
       ['Does it take card payments?', 'It records them. Charge the card on your own terminal, then mark the payment as received.'],
-      ['Does it work out tax?', 'Not yet. Prices are entered as the customer pays them.'],
+      ['Does it work out tax?', 'Yes, on restaurant bills. You enter your own service charge and tax rates, and it adds them to the bill, prints them on the receipt and totals what you collected. It does not file tax returns.'],
       ['Who can see what?', 'You decide. Each person has their own sign-in, and a role that shows only the screens they need.'],
     ]} />
   </Shell>

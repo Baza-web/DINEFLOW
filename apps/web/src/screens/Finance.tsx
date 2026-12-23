@@ -4,6 +4,7 @@ import { api, can, post } from '../lib/api';
 import { addDays, dateTime, day, money, parseMoney, percent, today, words } from '../lib/format';
 import { useLoad, useOnceKey, useOutlets } from '../lib/hooks';
 import type { Account, BalanceSheet, JournalEntry, ProfitAndLoss, StatementRow } from '../lib/types';
+import { Period } from '../ui/period';
 import { Badge, check, Empty, Field, FormDialog, Loading, Notice, Page, Segmented, Stat, Table, Tabs, toast } from '../ui/ui';
 
 export function Finance({ parts }: { parts: string[] }) {
@@ -34,23 +35,12 @@ const Lines = ({ rows }: { rows: StatementRow[] }) => <>{rows.map(r => <tr key={
 const Sum = ({ label, value, strong }: { label: string; value: number; strong?: boolean }) => <tr className={strong ? 'sum strong' : 'sum'}><th scope="row">{label}</th><td className="num">{money(value)}</td></tr>;
 const Head = ({ children }: { children: string }) => <tr className="section"><th colSpan={2} scope="colgroup">{children}</th></tr>;
 
-function Profit() {
-  const now = today();
-  const month = now.slice(0, 8) + '01';
-  const lastEnd = addDays(month, -1);
-  const presets: Record<string, [string, string]> = { month: [month, now], last: [lastEnd.slice(0, 8) + '01', lastEnd], year: [now.slice(0, 5) + '01-01', now] };
-  const [range, setRange] = useState<[string, string]>(presets.month!);
-  const [from, to] = range;
-  const valid = !!from && !!to && from <= to;
-  const { data: p, error, reload } = useLoad(() => (valid ? api<ProfitAndLoss>('GET', `/reports/profit-and-loss?from=${from}&to=${to}`) : Promise.resolve(undefined)), [from, to]);
-  const chosen = Object.keys(presets).find(k => presets[k]!.join() === range.join()) ?? '';
+const Profit = () => <Period>{(from, to) => <ProfitFor from={from} to={to} />}</Period>;
+function ProfitFor({ from, to }: { from: string; to: string }) {
+  const { data: p, error, reload } = useLoad(() => api<ProfitAndLoss>('GET', `/reports/profit-and-loss?from=${from}&to=${to}`), [from, to]);
   const share = (v: number) => (p && p.revenueMinor > 0 ? `${percent(Math.round((v * 1000) / p.revenueMinor) * 10)} of sales` : undefined);
   return <>
-    <div className="toolbar">
-      <Segmented label="Period" value={chosen} options={[['month', 'This month'], ['last', 'Last month'], ['year', 'This year']]} onChange={k => setRange(presets[k]!)} />
-      <input type="date" aria-label="From" value={from} max={to} onChange={e => setRange([e.target.value, to])} /><span>to</span><input type="date" aria-label="To" value={to} min={from} onChange={e => setRange([from, e.target.value])} />
-    </div>
-    {!valid ? <Notice>Choose a start date that is on or before the end date.</Notice> : !p ? <Loading error={error} retry={reload} /> : <>
+    {!p ? <Loading error={error} retry={reload} /> : <>
       <div className="stats"><Stat label="Sales, less refunds" value={money(p.revenueMinor)} /><Stat label="Gross profit" value={money(p.grossProfitMinor)} note={share(p.grossProfitMinor)} /><Stat label="Net profit" value={money(p.netProfitMinor)} note={share(p.netProfitMinor)} /></div>
       <div className="table-wrap statement"><table><caption>Profit and loss, {day(p.from)} to {day(p.to)}</caption><tbody>
         <Head>Sales</Head><Lines rows={p.revenue} /><Sum label="Sales, less refunds" value={p.revenueMinor} />
@@ -131,7 +121,7 @@ function Expense({ onClose, onDone }: { onClose: () => void; onDone: () => void 
       once.done(); onDone(); toast('Expense recorded');
     }}>
       {!accounts ? <Loading error={error} retry={reload} /> : <>
-        <Field label="What was it for"><select data-autofocus value={account} onChange={e => setAccount(e.target.value)}><option value="">Choose…</option>{accounts.filter(a => a.type === 'expense' && a.code >= '6000').map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></Field>
+        <Field label="What was it for"><select data-autofocus value={account} onChange={e => setAccount(e.target.value)}><option value="">Choose…</option>{accounts.filter(a => (a.type === 'expense' && a.code >= '6000') || a.code === '2400').map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></Field>
         <div className="pair"><Field label="Amount"><input inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
           <Field label="Paid from"><select value={from} onChange={e => setFrom(e.target.value)}><option value="1020">Bank</option><option value="1000">Cash</option></select></Field></div>
         <Field label="Date" hint="The day the cost belongs to"><input type="date" value={date} max={today()} onChange={e => setDate(e.target.value)} /></Field>

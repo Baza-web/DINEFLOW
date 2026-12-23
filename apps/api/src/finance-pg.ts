@@ -39,8 +39,10 @@ const DEFAULT_COA: [string, string, AccountType][] = [
   ['2100', 'Goods received not invoiced', 'liability'],
   ['2200', 'Royalties payable', 'liability'],
   ['2300', 'Guest deposits', 'liability'],
+  ['2400', 'Tax to pay over', 'liability'],
   ['3000', "Owner's equity", 'equity'],
   ['4000', 'Food & beverage sales', 'revenue'],
+  ['4050', 'Service charge', 'revenue'],
   ['4100', 'Refunds & allowances', 'revenue'], // contra-revenue: normally carries a debit balance
   ['4200', 'Royalty income', 'revenue'],
   ['4300', 'Room sales', 'revenue'],

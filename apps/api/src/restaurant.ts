@@ -50,8 +50,10 @@ const CASH_ACCOUNTS: Record<string, string | null> = { bank: '1020', expense: '6
 const heldIn = (method: string, bookingId?: string | null) => (bookingId ? '1150' : method === 'cash' ? '1000' : '1010');
 const tooOld = (at: Date) => Date.now() - at.getTime() > SALE_DAYS * 864e5;
 
-const postSale = (pool: Db, p: RPG.PaymentRow, by: string, bookingId?: string, day?: string) =>
-  autoPost(pool, p.tenantId, `Sale payment (${p.method})`, 'payment', `payment:${p.id}`, by, [[heldIn(p.method, bookingId), 'dr', p.amountMinor], ['4000', 'cr', p.amountMinor]], day);
+const parts = (side: 'dr' | 'cr', sales: string, amountMinor: number, s: RPG.Share): [string, 'dr' | 'cr', number][] =>
+  [[sales, side, amountMinor - s.taxMinor - s.serviceMinor], ['4050', side, s.serviceMinor], ['2400', side, s.taxMinor]];
+const postSale = (pool: Db, p: RPG.PaymentRow, share: RPG.Share, by: string, bookingId?: string, day?: string) =>
+  autoPost(pool, p.tenantId, `Sale payment (${p.method})`, 'payment', `payment:${p.id}`, by, [[heldIn(p.method, bookingId), 'dr', p.amountMinor], ...parts('cr', '4000', p.amountMinor, share)], day);
 
 export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {
   const { pool, authorize, send, readJson, str } = d;
@@ -178,7 +180,7 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     return true;
   }
 
-  const ord = pathname.match(/^\/orders\/([\w-]+)(?:\/(status|payments|discount|refunds))?$/);
+  const ord = pathname.match(/^\/orders\/([\w-]+)(?:\/(status|payments|discount|service|refunds))?$/);
   if (ord) {
     const [, id, sub] = ord;
     if (!sub && req.method === 'GET') {
@@ -226,8 +228,26 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
         if (!o) return fail(404, 'not_found');
         if (o.status === 'completed' || o.status === 'cancelled') return fail(409, 'order_closed');
         if (amountMinor > o.subtotalMinor) return fail(409, 'discount_exceeds_total');
-        if (o.subtotalMinor - amountMinor < o.paidMinor + o.pendingMinor) return fail(409, 'already_paid_more_than_that');
-        await RPG.setOrderDiscount(tx, c, o.id, amountMinor, amountMinor > 0 ? reason! : null);
+        const now = RPG.discounted(o, amountMinor);
+        if (now.totalMinor < o.paidMinor + o.pendingMinor) return fail(409, 'already_paid_more_than_that');
+        await RPG.reprice(tx, c, o.id, now, amountMinor > 0 ? reason! : null, 'order.discount');
+        return (await RPG.getOrder(tx, c.tenantId, o.id))!;
+      });
+      return reply(res, 200, r);
+    }
+
+    // A guest may refuse the service charge.
+    if (sub === 'service' && req.method === 'POST') {
+      const c = await authorize(req, MODULE, 'pos.order.discount');
+      if ('error' in c) return deny(c);
+      const r = await withTenant(pool, c.tenantId, async (tx): Promise<RPG.OrderRow | Failure> => {
+        const o = await RPG.lockOrder(tx, c.tenantId, id);
+        if (!o) return fail(404, 'not_found');
+        if (o.serviceBp === 0) return o;
+        if (o.status === 'completed' || o.status === 'cancelled') return fail(409, 'order_closed');
+        const now = RPG.withoutService(o);
+        if (now.totalMinor < o.paidMinor + o.pendingMinor) return fail(409, 'already_paid_more_than_that');
+        await RPG.reprice(tx, c, o.id, now, o.discountReason, 'order.no_service');
         return (await RPG.getOrder(tx, c.tenantId, o.id))!;
       });
       return reply(res, 200, r);
@@ -258,8 +278,9 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
         // Only an order from a till without internet can bring money from an earlier time.
         const at = o.tillRef && isMinor(b.takenAt) ? new Date(Math.max(o.createdAt, Math.min(b.takenAt, Date.now()))) : undefined;
         const takenAt = at && !tooOld(at) ? at : undefined;
-        const { late, ...payment } = await RPG.createPayment(tx, c, { orderId: o.id, outletId: o.outletId, method, amountMinor, idempotencyKey: key, bookingId, status: method === 'cash' || bookingId ? 'captured' : 'pending', takenAt });
-        if (payment.status === 'captured') await postSale(tx, payment, c.user.id, bookingId, late?.day);
+        const held = method === 'cash' || bookingId, share = held ? RPG.shareOf(o, amountMinor) : { taxMinor: 0, serviceMinor: 0 };
+        const { late, ...payment } = await RPG.createPayment(tx, c, { orderId: o.id, outletId: o.outletId, method, amountMinor, idempotencyKey: key, bookingId, status: held ? 'captured' : 'pending', takenAt, share });
+        if (payment.status === 'captured') await postSale(tx, payment, share, c.user.id, bookingId, late?.day);
         // This same cash is in the books already: closing the drawer posted it as more than expected, or
         // it was part of what the books began with.
         if (late?.countedAs) await autoPost(tx, c.tenantId, 'Late cash sale, already counted in the drawer', 'cash_shift', `late:${payment.id}`, c.user.id, [[late.countedAs, 'dr', amountMinor], ['1000', 'cr', amountMinor]], late.day);
@@ -276,8 +297,10 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
       const key = str(b.idempotencyKey), reason = str(b.reason), paymentId = str(b.paymentId);
       const { amountMinor } = b;
       if (!key || !reason || !paymentId || !isPosInt(amountMinor)) { send(res, 400, { error: 'invalid_input' }); return true; }
+      // Takes the refund off the bill as well, so that the customer does not owe it again.
+      if (b.offBill === true) { const may = await authorize(req, MODULE, 'pos.order.discount'); if ('error' in may) return deny(may); }
       const r = await withTenant(pool, c.tenantId, async (tx): Promise<RPG.OrderRow | Failure> => {
-        const o = await RPG.lockOrder(tx, c.tenantId, id);
+        let o = await RPG.lockOrder(tx, c.tenantId, id);
         const payment = o?.payments.find(p => p.id === paymentId);
         if (!o || !payment) return fail(404, 'not_found');
         const usedFor = await RPG.refundPaymentId(tx, c.tenantId, key);
@@ -288,8 +311,14 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
           const taken = await addToRoomBill(tx, c, payment.bookingId, { id: o.id, number: o.number }, -amountMinor);
           if (taken) return fail(409, taken.error);
         }
-        const refundId = await RPG.createRefund(tx, c, { orderId: o.id, outletId: o.outletId, paymentId, amountMinor, reason, idempotencyKey: key });
-        await autoPost(tx, c.tenantId, `Refund on order #${o.number}: ${reason}`, 'refund', `refund:${refundId}`, c.user.id, [['4100', 'dr', amountMinor], [heldIn(payment.method, payment.bookingId), 'cr', amountMinor]]);
+        if (b.offBill === true) {
+          if (o.status === 'completed' || o.status === 'cancelled') return fail(409, 'order_closed');
+          await RPG.reprice(tx, c, o.id, RPG.broughtTo(o, o.totalMinor - amountMinor), reason, 'order.discount');
+          o = (await RPG.getOrder(tx, c.tenantId, o.id))!;
+        }
+        const share = RPG.shareOf(o, -amountMinor);
+        const refundId = await RPG.createRefund(tx, c, { orderId: o.id, outletId: o.outletId, paymentId, amountMinor, reason, idempotencyKey: key, share });
+        await autoPost(tx, c.tenantId, `Refund on order #${o.number}: ${reason}`, 'refund', `refund:${refundId}`, c.user.id, [...parts('dr', '4100', amountMinor, share), [heldIn(payment.method, payment.bookingId), 'cr', amountMinor]]);
         return (await RPG.getOrder(tx, c.tenantId, o.id))!;
       });
       return reply(res, 201, r);
@@ -312,10 +341,11 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
         return p.status === 'captured' ? fail(409, 'payment_already_captured') : p;
       }
       if (o.status === 'cancelled') return fail(409, 'payment_voided');
-      const captured = await RPG.capturePayment(tx, c, before.id); // stand-in for a verified gateway callback (Gap G3)
+      const share = RPG.shareOf(o, before.amountMinor);
+      const captured = await RPG.capturePayment(tx, c, before.id, share); // stand-in for a verified gateway callback (Gap G3)
       const payment = (await RPG.getPayment(tx, c.tenantId, before.id))!;
       if (payment.status === 'voided') return fail(409, 'payment_voided');
-      if (captured) await postSale(tx, payment, c.user.id);
+      if (captured) await postSale(tx, payment, share, c.user.id);
       return payment;
     });
     return reply(res, 200, r);

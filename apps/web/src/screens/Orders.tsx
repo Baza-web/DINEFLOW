@@ -7,6 +7,7 @@ import { go, goBackTo, onceKey, useLoad, useOnceKey, useOutlets } from '../lib/h
 import { nest } from '../lib/menu';
 import type { TakenPayment } from '../lib/offline';
 import type { Order, OrderPayment, OrderStatus } from '../lib/types';
+import { PrintedTotals, Totals } from '../ui/bill';
 import { Sold } from '../ui/dish';
 import { GuestOrders } from '../ui/guests';
 import { Badge, check, Dialog, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, Table, Tabs, toast, useAct } from '../ui/ui';
@@ -61,7 +62,7 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
   const { data: o, error, reload } = useLoad(() => api<Order>('GET', `/orders/${id}`), [id], 8000);
   const { nameOf } = useOutlets();
   const { busy, act } = useAct();
-  const [sub, setSub] = useState<'pay' | 'discount' | 'cancel' | null>(null);
+  const [sub, setSub] = useState<'pay' | 'discount' | 'service' | 'cancel' | null>(null);
   const [refunding, setRefunding] = useState<OrderPayment | null>(null);
   const refresh = async () => { await reload(); onChange(); };
   const move = (status: OrderStatus, done: string) => act(async () => { try { await post(`/orders/${id}/status`, { status }); } finally { await refresh(); } }, done);
@@ -77,11 +78,9 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
         {o.tillRef && <p className="muted">Taken without internet as {o.tillRef}.</p>}
         {o.note && <Notice tone="info">{o.note}</Notice>}
         <ul className="lines plain">{nest(o.lines).map(l => <li key={l.id}><div><span>{l.qty} × {l.name}</span><Sold line={l} /></div><strong>{money(l.totalMinor)}</strong></li>)}</ul>
-        <dl className="totals">
-          {o.discountMinor > 0 && <><dt>Subtotal</dt><dd>{money(o.subtotalMinor)}</dd><dt>Discount ({o.discountReason})</dt><dd>−{money(o.discountMinor)}</dd></>}
-          <dt className="big">Total</dt><dd className="big">{money(o.totalMinor)}</dd>
+        <Totals bill={o}>
           {owed(o) > 0 && o.paidMinor + o.pendingMinor > 0 && <><dt>Still to pay</dt><dd>{money(owed(o))}</dd></>}
-        </dl>
+        </Totals>
         {o.payments.length > 0 && <section><h3>Payments</h3><ul className="pays">
           {o.payments.map(p => (
             <li key={p.id}>
@@ -100,11 +99,13 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
         <div className="row-buttons">
           <button className="ghost" onClick={() => window.print()}><Printer aria-hidden /> Print</button>
           {isOpen(o) && can('pos.order.discount') && <button className="ghost" onClick={() => setSub('discount')}>{o.discountMinor ? 'Change discount' : 'Discount'}</button>}
+          {isOpen(o) && o.serviceBp > 0 && can('pos.order.discount') && <button className="ghost" onClick={() => setSub('service')}>No service charge</button>}
           {isOpen(o) && canMove && <button className="ghost bad" onClick={() => setSub('cancel')}>Cancel order</button>}
         </div>
       </footer>
       {sub === 'pay' && <PayDialog title={`Payment for order #${o.number}`} due={owed(o)} order={o} onClose={() => setSub(null)} onPaid={() => { setSub(null); void refresh(); }} />}
       {sub === 'discount' && <DiscountDialog subtotalMinor={o.subtotalMinor} onClose={() => setSub(null)} onApply={async d => { await post(`/orders/${id}/discount`, { amountMinor: d.minor, reason: d.reason }); await refresh(); toast('Discount applied'); }} />}
+      {sub === 'service' && <FormDialog title={`Take the service charge off order #${o.number}?`} submit="Take it off" onClose={() => setSub(null)} onSubmit={async () => { await post(`/orders/${id}/service`); await refresh(); toast('Service charge taken off'); }}><p>{money(o.serviceMinor)} comes off this bill, with any tax on it. It cannot be put back on this order.</p></FormDialog>}
       {sub === 'cancel' && <FormDialog danger title={`Cancel order #${o.number}?`} submit="Cancel order" onClose={() => setSub(null)} disabled={o.paidMinor > 0} onSubmit={async () => { await post(`/orders/${id}/status`, { status: 'cancelled' }); await refresh(); toast(`Order #${o.number} cancelled`); }}>
         {o.paidMinor > 0 ? <p>The customer has paid {money(o.paidMinor)}. Refund it first, then cancel the order.</p> : <p>The kitchen will stop seeing it. {o.status !== 'new' && 'Food already made is recorded as waste. '}This cannot be undone.</p>}
       </FormDialog>}
@@ -180,7 +181,6 @@ function RefundDialog({ order, payment, onClose, onDone }: { order: Order; payme
   const [amount, setAmount] = useState(moneyInput(left));
   const [reason, setReason] = useState('');
   const [offBill, setOffBill] = useState(true);
-  const before = useRef(order.discountMinor);
   // Without this, an unfinished order would show the refund as money still owed and could not be completed.
   const canTakeOff = isOpen(order) && can('pos.order.discount') && (parseMoney(amount) ?? 0) < order.paidMinor;
   const once = useOnceKey(`${payment.id}|${amount}|${reason}|${payment.refundedMinor}`);
@@ -188,9 +188,7 @@ function RefundDialog({ order, payment, onClose, onDone }: { order: Order; payme
     <FormDialog danger title={`Refund ${payment.method} payment`} submit="Refund" onClose={onClose} onSubmit={async () => {
       const amountMinor = check(parseMoney(amount) || undefined, 'Enter an amount, for example 500.00.');
       check(amountMinor <= left, `At most ${money(left)} can be refunded.`);
-      await post(`/orders/${order.id}/refunds`, { idempotencyKey: once.key(), paymentId: payment.id, amountMinor, reason: check(reason.trim(), 'Say why, so it can be checked later.') });
-      // Until this has worked too, pressing Refund again must repeat the same refund, not make another.
-      if (canTakeOff && offBill) await post(`/orders/${order.id}/discount`, { amountMinor: before.current + amountMinor, reason: reason.trim() });
+      await post(`/orders/${order.id}/refunds`, { idempotencyKey: once.key(), paymentId: payment.id, amountMinor, reason: check(reason.trim(), 'Say why, so it can be checked later.'), offBill: canTakeOff && offBill });
       once.done();
       await onDone(); toast(`${money(amountMinor)} refunded`);
     }}>
@@ -204,18 +202,19 @@ function RefundDialog({ order, payment, onClose, onDone }: { order: Order; payme
 
 // Hidden on screen; the print stylesheet shows only this.
 export function Receipt({ o, outlet }: { o: Order; outlet: string }) {
+  const { outlets } = useOutlets(), taxNumber = o.taxes?.length ? outlets.find(x => x.id === o.outletId)?.taxNumber : null;
   return createPortal(
     <article className="receipt">
       <h1>{getSession()?.tenantName}</h1>
       <p>{outlet}<br />Order {o.number ? `#${o.number}` : o.tillRef} · {orderType(o.type)}{o.tableLabel && ` · Table ${o.tableLabel}`}{o.guestName && ` · ${o.guestName}`}<br />{dateTime(o.createdAt)}</p>
       <table><tbody>
         {nest(o.lines).map(l => <tr key={l.id}><td>{l.qty} × {l.name}<Sold line={l} /></td><td>{money(l.totalMinor)}</td></tr>)}
-        {o.discountMinor > 0 && <tr><td>Discount</td><td>−{money(o.discountMinor)}</td></tr>}
-        <tr className="sum"><td>Total</td><td>{money(o.totalMinor)}</td></tr>
+        <PrintedTotals bill={o} />
         {o.payments.filter(p => p.status === 'captured').map(p => <tr key={p.id}><td>{p.method === 'room' ? 'Signed to room' : `Paid, ${p.method}`}</td><td>{money(p.amountMinor)}</td></tr>)}
         {o.payments.some(p => p.refundedMinor > 0) && <tr><td>Refunded</td><td>−{money(o.payments.reduce((s, p) => s + p.refundedMinor, 0))}</td></tr>}
         {owed(o) > 0 && <tr><td>To pay</td><td>{money(owed(o))}</td></tr>}
       </tbody></table>
+      {taxNumber && <p>Tax no. {taxNumber}</p>}
       <p>{o.status === 'cancelled' ? 'CANCELLED' : 'Thank you'}</p>
     </article>, document.body);
 }

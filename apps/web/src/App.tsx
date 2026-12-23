@@ -28,7 +28,7 @@ interface Screen { id: string; label: string; short?: string; icon: LucideIcon; 
 // A screen appears only when the plan includes its module AND the role allows it. Listed by how
 // often people need it: a phone's bottom bar takes the first few.
 const SCREENS: Screen[] = [
-  { id: 'dashboard', label: 'Dashboard', short: 'Home', icon: LayoutDashboard, group: '', module: 'pos', needs: ['report.sales.view'], show: () => <Dashboard /> },
+  { id: 'dashboard', label: 'Dashboard', short: 'Home', icon: LayoutDashboard, group: '', module: 'pos', needs: ['report.sales.view'], show: p => <Dashboard parts={p} /> },
   { id: 'rooms', label: 'Rooms', icon: BedDouble, group: 'Guests', module: 'hotel', needs: ['hotel.booking.view'], or: ['hotel.housekeeping.update'], show: p => <Rooms parts={p} /> },
   { id: 'pos', label: 'New order', short: 'Sell', icon: Plus, group: 'Sell', module: 'pos', needs: ['pos.order.create', 'menu.item.view'], show: () => <Pos /> },
   { id: 'orders', label: 'Orders', icon: ReceiptText, group: 'Sell', module: 'pos', needs: ['pos.order.view'], show: p => <Orders parts={p} /> },

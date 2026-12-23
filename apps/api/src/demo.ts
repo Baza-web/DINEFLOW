@@ -2,6 +2,7 @@
 // network with a franchisee, and a hotel, each with weeks of trading. Everything goes through the real
 // API, one day at a time; after each day the whole database is moved back by a day.
 //   DATABASE_URL=… PLATFORM_ADMIN_EMAIL=… PLATFORM_ADMIN_PASSWORD=… DEMO_PASSWORD=… npm run demo [days]
+import { chargesOn, NO_CHARGES, type Rates } from './charges.ts';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { createApp } from './app.ts';
@@ -167,7 +168,7 @@ async function sale(b: Business, outlet: Outlet, extra?: object, how?: object) {
   const o = await order(b, outlet, extra);
   const plain = !extra && !how;
   if (plain && rnd() < .012) return void await b.own('POST', `/orders/${o.id}/status`, { status: 'cancelled' });
-  if (plain && rnd() < .05) { const d = Math.round(o.totalMinor / 1000) * 100; await b.own('POST', `/orders/${o.id}/discount`, { amountMinor: d, reason: 'Regular customer' }); o.totalMinor -= d; }
+  if (plain && rnd() < .05) { const d = Math.round(o.totalMinor / 1000) * 100; o.totalMinor = (await b.own('POST', `/orders/${o.id}/discount`, { amountMinor: d, reason: 'Regular customer' })).totalMinor; }
   const p = await pay(b, o, how);
   await b.own('POST', `/orders/${o.id}/status`, { status: 'completed' });
   if (plain && rnd() < .01) await b.own('POST', `/orders/${o.id}/refunds`, { ...key(), paymentId: p.id, amountMinor: Math.round(o.totalMinor / 200) * 100, reason: 'Wrong dish' });
@@ -247,6 +248,10 @@ const cart = await open({ name: "Malli's Kottu Cart", plan: 'street', domain: 'c
 const urban = await open({ name: 'Urban Table', plan: 'enterprise', domain: 'urbantable.example', outlets: [['Colombo', 16], ['Kandy', 10], ['Galle', 7]], dishes: DISHES, cashShare: .55, dineIn: .6 });
 const hotel = await open({ name: 'Lagoon Bay Hotel', plan: 'hotel', domain: 'lagoonbay.example', outlets: [['Lagoon Bay', 8], ['Rooftop Grill', 7]], dishes: DISHES, cashShare: .35, dineIn: .85 });
 const partner = await open({ name: 'Urban Table Negombo', plan: 'pro', domain: 'negombo.example', outlets: [['Negombo Beach', 11]], dishes: DISHES, cashShare: .6, dineIn: .6 });
+// Example rates only. The group's menu prices include tax; the hotel adds it to the bill.
+const VAT = [{ name: 'VAT', bp: 1800, onTop: false }];
+const CHARGES = new Map<Business, Rates>([[urban, { serviceBp: 1000, taxes: VAT, taxIncluded: true }], [hotel, { serviceBp: 1000, taxes: VAT, taxIncluded: false }]]);
+for (const [b, rates] of CHARGES) for (const o of b.outlets) await b.own('POST', `/outlets/${o.id}/charges`, { ...rates, taxNumber: 'DEMO-000-7000' });
 
 await hire(urban, 'urbantable.example', [['nimal', 'Manager', MANAGER], ['ishara', 'Cashier', CASHIER], ['ruwan', 'Kitchen', KITCHEN]]);
 await hire(partner, 'negombo.example', [['nimal', 'Manager', MANAGER]]);
@@ -314,7 +319,7 @@ for (const [b, o] of [[urban, urban.outlets[0]!], [hotel, hotel.outlets[1]!]] as
 for (const [b, o, name, table, dishes] of [[cart, cart.outlets[0]!, 'Kasun', null, [['Egg Roti', 3], ['Ginger Beer', 1]]], [urban, urban.outlets[0]!, undefined, '3', [['Lamprais', 2], ['King Coconut', 2]]], [hotel, hotel.outlets[1]!, undefined, '5', [['Seafood Fried Rice', 1], ['Lime Soda', 2]]]] as [Business, Outlet, string | undefined, string | null, [string, number][]][]) {
   const { codes } = await b.own('POST', `/qr/outlets/${o.id}`, { mode: 'order' });
   const items = dishes.map(([dish, qty]) => ({ itemId: b.ids[b.dishes.findIndex(d => d[0] === dish)], qty }));
-  const totalMinor = dishes.reduce((s, [dish, qty]) => s + qty * b.dishes.find(d => d[0] === dish)![2] * 100, 0);
+  const { totalMinor } = chargesOn(dishes.reduce((s, [dish, qty]) => s + qty * b.dishes.find(d => d[0] === dish)![2] * 100, 0), CHARGES.get(b) ?? NO_CHARGES);
   await b.own('POST', `/guest/${codes.find((c: { table: string | null }) => c.table === table).code}/orders`, { ...key(), items, totalMinor, guestName: name });
 }
 await urban.manager('POST', '/purchase-orders', { supplierId: urban.suppliers[2]!.id, outletId: urban.outlets[1]!.id, lines: [{ ingredientId: urban.stock['Fresh milk']!.id, qty: 20000, totalMinor: 920000 }] });

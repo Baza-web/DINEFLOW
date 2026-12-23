@@ -8,6 +8,7 @@ import { nest } from '../lib/menu';
 import { changeSale, dropSale, maySend, sendSales, useSales, type Sale } from '../lib/offline';
 import type { Order } from '../lib/types';
 import { PayDialog, Receipt } from '../screens/Orders';
+import { Totals } from './bill';
 import { Sold } from './dish';
 import { Badge, Dialog, FormDialog, Notice, toast } from './ui';
 
@@ -69,7 +70,7 @@ function Unsent({ sales, onClose }: { sales: Sale[]; onClose: () => void }) {
           <section className="box" key={s.key} aria-label={`Order ${s.ref}`}>
             <header className="group-head"><div><h3>{s.ref}</h3><p className="muted">{dateTime(s.soldAt)} · {orderType(s.view.type)}{s.view.tableLabel && `, table ${s.view.tableLabel}`}{s.handedOver && ' · handed over'}</p></div><Badge tone={s.payment ? 'ok' : 'neutral'}>{s.payment ? `${s.payment.method === 'cash' ? 'Cash' : 'Card'} ${money(s.payment.amountMinor)}` : 'Not paid'}</Badge></header>
             <ul className="lines plain">{nest(s.view.lines).map(l => <li key={l.id}><div><span>{l.qty} × {l.name}</span><Sold line={l} /></div><strong>{money(l.totalMinor)}</strong></li>)}</ul>
-            <dl className="totals"><dt className="big">Total</dt><dd className="big">{money(s.view.totalMinor)}</dd></dl>
+            <Totals bill={s.view} />
             {s.problem && <Notice>{s.order && `Order #${s.order.number} is saved, but its payment is not: `}{errorText(new ApiError(400, s.problem))}</Notice>}
             <div className="row-buttons">
               {!s.payment && !s.problem && s.view.totalMinor > 0 && can('pos.payment.create') && <button onClick={() => setPaying(s)}>Take payment</button>}

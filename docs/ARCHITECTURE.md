@@ -358,3 +358,17 @@ API: `qr.ts`, `qr-pg.ts`, migration 0015. Web: `order.html`, `src/guest/`, `ui/g
 - **Staff** see a notice on every screen and hear a sound within 6 seconds, as long as the app is open in a browser and someone has touched the page since it loaded (browsers block sound before that). With an outlet chosen, only that outlet's orders count.
 - **Monitor:** `guest_order` checks that each accepted request became one order for the same amount.
 - **Limits:** no paying by phone (needs a card provider, G3); no message to the guest once the page is closed; the page is in English; needs internet at the outlet.
+
+## 30. Service charge and tax
+`charges.ts` (API and `apps/web/src/lib/`, kept equal by a test), migration 0016. Part of module `pos`, so on every plan. **No country's rules are built in**: the owner enters the rates of each outlet, and a professional should confirm them (G5).
+
+- **Rates of an outlet:** a service charge, up to four taxes, whether menu prices already include tax, and the tax number printed on receipts. A tax can also be charged on the taxes above it. `POST /outlets/:id/charges` needs `org.outlet.update`.
+- **Service charge** is added to dine-in orders only. Tax is worked out on the price after discount plus the service charge.
+- **An order keeps the rates it was made with.** New rates apply to new orders only. A sale made without internet uses the rates in the menu copy the till had.
+- **Totals:** `total_minor` is what the customer pays, `net_minor` the sale without tax and service charge. Two constraints on `orders` keep every total adding up.
+- **`POST /orders/:id/service`** takes the service charge off an open order; it needs `pos.order.discount` and is logged.
+- **A refund with `offBill`** also takes the refunded amount off the bill, to the cent, in the same transaction.
+- **Books:** a payment credits 4000 with the sale, 4050 with the service charge and 2400 "Tax to pay over" with the tax; a refund reverses the same shares. Part payments are split so that their shares always add up exactly. Tax is counted when the money is received. Paying it over is recorded under Finance > Record an expense.
+- **Reports:** `GET /reports/tax` (Dashboard > Tax and service charge) works without the finance module. Sales on the dashboard and franchise royalties leave out tax and service charge.
+- **Monitor:** `order_total` works every bill out again, `tax_taken` compares payments with their orders, `tax_in_books` compares payments with 2400 and 4050.
+- **Limits:** one set of rates per outlet, not per dish; tax inside purchases is not separated; hotel room bills do not use the rates yet.

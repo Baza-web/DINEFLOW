@@ -4,9 +4,10 @@
 // rules) - see restaurant.ts for the route handlers and business-transition logic that
 // call into this module, and docs/ARCHITECTURE.md for what's wired up.
 import type pg from 'pg';
+import { chargesForTotal, chargesOn, NO_CHARGES, ratesFor, type Charges, type Rates } from './charges.ts';
 import { withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
-import { checkParts, keptMenu, partsOf, priceLines, totalOf, writeParts, type LineInput, type Part, type PartInput, type TakenChoice, type Use } from './menu-pg.ts';
+import { checkParts, keptMenu, partsOf, priceLines, ratesAt, totalOf, writeParts, type LineInput, type Part, type PartInput, type TakenChoice, type Use } from './menu-pg.ts';
 
 export interface MenuItemRow { id: string; tenantId: string; name: string; category: string; station: string; available: boolean; priceMinor: number; prices: { priceMinor: number; at: number }[]; parts: Part[] }
 // A combo is one line with its price, then a line for each part with only what that part adds.
@@ -15,6 +16,8 @@ export interface OrderRow {
   id: string; tenantId: string; number: number; outletId: string; type: string; idempotencyKey: string;
   tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null; guestName: string | null;
   lines: OrderLineRow[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; totalMinor: number;
+  // netMinor is the sale without tax and service charge. The two `taken` are what is in paidMinor.
+  serviceBp: number; serviceMinor: number; taxes: Charges['taxes']; taxMinor: number; taxIncluded: boolean; netMinor: number; taxTakenMinor: number; serviceTakenMinor: number;
   status: string; consumed: boolean; costMinor: number | null;
   history: { status: string; by: string; at: number }[];
   payments: OrderPayment[];
@@ -105,11 +108,13 @@ async function viewsOf(client: pg.PoolClient, orders: any[]): Promise<OrderRow[]
   const lines = Map.groupBy((await client.query(`SELECT ${LINE} FROM order_lines l WHERE l.order_id = ANY($1) ORDER BY l.id`, ids)).rows, r => r.order_id as string);
   const history = Map.groupBy((await client.query('SELECT order_id, status, by, at FROM order_status_history WHERE order_id = ANY($1) ORDER BY id', ids)).rows, r => r.order_id as string);
   const payments = Map.groupBy((await client.query(
-    `SELECT p.order_id, p.id, p.method, p.amount_minor, p.status, p.booking_id, p.created_at,
-            COALESCE((SELECT SUM(r.amount_minor) FROM refunds r WHERE r.payment_id = p.id), 0) AS refunded_minor
-     FROM payments p WHERE p.order_id = ANY($1) ORDER BY p.created_at, p.id`, ids)).rows, r => r.order_id as string);
+    `SELECT p.order_id, p.id, p.method, p.amount_minor, p.status, p.booking_id, p.created_at, COALESCE(r.amount, 0) AS refunded_minor,
+            p.tax_minor - COALESCE(r.tax, 0) AS tax, p.service_minor - COALESCE(r.service, 0) AS service
+     FROM payments p LEFT JOIN LATERAL (SELECT SUM(amount_minor) AS amount, SUM(tax_minor) AS tax, SUM(service_minor) AS service FROM refunds WHERE payment_id = p.id) r ON true
+     WHERE p.order_id = ANY($1) ORDER BY p.created_at, p.id`, ids)).rows, r => r.order_id as string);
   return orders.map(o => {
-    const own: OrderPayment[] = (payments.get(o.id) ?? []).map(p => ({
+    const paid = payments.get(o.id) ?? [];
+    const own: OrderPayment[] = paid.map(p => ({
       id: p.id, method: p.method, amountMinor: Number(p.amount_minor), refundedMinor: Number(p.refunded_minor), status: p.status, bookingId: p.booking_id, createdAt: ms(p.created_at),
     }));
     const total = (status: string) => own.reduce((s, p) => (p.status === status ? s + p.amountMinor - p.refundedMinor : s), 0);
@@ -117,6 +122,8 @@ async function viewsOf(client: pg.PoolClient, orders: any[]): Promise<OrderRow[]
       id: o.id, tenantId: o.tenant_id, number: Number(o.number), outletId: o.outlet_id, type: o.type, idempotencyKey: o.idempotency_key,
       tableLabel: o.table_label, note: o.note, createdAt: ms(o.created_at), tillRef: o.till_ref, guestName: o.guest_name,
       subtotalMinor: Number(o.subtotal_minor), discountMinor: Number(o.discount_minor), discountReason: o.discount_reason, totalMinor: Number(o.total_minor),
+      serviceBp: o.service_bp, serviceMinor: Number(o.service_minor), taxes: o.taxes, taxMinor: Number(o.tax_minor), taxIncluded: o.tax_included, netMinor: Number(o.net_minor),
+      taxTakenMinor: paid.reduce((s, p) => s + Number(p.tax), 0), serviceTakenMinor: paid.reduce((s, p) => s + Number(p.service), 0),
       status: o.status, consumed: o.consumed, costMinor: o.cost_minor === null ? null : Number(o.cost_minor),
       lines: (lines.get(o.id) ?? []).map(toLine),
       history: (history.get(o.id) ?? []).map(h => ({ status: h.status, by: h.by, at: ms(h.at) })),
@@ -183,8 +190,10 @@ export async function createOrder(
     const subtotalMinor = totalOf(lines);
     const discountMinor = input.discount?.amountMinor ?? 0;
     if (discountMinor > subtotalMinor) return { error: 'discount_exceeds_total' as const };
+    const rates = ratesFor((kept ? kept.rates : await ratesAt(client, input.outletId))?.[input.outletId] ?? NO_CHARGES, input.type);
+    const c = chargesOn(subtotalMinor - discountMinor, rates);
     // The till had an older price. The customer has to hear the new total before anything is made.
-    if (!input.offline && input.totalMinor !== undefined && input.totalMinor !== subtotalMinor - discountMinor) return { error: 'total_changed' as const };
+    if (!input.offline && input.totalMinor !== undefined && input.totalMinor !== c.totalMinor) return { error: 'total_changed' as const };
 
     const seq = await client.query(
       `INSERT INTO order_number_seq (tenant_id, next_number) VALUES ($1, 2)
@@ -195,9 +204,9 @@ export async function createOrder(
     const number = Number(seq.rows[0].number);
 
     const o = await client.query(
-      `INSERT INTO orders (tenant_id, number, outlet_id, type, idempotency_key, subtotal_minor, discount_minor, discount_reason, total_minor, table_label, note, reservation_id, status, till_ref, created_at, guest_name)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'new',$13, COALESCE($14::timestamptz, now()), $15) RETURNING *`,
-      [ctx.tenantId, number, input.outletId, input.type, input.idempotencyKey, subtotalMinor, discountMinor, input.discount?.reason ?? null, subtotalMinor - discountMinor, tableLabel, input.note ?? null, partyId, input.offline?.ref ?? null, input.offline?.at ?? null, input.guestName ?? null],
+      `INSERT INTO orders (tenant_id, number, outlet_id, type, idempotency_key, subtotal_minor, discount_minor, discount_reason, total_minor, table_label, note, reservation_id, status, till_ref, created_at, guest_name, service_bp, service_minor, taxes, tax_minor, tax_included, net_minor)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'new',$13, COALESCE($14::timestamptz, now()), $15, $16, $17, $18, $19, $20, $21) RETURNING *`,
+      [ctx.tenantId, number, input.outletId, input.type, input.idempotencyKey, subtotalMinor, discountMinor, input.discount?.reason ?? null, c.totalMinor, tableLabel, input.note ?? null, partyId, input.offline?.ref ?? null, input.offline?.at ?? null, input.guestName ?? null, rates.serviceBp, c.serviceMinor, JSON.stringify(c.taxes), c.taxMinor, rates.taxIncluded, c.netMinor],
     );
     const orderId = o.rows[0].id;
 
@@ -247,11 +256,32 @@ export async function appendOrderStatus(pool: Db, tenantId: string, orderId: str
   });
 }
 
-export async function setOrderDiscount(pool: Db, ctx: { user: F.PgUser; tenantId: string }, orderId: string, amountMinor: number, reason: string | null) {
+const ratesOf = (o: OrderRow): Rates => ({ serviceBp: o.serviceBp, taxIncluded: o.taxIncluded, taxes: o.taxes.map(({ minor: _, ...t }) => t) });
+
+// What an order comes to with another discount, without its service charge, or at a given total.
+export const discounted = (o: OrderRow, discountMinor: number) => ({ discountMinor, serviceBp: o.serviceBp, ...chargesOn(o.subtotalMinor - discountMinor, ratesOf(o)) });
+export const withoutService = (o: OrderRow) => ({ discountMinor: o.discountMinor, serviceBp: 0, ...chargesOn(o.subtotalMinor - o.discountMinor, { ...ratesOf(o), serviceBp: 0 }) });
+export function broughtTo(o: OrderRow, totalMinor: number) {
+  const { priceMinor, ...c } = chargesForTotal(totalMinor, ratesOf(o));
+  return { discountMinor: o.subtotalMinor - priceMinor, serviceBp: o.serviceBp, ...c };
+}
+export async function reprice(pool: Db, ctx: { user: F.PgUser; tenantId: string }, orderId: string, c: ReturnType<typeof discounted>, reason: string | null, action: 'order.discount' | 'order.no_service') {
   await withTenant(pool, ctx.tenantId, async client => {
-    await client.query('UPDATE orders SET discount_minor = $2, discount_reason = $3, total_minor = subtotal_minor - $2 WHERE id = $1', [orderId, amountMinor, reason]);
-    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'order.discount', entity: 'order', entityId: orderId });
+    await client.query(
+      'UPDATE orders SET discount_minor = $2, discount_reason = $3, service_bp = $4, service_minor = $5, taxes = $6, tax_minor = $7, net_minor = $8, total_minor = $9 WHERE id = $1',
+      [orderId, c.discountMinor, reason, c.serviceBp, c.serviceMinor, JSON.stringify(c.taxes), c.taxMinor, c.netMinor, c.totalMinor]);
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action, entity: 'order', entityId: orderId });
   });
+}
+
+// How much of `amountMinor`, just received (or, when negative, given back), is tax and service charge.
+// Worked out from the whole order each time, so part payments add up to exactly what the bill says.
+export interface Share { taxMinor: number; serviceMinor: number }
+export function shareOf(o: OrderRow, amountMinor: number): Share {
+  const amount = Math.abs(amountMinor), sign = Math.sign(amountMinor), after = o.paidMinor + amountMinor;
+  const part = (whole: number, taken: number, room: number) => Math.min(room, Math.max(0, sign * ((o.totalMinor ? Math.round((whole * after) / o.totalMinor) : 0) - taken)));
+  const taxMinor = part(o.taxMinor, o.taxTakenMinor, amount);
+  return { taxMinor, serviceMinor: part(o.totalMinor - o.taxMinor - o.netMinor, o.serviceTakenMinor, amount - taxMinor) };
 }
 
 export async function setOrderCost(pool: Db, tenantId: string, orderId: string, costMinor: number) {
@@ -261,7 +291,7 @@ export async function setOrderCost(pool: Db, tenantId: string, orderId: string, 
 // For inventory.ts's food-cost report: consumed, non-cancelled orders only.
 export async function consumedOrdersForFoodCost(pool: Db, tenantId: string): Promise<{ netMinor: number; costMinor: number; lines: { itemId: string; name: string }[] }[]> {
   return withTenant(pool, tenantId, async client => {
-    const r = await client.query(`SELECT o.id, o.total_minor - COALESCE((SELECT SUM(r.amount_minor) FROM refunds r WHERE r.order_id = o.id), 0) AS net_minor, o.cost_minor
+    const r = await client.query(`SELECT o.id, o.net_minor - COALESCE((SELECT SUM(r.amount_minor - r.tax_minor - r.service_minor) FROM refunds r WHERE r.order_id = o.id), 0) AS net_minor, o.cost_minor
        FROM orders o WHERE o.consumed AND o.status <> 'cancelled'`);
     const lines = Map.groupBy((await client.query('SELECT order_id, item_id, name FROM order_lines l WHERE order_id = ANY($1) AND NOT EXISTS (SELECT 1 FROM order_lines p WHERE p.part_of = l.id)', [r.rows.map(o => o.id)])).rows, l => l.order_id as string);
     return r.rows.map(o => ({
@@ -279,15 +309,15 @@ export async function findPaymentByIdempotencyKey(pool: Db, tenantId: string, ke
   });
 }
 
-export async function createPayment(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { orderId: string; outletId: string; method: string; amountMinor: number; idempotencyKey: string; status: 'pending' | 'captured'; bookingId?: string; takenAt?: Date }): Promise<PaymentRow & { late?: Pick<Late, 'day' | 'countedAs'> }> {
+export async function createPayment(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { orderId: string; outletId: string; method: string; amountMinor: number; idempotencyKey: string; status: 'pending' | 'captured'; bookingId?: string; takenAt?: Date; share: Share }): Promise<PaymentRow & { late?: Pick<Late, 'day' | 'countedAs'> }> {
   return withTenant(pool, ctx.tenantId, async client => {
     const late = input.takenAt && await lateSale(client, ctx, { ...input, takenAt: input.takenAt });
     const shift = late ? late.shift : await lockOpenShift(client, input.outletId);
     const r = await client.query(
-      `INSERT INTO payments (tenant_id, order_id, method, amount_minor, status, idempotency_key, shift_id, booking_id, created_at, captured_at, arrived_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8, COALESCE($9::timestamptz, now()), CASE WHEN $5 = 'captured' THEN COALESCE($9::timestamptz, now()) END, CASE WHEN $10 THEN now() END)
+      `INSERT INTO payments (tenant_id, order_id, method, amount_minor, status, idempotency_key, shift_id, booking_id, created_at, captured_at, arrived_at, tax_minor, service_minor)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8, COALESCE($9::timestamptz, now()), CASE WHEN $5 = 'captured' THEN COALESCE($9::timestamptz, now()) END, CASE WHEN $10 THEN now() END, $11, $12)
        RETURNING id, tenant_id AS "tenantId", order_id AS "orderId", method, amount_minor AS "amountMinor", status, idempotency_key AS "idempotencyKey"`,
-      [ctx.tenantId, input.orderId, input.method, input.amountMinor, input.status, input.idempotencyKey, shift, input.bookingId ?? null, late?.at ?? null, !!late],
+      [ctx.tenantId, input.orderId, input.method, input.amountMinor, input.status, input.idempotencyKey, shift, input.bookingId ?? null, late?.at ?? null, !!late, input.share.taxMinor, input.share.serviceMinor],
     );
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'payment.create', entity: 'payment', entityId: r.rows[0].id });
     return { ...r.rows[0], amountMinor: Number(r.rows[0].amountMinor), late: late && { day: late.day, countedAs: late.countedAs } };
@@ -324,9 +354,9 @@ export async function getPayment(pool: Db, tenantId: string, id: string): Promis
 }
 
 // Returns true only for the call that actually moved the payment from pending to captured.
-export async function capturePayment(pool: Db, ctx: { user: F.PgUser; tenantId: string }, id: string): Promise<boolean> {
+export async function capturePayment(pool: Db, ctx: { user: F.PgUser; tenantId: string }, id: string, share: Share): Promise<boolean> {
   return withTenant(pool, ctx.tenantId, async client => {
-    const r = await client.query(`UPDATE payments SET status = 'captured', captured_at = now() WHERE id = $1 AND status = 'pending'`, [id]);
+    const r = await client.query(`UPDATE payments SET status = 'captured', captured_at = now(), tax_minor = $2, service_minor = $3 WHERE id = $1 AND status = 'pending'`, [id, share.taxMinor, share.serviceMinor]);
     if (!r.rowCount) return false;
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'payment.verify', entity: 'payment', entityId: id });
     return true;
@@ -351,12 +381,12 @@ export async function refundPaymentId(pool: Db, tenantId: string, key: string): 
   return withTenant(pool, tenantId, async client => (await client.query('SELECT payment_id FROM refunds WHERE idempotency_key = $1', [key])).rows[0]?.payment_id);
 }
 
-export async function createRefund(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { orderId: string; outletId: string; paymentId: string; amountMinor: number; reason: string; idempotencyKey: string }): Promise<string> {
+export async function createRefund(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { orderId: string; outletId: string; paymentId: string; amountMinor: number; reason: string; idempotencyKey: string; share: Share }): Promise<string> {
   return withTenant(pool, ctx.tenantId, async client => {
     const shift = await lockOpenShift(client, input.outletId);
     const r = await client.query(
-      'INSERT INTO refunds (tenant_id, order_id, payment_id, amount_minor, reason, shift_id, by, idempotency_key) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id',
-      [ctx.tenantId, input.orderId, input.paymentId, input.amountMinor, input.reason, shift, ctx.user.id, input.idempotencyKey],
+      'INSERT INTO refunds (tenant_id, order_id, payment_id, amount_minor, reason, shift_id, by, idempotency_key, tax_minor, service_minor) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id',
+      [ctx.tenantId, input.orderId, input.paymentId, input.amountMinor, input.reason, shift, ctx.user.id, input.idempotencyKey, input.share.taxMinor, input.share.serviceMinor],
     );
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'payment.refund', entity: 'order', entityId: input.orderId });
     return r.rows[0].id;
