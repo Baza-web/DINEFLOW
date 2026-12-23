@@ -5,7 +5,7 @@
 // transition validity, what counts as "fully received"), same split as restaurant.ts/
 // restaurant-pg.ts. See docs/ARCHITECTURE.md for what's wired up.
 import type pg from 'pg';
-import { withTenant, type Db } from './db.ts';
+import { MINE, withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 
 export interface SupplierRow { id: string; tenantId: string; name: string; contact?: string; active: boolean }
@@ -72,9 +72,10 @@ export async function getSupplier(pool: Db, tenantId: string, id: string): Promi
 }
 
 // ---------- Purchase orders ----------
+// Everything still open, and the latest 500.
 export async function listPurchaseOrders(pool: Db, tenantId: string): Promise<PurchaseOrderRow[]> {
   return withTenant(pool, tenantId, async client => {
-    const r = await client.query('SELECT * FROM purchase_orders ORDER BY number');
+    const r = await client.query(`SELECT * FROM purchase_orders WHERE ${MINE} AND (status IN ('draft','approved','partial') OR number > (SELECT max(number) FROM purchase_orders WHERE ${MINE}) - 500) ORDER BY number`);
     const lines = await client.query(
       'SELECT purchase_order_id, ingredient_id, qty, total_minor, received_qty FROM purchase_order_lines WHERE purchase_order_id = ANY($1) ORDER BY id',
       [r.rows.map(row => row.id)],
@@ -197,9 +198,11 @@ function toInvoice(r: { id: string; supplier_id: string; purchase_order_id: stri
   };
 }
 
+// Everything unpaid, and the latest 500.
 export async function listInvoices(pool: Db, tenantId: string): Promise<InvoiceRow[]> {
   return withTenant(pool, tenantId, async client =>
-    (await client.query(`${INVOICE_SELECT} ORDER BY i.due_date, i.created_at`)).rows.map(toInvoice));
+    (await client.query(`${INVOICE_SELECT} WHERE i.${MINE} AND (i.id IN (SELECT id FROM supplier_invoices WHERE ${MINE} ORDER BY created_at DESC LIMIT 500)
+      OR i.total_minor > COALESCE((SELECT SUM(p.amount_minor) FROM supplier_payments p WHERE p.invoice_id = i.id), 0)) ORDER BY i.due_date, i.created_at`)).rows.map(toInvoice));
 }
 
 export async function lockInvoice(pool: Db, tenantId: string, id: string): Promise<InvoiceRow | undefined> {
@@ -239,7 +242,7 @@ export async function createInvoice(
 
 export async function supplierPaymentInvoice(pool: Db, tenantId: string, key: string): Promise<string | undefined> {
   return withTenant(pool, tenantId, async client =>
-    (await client.query('SELECT invoice_id FROM supplier_payments WHERE idempotency_key = $1', [key])).rows[0]?.invoice_id);
+    (await client.query(`SELECT invoice_id FROM supplier_payments WHERE ${MINE} AND idempotency_key = $1`, [key])).rows[0]?.invoice_id);
 }
 
 export async function createSupplierPayment(

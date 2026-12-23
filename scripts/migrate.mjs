@@ -9,6 +9,19 @@ import pg from 'pg';
 
 const migrationsDir = new URL('../db/migrations/', import.meta.url);
 
+// A change to a table waits for whoever is reading it, and everyone after it waits too, which would stop
+// every till. So it gives up after 5 seconds and tries again a little later.
+async function patiently(db, log, name, sql) {
+  for (let left = 20; ; left--) {
+    try { await db.query(`SET lock_timeout = '5s'`); await db.query(sql); return; } catch (e) {
+      await db.query('ROLLBACK');
+      if (e.code !== '55P03' || !left) throw e;
+      log(`${name} is waiting for the database to be free`);
+      await new Promise(r => setTimeout(r, 3000));
+    }
+  }
+}
+
 export async function migrate(connectionString, { baseline, log = console.log } = {}) {
   if (baseline !== undefined && !/^\d{4}$/.test(baseline)) throw new Error('--baseline takes the four-digit number of the last applied migration, e.g. 0008.');
   const db = new pg.Client({ connectionString });
@@ -33,7 +46,7 @@ export async function migrate(connectionString, { baseline, log = console.log } 
       const sql = await readFile(new URL(name, migrationsDir), 'utf8');
       const at = sql.lastIndexOf('COMMIT;');
       if (at === -1) throw new Error(`${name} must end with COMMIT;`);
-      await db.query(`${sql.slice(0, at)}INSERT INTO schema_migrations (name) VALUES (${db.escapeLiteral(name)});\n${sql.slice(at)}`);
+      await patiently(db, log, name, `${sql.slice(0, at)}INSERT INTO schema_migrations (name) VALUES (${db.escapeLiteral(name)});\n${sql.slice(at)}`);
       log(`Applied ${name}`);
     }
   } finally {

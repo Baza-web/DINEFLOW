@@ -56,7 +56,7 @@ const CHECKS: Check[] = [
     FROM cash_shifts s JOIN books k ON k.tenant_id = s.tenant_id AND s.closed_at >= k.since
     WHERE s.counted_minor - s.expected_minor <> COALESCE((
       SELECT SUM(l.credit_minor - l.debit_minor) FROM journal_entries e JOIN journal_lines l ON l.journal_entry_id = e.id JOIN accounts a ON a.id = l.account_id AND a.code = '5200'
-      WHERE e.tenant_id = s.tenant_id AND (e.source_key = 'shift:' || s.id OR e.source_key IN (SELECT 'late:' || p.id FROM payments p WHERE p.shift_id = s.id))), 0)` },
+      WHERE e.tenant_id = s.tenant_id AND e.source_key = ANY(ARRAY(SELECT 'late:' || p.id FROM payments p WHERE p.shift_id = s.id AND p.arrived_at IS NOT NULL) || ('shift:' || s.id))), 0)` },
   { code: 'order_total', about: 'Every order adds up: its lines, less the discount, with service charge and tax, make its total', sql: `
     SELECT o.tenant_id, 'Order #' || o.number AS example FROM orders o
     LEFT JOIN (SELECT order_id, SUM(qty * unit_price_minor) AS value FROM order_lines GROUP BY order_id) l ON l.order_id = o.id
@@ -128,9 +128,11 @@ export async function runMonitor(pool: pg.Pool): Promise<Problem[] | undefined> 
   const started = Date.now();
   return withPlatform(pool, async client => {
     if (!(await client.query('SELECT pg_try_advisory_xact_lock(727002) AS mine')).rows[0].mine) return undefined;
+    await client.query('SET LOCAL statement_timeout = 0');
     const problems: Problem[] = [];
     for (const c of CHECKS) {
-      const found = await client.query(`SELECT f.tenant_id, t.name, COUNT(*)::int AS n, MIN(f.example) AS example FROM (${c.sql}) f JOIN tenants t ON t.id = f.tenant_id GROUP BY f.tenant_id, t.name ORDER BY t.name`);
+      const text = `SELECT f.tenant_id, t.name, COUNT(*)::int AS n, MIN(f.example) AS example FROM (${c.sql}) f JOIN tenants t ON t.id = f.tenant_id GROUP BY f.tenant_id, t.name ORDER BY t.name`;
+      const found = await client.query({ text, query_timeout: 600_000 } as pg.QueryConfig);
       for (const r of found.rows) problems.push({ check: c.code, tenantId: r.tenant_id, tenant: r.name, count: r.n, example: r.example });
     }
     await client.query('INSERT INTO monitor_runs (took_ms, tenants, checks, problems) SELECT $1, COUNT(*), $2, $3 FROM tenants', [Date.now() - started, CHECKS.length, JSON.stringify(problems)]);

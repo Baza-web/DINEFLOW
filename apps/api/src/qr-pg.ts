@@ -1,6 +1,6 @@
 import { randomInt } from 'node:crypto';
 import type pg from 'pg';
-import { withPlatform, withTenant, type Db } from './db.ts';
+import { MINE, withPlatform, withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 import { chargesOn, ratesFor } from './charges.ts';
 import { publicMenu, priceLines, ratesAt, totalOf, type LineInput, type NewLine } from './menu-pg.ts';
@@ -51,7 +51,7 @@ export async function setMode(db: Db, ctx: Ctx, outletId: string, mode: QrMode) 
 
 // Otherwise the guest would wait for an answer that is no longer coming.
 const turnAway = (client: pg.PoolClient, which: string, id: string, reason: string) =>
-  client.query(`UPDATE qr_orders q SET status = 'declined', reason = $2, decided_at = now() WHERE ${which} AND q.status = 'waiting'`, [id, reason]);
+  client.query(`UPDATE qr_orders q SET status = 'declined', reason = $2, decided_at = now() WHERE q.${MINE} AND ${which} AND q.status = 'waiting'`, [id, reason]);
 
 // The old code stops working at once, for when a photo of it is being misused.
 export async function renewCode(db: Db, ctx: Ctx, id: string): Promise<{ code: string } | Err> {
@@ -67,7 +67,7 @@ export async function renewCode(db: Db, ctx: Ctx, id: string): Promise<{ code: s
 export async function waiting(db: Db, tenantId: string) {
   return withTenant(db, tenantId, async client => (await client.query(
     `SELECT q.id, q.outlet_id AS "outletId", d.label AS "tableLabel", q.guest_name AS "guestName", q.note, q.lines, q.total_minor::float8 AS "totalMinor", q.subtotal_minor::float8 AS "subtotalMinor", floor(extract(epoch FROM q.created_at) * 1000)::float8 AS "createdAt"
-     FROM qr_orders q JOIN qr_codes c ON c.id = q.code_id LEFT JOIN dining_tables d ON d.id = c.table_id WHERE ${WAITING} ORDER BY q.created_at LIMIT 1000`)).rows);
+     FROM qr_orders q JOIN qr_codes c ON c.id = q.code_id LEFT JOIN dining_tables d ON d.id = c.table_id WHERE q.${MINE} AND ${WAITING} ORDER BY q.created_at LIMIT 1000`)).rows);
 }
 
 // Accepting makes the order, at today's menu: if that no longer gives what the guest was shown, it is

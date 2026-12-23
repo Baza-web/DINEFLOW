@@ -5,7 +5,7 @@
 // call into this module, and docs/ARCHITECTURE.md for what's wired up.
 import type pg from 'pg';
 import { chargesForTotal, chargesOn, NO_CHARGES, ratesFor, type Charges, type Rates } from './charges.ts';
-import { withTenant, type Db } from './db.ts';
+import { MINE, withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 import { checkParts, keptMenu, partsOf, priceLines, ratesAt, totalOf, writeParts, type LineInput, type Part, type PartInput, type TakenChoice, type Use } from './menu-pg.ts';
 
@@ -136,8 +136,8 @@ async function viewsOf(client: pg.PoolClient, orders: any[]): Promise<OrderRow[]
 // only the reply was lost, the order gets the till's name for it. An older order does not.
 export async function findOrderByIdempotencyKey(pool: Db, tenantId: string, key: string, sold?: { at: Date; ref: string }): Promise<OrderRow | undefined> {
   return withTenant(pool, tenantId, async client => {
-    if (sold) await client.query(`UPDATE orders SET till_ref = $2 WHERE idempotency_key = $1 AND till_ref IS NULL AND created_at BETWEEN $3::timestamptz - interval '15 minutes' AND $3::timestamptz + interval '15 minutes'`, [key, sold.ref, sold.at]);
-    return (await viewsOf(client, (await client.query('SELECT * FROM orders WHERE idempotency_key = $1', [key])).rows))[0];
+    if (sold) await client.query(`UPDATE orders SET till_ref = $2 WHERE ${MINE} AND idempotency_key = $1 AND till_ref IS NULL AND created_at BETWEEN $3::timestamptz - interval '15 minutes' AND $3::timestamptz + interval '15 minutes'`, [key, sold.ref, sold.at]);
+    return (await viewsOf(client, (await client.query(`SELECT * FROM orders WHERE ${MINE} AND idempotency_key = $1`, [key])).rows))[0];
   });
 }
 
@@ -158,8 +158,8 @@ export async function lockOrder(pool: Db, tenantId: string, id: string): Promise
 export async function listOrders(pool: Db, tenantId: string, opts: { open: boolean; limit: number; number?: number }): Promise<OrderRow[]> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(
-      `SELECT * FROM orders WHERE (NOT $1 OR status NOT IN ('completed','cancelled')) AND ($3::bigint IS NULL OR number = $3) ORDER BY number DESC LIMIT $2`,
-      [opts.open, opts.limit, opts.number ?? null],
+      `SELECT * FROM orders WHERE ${MINE} ${opts.open ? "AND status NOT IN ('completed','cancelled')" : ''} AND ($2::bigint IS NULL OR number = $2) ORDER BY number DESC LIMIT $1`,
+      [opts.limit, opts.number ?? null],
     );
     return viewsOf(client, r.rows.reverse());
   });
@@ -295,7 +295,7 @@ export async function setOrderCost(pool: Db, tenantId: string, orderId: string, 
 export async function consumedOrdersForFoodCost(pool: Db, tenantId: string): Promise<{ netMinor: number; costMinor: number; lines: { itemId: string; name: string }[] }[]> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(`SELECT o.id, o.net_minor - COALESCE((SELECT SUM(r.amount_minor - r.tax_minor - r.service_minor) FROM refunds r WHERE r.order_id = o.id), 0) AS net_minor, o.cost_minor
-       FROM orders o WHERE o.consumed AND o.status <> 'cancelled'`);
+       FROM orders o WHERE o.${MINE} AND o.consumed AND o.status <> 'cancelled'`);
     const lines = Map.groupBy((await client.query('SELECT order_id, item_id, name FROM order_lines l WHERE order_id = ANY($1) AND NOT EXISTS (SELECT 1 FROM order_lines p WHERE p.part_of = l.id)', [r.rows.map(o => o.id)])).rows, l => l.order_id as string);
     return r.rows.map(o => ({
       netMinor: Number(o.net_minor), costMinor: Number(o.cost_minor ?? 0),
@@ -307,7 +307,7 @@ export async function consumedOrdersForFoodCost(pool: Db, tenantId: string): Pro
 // ---------- Payments ----------
 export async function findPaymentByIdempotencyKey(pool: Db, tenantId: string, key: string): Promise<PaymentRow | undefined> {
   return withTenant(pool, tenantId, async client => {
-    const r = await client.query('SELECT id, tenant_id AS "tenantId", order_id AS "orderId", method, amount_minor AS "amountMinor", status, idempotency_key AS "idempotencyKey" FROM payments WHERE idempotency_key = $1', [key]);
+    const r = await client.query(`SELECT id, tenant_id AS "tenantId", order_id AS "orderId", method, amount_minor AS "amountMinor", status, idempotency_key AS "idempotencyKey" FROM payments WHERE ${MINE} AND idempotency_key = $1`, [key]);
     return r.rows[0] && { ...r.rows[0], amountMinor: Number(r.rows[0].amountMinor) };
   });
 }
@@ -385,7 +385,7 @@ export async function voidPendingPayments(pool: Db, tenantId: string, orderId: s
 
 // ---------- Refunds ----------
 export async function refundPaymentId(pool: Db, tenantId: string, key: string): Promise<string | undefined> {
-  return withTenant(pool, tenantId, async client => (await client.query('SELECT payment_id FROM refunds WHERE idempotency_key = $1', [key])).rows[0]?.payment_id);
+  return withTenant(pool, tenantId, async client => (await client.query(`SELECT payment_id FROM refunds WHERE ${MINE} AND idempotency_key = $1`, [key])).rows[0]?.payment_id);
 }
 
 export async function createRefund(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { orderId: string; outletId: string; paymentId: string; amountMinor: number; reason: string; idempotencyKey: string; share: Share }): Promise<string> {
@@ -476,7 +476,7 @@ export async function moveCash(
   return withTenant(pool, ctx.tenantId, async client => {
     const shift = (await client.query('SELECT closed_at FROM cash_shifts WHERE id = $1 FOR UPDATE', [input.shiftId])).rows[0];
     if (!shift) return { error: 'not_found' as const };
-    const dup = (await client.query('SELECT shift_id FROM cash_movements WHERE idempotency_key = $1', [input.idempotencyKey])).rows[0];
+    const dup = (await client.query(`SELECT shift_id FROM cash_movements WHERE ${MINE} AND idempotency_key = $1`, [input.idempotencyKey])).rows[0];
     if (dup && dup.shift_id !== input.shiftId) return { error: 'conflict' as const };
     if (!dup && shift.closed_at) return { error: 'shift_already_closed' as const };
     const movementId = dup ? undefined : await insertCashMovement(client, ctx, input);
@@ -489,8 +489,8 @@ export async function moveCash(
 // opening is checked against.
 export async function listShifts(pool: Db, tenantId: string): Promise<ShiftRow[]> {
   return withTenant(pool, tenantId, async client => (await client.query(`${SHIFT_SELECT}
-    WHERE s.closed_at IS NULL OR s.id IN (SELECT id FROM cash_shifts ORDER BY opened_at DESC LIMIT 100)
-       OR s.id IN (SELECT DISTINCT ON (outlet_id) id FROM cash_shifts WHERE closed_at IS NOT NULL ORDER BY outlet_id, closed_at DESC)
+    WHERE s.${MINE} AND (s.closed_at IS NULL OR s.id IN (SELECT id FROM cash_shifts WHERE ${MINE} ORDER BY opened_at DESC LIMIT 100)
+       OR s.id IN (SELECT DISTINCT ON (outlet_id) id FROM cash_shifts WHERE ${MINE} AND closed_at IS NOT NULL ORDER BY outlet_id, closed_at DESC))
     ORDER BY s.opened_at DESC`)).rows.map(toShift));
 }
 
@@ -540,10 +540,11 @@ async function ticketViews(client: pg.PoolClient, rows: any[]): Promise<TicketRo
   return rows.map(t => ({ ...t, orderNumber: Number(t.orderNumber), createdAt: ms(t.createdAt), lines: (lines.get(t.id) ?? []).map(l => ({ ...toLine({ ...l, choices: [...(l.combo_choices ?? []), ...l.choices] }), comboName: l.combo_name ?? undefined })) }));
 }
 
-// What the kitchen still has to do, oldest order first.
+// What the kitchen still has to do, oldest order first. An order nobody finished is off the screen after a
+// day, though still open under Orders, so a stall that never presses "done" does not fill it up.
 export async function listTickets(pool: Db, tenantId: string, station: string | null): Promise<TicketRow[]> {
   return withTenant(pool, tenantId, async client => ticketViews(client, (await client.query(
-    `${TICKET_SELECT} WHERE t.status <> 'ready' AND o.status IN ('new','preparing') AND ($1::text IS NULL OR t.station = $1) ORDER BY o.number, t.id`,
+    `${TICKET_SELECT} WHERE t.${MINE} AND t.status <> 'ready' AND o.status IN ('new','preparing') AND o.created_at > now() - interval '24 hours' AND ($1::text IS NULL OR t.station = $1) ORDER BY o.number, t.id`,
     [station],
   )).rows));
 }

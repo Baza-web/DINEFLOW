@@ -1,3 +1,4 @@
+import { gzipSync } from 'node:zlib';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type pg from 'pg';
 import { isDevice, newDevice, NOBODY, passwordProblem, signToken, verifyPassword, verifyToken } from './auth.ts';
@@ -12,6 +13,7 @@ import { franchiseRoutes } from './franchise.ts';
 import { diningRoutes } from './dining.ts';
 import { hotelRoutes } from './hotel.ts';
 import { latestRuns, runMonitor } from './monitor.ts';
+import { databaseAway } from './db.ts';
 import * as F from './foundation.ts';
 import { isCountry, isCurrency, readCharges } from './validate.ts';
 
@@ -64,6 +66,8 @@ class HttpError extends Error {
 function clientError(e: unknown): { status: number; code: string } | undefined {
   if (e instanceof HttpError) return { status: e.status, code: e.code };
   if (e instanceof SyntaxError) return { status: 400, code: 'bad_request' };
+  // The app takes anything from 502 up as "no connection", and the till carries on by itself.
+  if (databaseAway(e)) return { status: 503, code: 'database_away' };
   const pgCode = (e as { code?: string } | null)?.code;
   if (pgCode === 'ERR_INVALID_URL') return { status: 400, code: 'bad_request' };
   if (pgCode && ['22P02', '22P05', '22003', '22021', '22007', '22008', '22001'].includes(pgCode)) return { status: 400, code: 'bad_request' };
@@ -78,8 +82,13 @@ export interface AppOptions { corsOrigin?: string; loginLimit?: number; trustedP
 export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}): Server {
   const attempts = new Map<string, { count: number; resetAt: number }>();
   const loginLimit = opts.loginLimit ?? 10;
+  let warned = false;
   const addressOf = (req: IncomingMessage) => {
     const hops = opts.trustedProxies ?? 0;
+    if (!hops && !warned && req.headers['x-forwarded-for']) {
+      warned = true;
+      console.warn('Requests come through a proxy but TRUSTED_PROXIES is 0, so all visitors share one sign-in limit and one of them can block the rest. See docs/DEPLOYMENT.md.');
+    }
     const a = (hops > 0 && String(req.headers['x-forwarded-for'] ?? '').split(',').at(-hops)?.trim()) || req.socket.remoteAddress || '';
     // One IPv6 customer has a whole block of addresses.
     return a.includes(':') && !a.includes('.') ? a.split(':').slice(0, 4).join(':') : a;
@@ -96,8 +105,11 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
   const attemptSucceeded = (key: string) => { const a = attempts.get(key); if (a) a.count--; };
 
   const send = (res: ServerResponse, status: number, body: unknown) => {
-    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
-    res.end(JSON.stringify(body));
+    let bytes: string | Buffer = JSON.stringify(body);
+    const zip = bytes.length > 1000 && /\bgzip\b/.test(String(res.req.headers['accept-encoding'] ?? ''));
+    if (zip) bytes = gzipSync(bytes, { level: 4 });
+    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...(zip && { 'content-encoding': 'gzip' }) });
+    res.end(bytes);
   };
 
   const readJson = async (req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> => {
@@ -160,7 +172,8 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
       res.setHeader('access-control-expose-headers', 'date');
       res.setHeader('access-control-allow-headers', 'authorization, content-type');
       res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
-      res.setHeader('vary', 'origin');
+      res.setHeader('vary', 'origin, accept-encoding');
+      res.setHeader('access-control-max-age', '7200');
       if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
     }
     try {
@@ -168,7 +181,10 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
       const route = `${req.method} ${url.pathname}`;
       const match = (pattern: RegExp) => url.pathname.match(pattern);
 
+      // /health is for the host, which restarts the API when it fails: that does not help while the
+      // database is away. /ready is for alerts, and does ask the database.
       if (route === 'GET /health') return send(res, 200, { ok: true });
+      if (route === 'GET /ready') { await pool.query('SELECT 1'); return send(res, 200, { ok: true }); }
 
       if (route === 'POST /auth/login') {
         const { tenantId, email, password, device } = await readJson(req);
@@ -425,7 +441,7 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
       send(res, 404, { error: 'not_found' });
     } catch (e) {
       const known = clientError(e);
-      if (!known) console.error(`${req.method} ${req.url?.split('?')[0]} failed:`, e);
+      if (!known || known.status === 503) console.error(`${req.method} ${req.url?.split('?')[0]} failed:`, e);
       if (res.headersSent) return res.end();
       send(res, known?.status ?? 500, { error: known?.code ?? 'internal_error' });
     }

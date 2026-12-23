@@ -2,7 +2,7 @@
 // less refunds, without tax and service
 // charge) on the day it was received, in the tenant's own time zone. The ledger posts sales the
 // same way, so the two agree unless someone posts to the sales accounts by hand.
-import { withTenant, type Db } from './db.ts';
+import { MINE, withTenant, type Db } from './db.ts';
 
 export interface DashboardAccess { inventory: boolean; purchasing: boolean; invoices: boolean; cash: boolean }
 
@@ -15,16 +15,16 @@ export async function dashboard(db: Db, tenantId: string, days: number, outletId
     const daily = (await client.query(
       `WITH money AS (
          SELECT (p.captured_at AT TIME ZONE $2)::date AS day, p.amount_minor - p.tax_minor - p.service_minor AS net, p.order_id, p.method
-         FROM payments p WHERE p.status = 'captured' AND p.captured_at > now() - make_interval(days => $3 * 2 + 1)
+         FROM payments p WHERE p.${MINE} AND p.status = 'captured' AND p.captured_at > now() - make_interval(days => $3 * 2 + 1)
          UNION ALL
          SELECT (r.at AT TIME ZONE $2)::date, -(r.amount_minor - r.tax_minor - r.service_minor), r.order_id, p.method
-         FROM refunds r JOIN payments p ON p.id = r.payment_id WHERE r.at > now() - make_interval(days => $3 * 2 + 1)
+         FROM refunds r JOIN payments p ON p.id = r.payment_id WHERE r.${MINE} AND r.at > now() - make_interval(days => $3 * 2 + 1)
        ), sales AS (
          SELECT m.day, SUM(m.net) AS net FROM money m JOIN orders o ON o.id = m.order_id
          WHERE $4::uuid IS NULL OR o.outlet_id = $4 GROUP BY m.day
        ), placed AS (
          SELECT (created_at AT TIME ZONE $2)::date AS day, COUNT(*) AS n, SUM(net_minor) AS value FROM orders
-         WHERE status <> 'cancelled' AND created_at > now() - make_interval(days => $3 * 2 + 1) AND ($4::uuid IS NULL OR outlet_id = $4)
+         WHERE ${MINE} AND status <> 'cancelled' AND created_at > now() - make_interval(days => $3 * 2 + 1) AND ($4::uuid IS NULL OR outlet_id = $4)
          GROUP BY 1
        )
        SELECT d::date AS day, COALESCE(s.net, 0) AS net, COALESCE(p.n, 0) AS orders, COALESCE(p.value, 0) AS value
@@ -38,7 +38,9 @@ export async function dashboard(db: Db, tenantId: string, days: number, outletId
       return { salesMinor: rows.reduce((s, r) => s + r.salesMinor, 0), orders, averageOrderMinor: orders ? Math.round(value / orders) : null };
     };
 
-    const inWindow = `(o.created_at AT TIME ZONE $2)::date > $1::date - $3::int AND o.status <> 'cancelled' AND ($4::uuid IS NULL OR o.outlet_id = $4)`;
+    // The first bound lets an index narrow it down; the second is the exact day.
+    const since = 'now() - make_interval(days => $3::int + 1)';
+    const inWindow = `o.${MINE} AND o.created_at > ${since} AND (o.created_at AT TIME ZONE $2)::date > $1::date - $3::int AND o.status <> 'cancelled' AND ($4::uuid IS NULL OR o.outlet_id = $4)`;
     const topItems = (await client.query(
       // A combo counts as one thing sold, together with what its parts added to the price.
       `SELECT m.id AS item_id, MAX(m.name) AS name, SUM(l.qty) FILTER (WHERE l.part_of IS NULL) AS qty, SUM(l.qty * l.unit_price_minor) AS value
@@ -50,10 +52,10 @@ export async function dashboard(db: Db, tenantId: string, days: number, outletId
     const money = (group: string, name: string) => client.query(
       `SELECT ${name} AS key, SUM(x.net) AS net FROM (
          SELECT p.order_id, p.method, p.amount_minor - p.tax_minor - p.service_minor AS net FROM payments p
-         WHERE p.status = 'captured' AND (p.captured_at AT TIME ZONE $2)::date > $1::date - $3::int
+         WHERE p.${MINE} AND p.status = 'captured' AND p.captured_at > ${since} AND (p.captured_at AT TIME ZONE $2)::date > $1::date - $3::int
          UNION ALL
          SELECT r.order_id, p.method, -(r.amount_minor - r.tax_minor - r.service_minor) FROM refunds r JOIN payments p ON p.id = r.payment_id
-         WHERE (r.at AT TIME ZONE $2)::date > $1::date - $3::int
+         WHERE r.${MINE} AND r.at > ${since} AND (r.at AT TIME ZONE $2)::date > $1::date - $3::int
        ) x JOIN orders o ON o.id = x.order_id JOIN outlets ot ON ot.id = o.outlet_id
        WHERE $4::uuid IS NULL OR o.outlet_id = $4 GROUP BY ${group} ORDER BY 2 DESC`,
       [today, tz, days, outletId],
@@ -62,14 +64,14 @@ export async function dashboard(db: Db, tenantId: string, days: number, outletId
     const count = async (sql: string, params: unknown[] = []) => num((await client.query(sql, params)).rows[0].n);
     const atOutlet = '($1::uuid IS NULL OR outlet_id = $1)';
     const attention = {
-      openOrders: await count(`SELECT COUNT(*) AS n FROM orders WHERE status IN ('new','preparing','ready') AND ${atOutlet}`, [outletId]),
-      pendingPayments: await count(`SELECT COUNT(*) AS n FROM payments p JOIN orders o ON o.id = p.order_id WHERE p.status = 'pending' AND ($1::uuid IS NULL OR o.outlet_id = $1)`, [outletId]),
-      openShifts: access.cash ? await count(`SELECT COUNT(*) AS n FROM cash_shifts WHERE closed_at IS NULL AND ${atOutlet}`, [outletId]) : null,
-      lowStock: access.inventory ? await count(`SELECT COUNT(*) AS n FROM stock_balances b JOIN ingredients i ON i.id = b.ingredient_id WHERE b.qty <= i.reorder_level AND ${atOutlet}`, [outletId]) : null,
-      ordersToApprove: access.purchasing ? await count(`SELECT COUNT(*) AS n FROM purchase_orders WHERE status = 'draft' AND ${atOutlet}`, [outletId]) : null,
+      openOrders: await count(`SELECT COUNT(*) AS n FROM orders WHERE ${MINE} AND status NOT IN ('completed','cancelled') AND ${atOutlet}`, [outletId]),
+      pendingPayments: await count(`SELECT COUNT(*) AS n FROM payments p JOIN orders o ON o.id = p.order_id WHERE p.${MINE} AND p.status = 'pending' AND ($1::uuid IS NULL OR o.outlet_id = $1)`, [outletId]),
+      openShifts: access.cash ? await count(`SELECT COUNT(*) AS n FROM cash_shifts WHERE ${MINE} AND closed_at IS NULL AND ${atOutlet}`, [outletId]) : null,
+      lowStock: access.inventory ? await count(`SELECT COUNT(*) AS n FROM stock_balances b JOIN ingredients i ON i.id = b.ingredient_id WHERE b.${MINE} AND b.qty <= i.reorder_level AND ${atOutlet}`, [outletId]) : null,
+      ordersToApprove: access.purchasing ? await count(`SELECT COUNT(*) AS n FROM purchase_orders WHERE ${MINE} AND status = 'draft' AND ${atOutlet}`, [outletId]) : null,
       overdueInvoices: access.invoices ? await count(
         `SELECT COUNT(*) AS n FROM supplier_invoices i JOIN purchase_orders po ON po.id = i.purchase_order_id
-         WHERE i.due_date < $2::date AND ($1::uuid IS NULL OR po.outlet_id = $1)
+         WHERE i.${MINE} AND i.due_date < $2::date AND ($1::uuid IS NULL OR po.outlet_id = $1)
            AND i.total_minor > COALESCE((SELECT SUM(p.amount_minor) FROM supplier_payments p WHERE p.invoice_id = i.id), 0)`,
         [outletId, today],
       ) : null,
@@ -90,14 +92,14 @@ export async function taxReport(db: Db, tenantId: string, from: string, to: stri
   return withTenant(db, tenantId, async client => {
     const rows = (await client.query(
       `WITH money AS (
-         SELECT order_id, amount_minor AS amount, tax_minor AS tax, service_minor AS service, captured_at AS at FROM payments WHERE status = 'captured'
-         UNION ALL SELECT order_id, -amount_minor, -tax_minor, -service_minor, at FROM refunds
+         SELECT order_id, amount_minor AS amount, tax_minor AS tax, service_minor AS service, captured_at AS at FROM payments WHERE ${MINE} AND status = 'captured'
+         UNION ALL SELECT order_id, -amount_minor, -tax_minor, -service_minor, at FROM refunds WHERE ${MINE}
        ), inside AS (
          SELECT o.outlet_id, o.taxes, o.tax_minor, m.* FROM money m JOIN orders o ON o.id = m.order_id
          WHERE m.at >= ($1::date)::timestamp AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3) AND m.at < ($2::date + 1)::timestamp AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3)
        ), stays AS (
          SELECT b.outlet_id, e.amount_minor AS amount, e.tax_minor AS tax, e.service_minor AS service, e.taxes FROM folio_entries e JOIN bookings b ON b.id = e.booking_id
-         WHERE e.kind IN ('night','extra','adjustment','cancellation') AND COALESCE(e.night, (e.at AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3))::date) BETWEEN $1 AND $2
+         WHERE e.${MINE} AND e.kind IN ('night','extra','adjustment','cancellation') AND COALESCE(e.night, (e.at AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3))::date) BETWEEN $1 AND $2
        ), named AS (
          SELECT false AS rooms, i.outlet_id, e->>'name' AS name, (e->>'bp')::int AS bp, i.tax * (e->>'minor')::numeric / i.tax_minor AS minor FROM inside i CROSS JOIN jsonb_array_elements(i.taxes) e WHERE i.tax_minor > 0
          UNION ALL SELECT true, s.outlet_id, e->>'name', (e->>'bp')::int, (e->>'minor')::numeric FROM stays s CROSS JOIN jsonb_array_elements(s.taxes) e

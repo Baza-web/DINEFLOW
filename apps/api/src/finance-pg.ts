@@ -15,7 +15,7 @@
 //   a real database before this module was written, not assumed from reading the migration.
 import type pg from 'pg';
 import { cashInDrawers } from './restaurant-pg.ts';
-import { withTenant, type Db } from './db.ts';
+import { MINE, withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 
 export type AccountType = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';
@@ -132,7 +132,7 @@ function buildEntry(
 
 export async function findEntryBySourceKey(pool: Db, tenantId: string, sourceKey: string): Promise<JournalEntryRow | undefined> {
   return withTenant(pool, tenantId, async client => {
-    const r = await client.query('SELECT * FROM journal_entries WHERE source_key = $1', [sourceKey]);
+    const r = await client.query(`SELECT * FROM journal_entries WHERE ${MINE} AND source_key = $1`, [sourceKey]);
     if (!r.rows[0]) return undefined;
     return buildEntry(r.rows[0], await linesFor(client, r.rows[0].id));
   });
@@ -149,7 +149,7 @@ export async function lockEntry(pool: Db, tenantId: string, id: string): Promise
 // The most recent `limit` entries, oldest first.
 export async function listEntries(pool: Db, tenantId: string, limit: number): Promise<JournalEntryRow[]> {
   return withTenant(pool, tenantId, async client => {
-    const entries = (await client.query('SELECT * FROM journal_entries ORDER BY number DESC LIMIT $1', [limit])).rows.reverse();
+    const entries = (await client.query(`SELECT * FROM journal_entries WHERE ${MINE} ORDER BY number DESC LIMIT $1`, [limit])).rows.reverse();
     const lines = await client.query(
       'SELECT journal_entry_id, account_id, debit_minor, credit_minor FROM journal_lines WHERE journal_entry_id = ANY($1) ORDER BY id',
       [entries.map(e => e.id)],

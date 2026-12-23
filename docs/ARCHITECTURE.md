@@ -295,6 +295,8 @@ So a stranger can hold up new devices, never one its owner already uses. The dev
 - No currency conversion between a franchisor and franchisee.
 - Moving to a plan with accounts posts the opening entry by itself (§26). Money owed to or by suppliers from before that day is not carried in.
 - A royalty statement or its recorded payment cannot be undone; correct it with a journal entry.
+- **Say the tenant twice.** Row-level security keeps tenants apart, but Postgres cannot use an index for its rule, so a query relying on it alone reads every restaurant's rows. A query on a table that grows, unless it looks up by id, adds `${MINE}` from `db.ts`. Measured on 80,000 orders: creating an order went from 22 to 11 ms and the dashboard from 166 to 44 ms; the gap widens with every restaurant.
+- **When the database is away** the API answers 503, which the web app treats like a lost connection, so tills carry on offline. Nothing waits longer than about 20 seconds.
 
 ## 25. Web app structure
 - `src/App.tsx` holds the list of screens. Each names the plan module and permissions it needs; one that is not allowed is not shown. This is convenience only: the API enforces access.

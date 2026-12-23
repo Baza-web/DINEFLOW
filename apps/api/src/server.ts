@@ -22,8 +22,16 @@ if (passwordProblem(adminPassword, [adminEmail], 12)) { console.error('PLATFORM_
 const admin = await seedPlatform(pool, adminEmail, adminPassword);
 if (process.env.DEMO_SEED === 'true') await seedDemo(pool, admin, need('DEMO_OWNER_PASSWORD'));
 
-const port = Number(process.env.PORT ?? 8080);
-const server = createApp(pool, secret, { corsOrigin: process.env.CORS_ORIGIN, trustedProxies: Number(process.env.TRUSTED_PROXIES ?? 0) });
+const whole = (name: string, otherwise: number) => {
+  const v = process.env[name]?.trim() || String(otherwise);
+  if (!/^\d{1,5}$/.test(v)) { console.error(`${name} must be a whole number, not "${v}"`); process.exit(1); }
+  return Number(v);
+};
+const port = whole('PORT', 8080);
+const corsOrigin = process.env.CORS_ORIGIN?.trim().replace(/\/$/, '');
+if (!corsOrigin) console.warn('CORS_ORIGIN is not set, so the web app cannot use this API from another address.');
+else if (!/^https?:\/\/[^/]+$/.test(corsOrigin)) { console.error(`CORS_ORIGIN must be the address of the web app, such as https://app.example.com, not "${corsOrigin}"`); process.exit(1); }
+const server = createApp(pool, secret, { corsOrigin, trustedProxies: whole('TRUSTED_PROXIES', 0) });
 // Background work. A failure is logged and tried again next time; it never stops the API.
 const every = (minutes: number, name: string, job: () => Promise<unknown>) => {
   let running = false;
@@ -37,7 +45,18 @@ const every = (minutes: number, name: string, job: () => Promise<unknown>) => {
 };
 const jobs = [every(10, 'Night audit', () => chargePastNights(pool)), every(60, 'Monitor', () => runMonitor(pool))];
 
+// Finishes what has started and takes nothing new. Connections are kept open between requests, so each
+// has to be told to go; anything still running after 25 seconds is hanging.
+let stopping = false;
+server.prependListener('request', (_req, res) => { if (stopping) res.setHeader('connection', 'close'); });
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
-  process.on(sig, () => { jobs.forEach(clearInterval); server.close(() => pool.end().finally(() => process.exit(0))); server.closeIdleConnections(); });
+  process.on(sig, () => {
+    if (stopping) return;
+    stopping = true;
+    jobs.forEach(clearInterval);
+    server.close(() => pool.end().finally(() => process.exit(0)));
+    server.closeIdleConnections();
+    setTimeout(() => process.exit(1), 25_000).unref();
+  });
 }
 server.listen(port, () => console.log(`DINEFLOW API listening on :${port}`));

@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { chargesOn, type Charges, type Rates } from './charges.ts';
-import { overlapAs, withPlatform, withTenant, type Db } from './db.ts';
+import { MINE, overlapAs, withPlatform, withTenant, type Db } from './db.ts';
 import { autoPost } from './finance.ts';
 import * as F from './foundation.ts';
 import { resolveGuest, type GuestInput } from './guests-pg.ts';
@@ -272,7 +272,7 @@ export async function createBooking(pool: pg.Pool, ctx: Ctx, input: BookingInput
     // Holding the type makes bookings for it queue up, so each one sees the rooms the last one took.
     const type = wanted && (await client.query('SELECT id, sleeps FROM room_types WHERE id = $1 AND outlet_id = $2 FOR UPDATE', [wanted, input.outletId])).rows[0];
     if (!type) return { error: 'invalid_room' };
-    const dup = (await client.query(`${SELECT} WHERE b.idempotency_key = $1`, [input.idempotencyKey])).rows;
+    const dup = (await client.query(`${SELECT} WHERE b.${MINE} AND b.idempotency_key = $1`, [input.idempotencyKey])).rows;
     if (dup[0]) return { booking: (await viewsOf(client, dup))[0]!, created: false };
     if (arrival < await F.tenantToday(client, ctx.tenantId)) return { error: 'arrival_in_past' };
     if (input.guestsCount > type.sleeps) return { error: 'too_many_guests' };
@@ -385,7 +385,7 @@ async function billChange(db: Db, ctx: Ctx, id: string, key: string, change: (cl
   return withTenant(db, ctx.tenantId, async client => {
     const b = await lockBooking(client, id);
     if (!b) return { error: 'not_found' };
-    const seen = (await client.query('SELECT booking_id FROM folio_entries WHERE idempotency_key = $1', [key])).rows[0];
+    const seen = (await client.query(`SELECT booking_id FROM folio_entries WHERE ${MINE} AND idempotency_key = $1`, [key])).rows[0];
     if (seen) return seen.booking_id === id ? b : { error: 'conflict' };
     return (await change(client, b)) ?? (await getBooking(client, ctx.tenantId, id))!;
   });
@@ -562,7 +562,7 @@ export async function occupancy(db: Db, tenantId: string, q: { outletId: string 
     const daily = (await client.query(
       `SELECT d::date AS date, COUNT(DISTINCT b.room_id)::int AS sold, COALESCE(SUM(n.net_minor) FILTER (WHERE b.id IS NOT NULL), 0) AS revenue
        FROM generate_series($2::date, $3::date, interval '1 day') d
-       LEFT JOIN booking_nights n ON n.night = d::date
+       LEFT JOIN booking_nights n ON n.${MINE} AND n.night = d::date
        LEFT JOIN bookings b ON b.id = n.booking_id AND (b.status IN ('in_house','checked_out') OR (b.status = 'booked' AND d::date >= $4::date)) AND ($1::uuid IS NULL OR b.outlet_id = $1)
        GROUP BY d ORDER BY d`, [q.outletId, q.from, q.to, await F.tenantToday(client, tenantId)])).rows.map(r => ({ date: r.date as string, sold: r.sold as number, revenueMinor: Number(r.revenue) }));
     const sold = daily.reduce((s, d) => s + d.sold, 0), revenueMinor = daily.reduce((s, d) => s + d.revenueMinor, 0);

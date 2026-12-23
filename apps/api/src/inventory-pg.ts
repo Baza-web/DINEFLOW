@@ -15,7 +15,7 @@
 // up-to-date value - the same atomicity discipline as last milestone's tryClaimConsumption,
 // applied here to stock balances instead of order.consumed.
 import type pg from 'pg';
-import { withTenant, type Db } from './db.ts';
+import { MINE, withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 
 export interface IngredientRow { id: string; tenantId: string; name: string; unit: 'g' | 'ml' | 'each'; reorderLevel: number }
@@ -74,7 +74,7 @@ export async function listStock(pool: Db, tenantId: string, outletId: string | n
       `SELECT b.outlet_id AS "outletId", b.ingredient_id AS "ingredientId", i.name, i.unit, b.qty, b.value_minor AS "valueMinor",
               b.last_unit_cost_minor AS "lastUnitCostMinor", i.reorder_level AS "reorderLevel"
        FROM stock_balances b JOIN ingredients i ON i.id = b.ingredient_id
-       WHERE ($1::uuid IS NULL OR b.outlet_id = $1) ORDER BY i.name`,
+       WHERE b.${MINE} AND ($1::uuid IS NULL OR b.outlet_id = $1) ORDER BY i.name`,
       [outletId],
     );
     return r.rows.map(({ reorderLevel, ...row }) => ({
@@ -116,7 +116,7 @@ async function insertMovement(
 
 export async function findMovementByIdempotencyKey(pool: Db, tenantId: string, key: string): Promise<MovementRow | undefined> {
   return withTenant(pool, tenantId, async client => {
-    const r = await client.query(`SELECT ${MOVEMENT_COLS} FROM movements WHERE idempotency_key = $1`, [key]);
+    const r = await client.query(`SELECT ${MOVEMENT_COLS} FROM movements WHERE ${MINE} AND idempotency_key = $1`, [key]);
     return r.rows[0] && toMovement(r.rows[0]);
   });
 }
@@ -124,7 +124,7 @@ export async function findMovementByIdempotencyKey(pool: Db, tenantId: string, k
 // The most recent `limit` movements, oldest first.
 export async function listMovements(pool: Db, tenantId: string, limit: number): Promise<MovementRow[]> {
   return withTenant(pool, tenantId, async client =>
-    (await client.query(`SELECT * FROM (SELECT ${MOVEMENT_COLS} FROM movements ORDER BY at DESC, id DESC LIMIT $1) recent ORDER BY at, id`, [limit])).rows.map(toMovement));
+    (await client.query(`SELECT * FROM (SELECT ${MOVEMENT_COLS} FROM movements WHERE ${MINE} ORDER BY at DESC, id DESC LIMIT $1) recent ORDER BY at, id`, [limit])).rows.map(toMovement));
 }
 
 // The one place a stock balance changes, so that value_minor is always exactly the sum of the
@@ -242,7 +242,7 @@ export async function consumeIngredient(
 // What restating negative stock has added to the cost of goods sold.
 export async function restatedCost(pool: Db, tenantId: string): Promise<number> {
   return withTenant(pool, tenantId, async client =>
-    -Number((await client.query(`SELECT COALESCE(SUM(value_minor), 0) AS v FROM movements WHERE type = 'revaluation'`)).rows[0].v) || 0);
+    -Number((await client.query(`SELECT COALESCE(SUM(value_minor), 0) AS v FROM movements WHERE ${MINE} AND type = 'revaluation'`)).rows[0].v) || 0);
 }
 
 // ---------- Recipes ----------

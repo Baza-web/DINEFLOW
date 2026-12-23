@@ -1,7 +1,7 @@
 // Postgres-backed foundation layer: tenants, plans/subscriptions, org hierarchy,
 // users/roles/permissions, audit log.
 import type pg from 'pg';
-import { withPlatform, withTenant, type Db } from './db.ts';
+import { MINE, withPlatform, withTenant, type Db } from './db.ts';
 import { hashPassword, verifyPassword } from './auth.ts';
 import type { Rates } from './charges.ts';
 
@@ -40,7 +40,7 @@ export async function auditFor(pool: pg.Pool, tenantId: string, opts: { before?:
       `SELECT * FROM (
          SELECT a.id, a.tenant_id, a.user_id, u.email, a.action, a.entity, a.entity_id, a.at
          FROM audit_log a LEFT JOIN users u ON u.id = a.user_id
-         WHERE ($1::bigint IS NULL OR a.id < $1) ORDER BY a.id DESC LIMIT $2
+         WHERE a.${MINE} AND ($1::bigint IS NULL OR a.id < $1) ORDER BY a.id DESC LIMIT $2
        ) recent ORDER BY id`,
       [opts.before ?? null, opts.limit ?? 1000],
     );
@@ -482,7 +482,7 @@ export async function createRole(pool: pg.Pool, ctx: { user: PgUser; tenantId: s
 // including roleIds, which the original spreads from the user record.
 export async function listUsers(pool: pg.Pool, tenantId: string) {
   return withTenant(pool, tenantId, async client => {
-    const users = await client.query('SELECT id, tenant_id AS "tenantId", email, active FROM users ORDER BY email');
+    const users = await client.query(`SELECT id, tenant_id AS "tenantId", email, active FROM users WHERE ${MINE} ORDER BY email`);
     const roles = await client.query(
       `SELECT ur.user_id, ur.role_id FROM user_roles ur JOIN users u ON u.id = ur.user_id WHERE u.tenant_id = $1`,
       [tenantId],

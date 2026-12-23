@@ -1,7 +1,7 @@
 // Tables and reservations. Times are typed and shown as the restaurant's own clock; the database
 // keeps exact moments and refuses two live reservations that overlap on one table.
 import type pg from 'pg';
-import { overlapAs, withTenant, type Db } from './db.ts';
+import { MINE, overlapAs, withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
 import { resolveGuest, type GuestInput } from './guests-pg.ts';
 
@@ -30,7 +30,7 @@ export async function outletsWithTables(db: Db, tenantId: string): Promise<strin
   return withTenant(db, tenantId, async client => (await client.query('SELECT DISTINCT outlet_id FROM dining_tables WHERE active')).rows.map(r => r.outlet_id));
 }
 
-const OPEN_ORDERS = `(SELECT COUNT(*)::int FROM orders o WHERE o.outlet_id = t.outlet_id AND o.type = 'dine_in' AND lower(o.table_label) = lower(t.label) AND o.status NOT IN ('completed','cancelled'))`;
+const OPEN_ORDERS = `(SELECT COUNT(*)::int FROM orders o WHERE o.${MINE} AND o.outlet_id = t.outlet_id AND o.type = 'dine_in' AND lower(o.table_label) = lower(t.label) AND o.status NOT IN ('completed','cancelled'))`;
 
 // The floor as it is now. A table counts as in use when a party is seated at it, or when the till has
 // an unfinished dine-in order for it (guests who walked in).
@@ -82,7 +82,7 @@ export async function reserve(pool: pg.Pool, ctx: Ctx, input: When & { idempoten
   return overlapAs('table_not_free', withTenant(pool, ctx.tenantId, async client => {
     // Reservations for one outlet queue up here, so each sees the tables the last one took.
     if (!(await client.query('SELECT id FROM outlets WHERE id = $1 FOR UPDATE', [input.outletId])).rows[0]) return { error: 'invalid_outlet' };
-    const dup = (await client.query('SELECT id FROM reservations WHERE idempotency_key = $1', [input.idempotencyKey])).rows[0];
+    const dup = (await client.query(`SELECT id FROM reservations WHERE ${MINE} AND idempotency_key = $1`, [input.idempotencyKey])).rows[0];
     if (dup) return { reservation: await get(client, dup.id), created: false };
     const at = await span(client, ctx.tenantId, input);
     if (at.past) return { error: 'time_in_past' };

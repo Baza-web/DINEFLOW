@@ -16,13 +16,26 @@ types.setTypeParser(1082, v => v);
 // of a larger atomic operation (joins the caller's transaction).
 export type Db = pg.Pool | pg.PoolClient;
 
+// Row-level security already limits every query to the tenant, but Postgres cannot use an index for its
+// rule. A query on a table that grows, not looked up by id, says it again in a form it can: `o.${MINE}`.
+export const MINE = `tenant_id = current_setting('app.tenant_id')::uuid`;
+
 const openTenant = new WeakMap<object, string>();
 
+// No request may wait for ever on a database that has stopped answering. The driver's own limit is for
+// when the database cannot even refuse.
+export const STATEMENT_MS = 20_000;
 export function createPool(connectionString: string): pg.Pool {
-  const pool = new Pool({ connectionString, allowExitOnIdle: true });
+  const pool = new Pool({ connectionString, allowExitOnIdle: true, connectionTimeoutMillis: 5000, statement_timeout: STATEMENT_MS, query_timeout: STATEMENT_MS + 3000, keepAlive: true });
   // Without this, a database restart would end the whole process.
   pool.on('error', e => console.error('Lost an idle database connection:', e.message));
   return pool;
+}
+
+// The database is away or not answering, as opposed to refusing what was asked.
+export function databaseAway(e: unknown): boolean {
+  const { code = '', message = '' } = (e ?? {}) as { code?: string; message?: string };
+  return /^(ECONNREFUSED|ECONNRESET|EPIPE|ETIMEDOUT|EHOSTUNREACH|ENOTFOUND|EAI_AGAIN|08...|57P0.|57014|53300)$/.test(code) || /^(Connection terminated|timeout exceeded when trying to connect|Query read timeout|Client has encountered a connection error)/.test(message);
 }
 
 // Superusers and BYPASSRLS roles skip row-level security even when it is FORCEd, which would
@@ -90,7 +103,8 @@ async function transaction<T>(pool: pg.Pool, scope: string, fn: (client: pg.Pool
     return result;
   } catch (e) {
     // If even ROLLBACK fails the connection is unusable: drop it rather than pooling it.
-    await client.query('ROLLBACK').catch((r: Error) => { broken = r; });
+    if (databaseAway(e) && (e as { code?: string }).code !== '57014') broken = e as Error;
+    else await client.query('ROLLBACK').catch((r: Error) => { broken = r; });
     throw e;
   } finally {
     client.release(broken);
