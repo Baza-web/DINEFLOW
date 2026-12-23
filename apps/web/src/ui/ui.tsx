@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Component, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, Search, X, type LucideIcon } from 'lucide-react';
 import { errorText, percent } from '../lib/format';
 
@@ -182,4 +182,13 @@ export function FormDialog({ title, submit, dismiss = 'Cancel', danger, disabled
 export function check<T>(value: T | undefined | false | null | '', message: string): T {
   if (value === undefined || value === false || value === null || value === '') throw new Error(message);
   return value;
+}
+
+// A fault in one screen must not take the whole till down with it.
+export class Guard extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    return this.state.failed ? <Page title="Something went wrong"><Notice>This screen stopped working. Nothing you already saved is lost. <button className="link" onClick={() => location.reload()}>Reload</button></Notice></Page> : this.props.children;
+  }
 }

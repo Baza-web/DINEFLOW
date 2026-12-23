@@ -8,6 +8,7 @@ import { nest } from '../lib/menu';
 import type { TakenPayment } from '../lib/offline';
 import type { Order, OrderPayment, OrderStatus } from '../lib/types';
 import { Sold } from '../ui/dish';
+import { GuestOrders } from '../ui/guests';
 import { Badge, check, Dialog, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, Table, Tabs, toast, useAct } from '../ui/ui';
 import { DiscountDialog } from './Pos';
 
@@ -31,18 +32,19 @@ export function Orders({ parts }: { parts: string[] }) {
   // The list holds the latest orders only; an older one is looked up by its number.
   const older = view === 'all' && /^\d{1,9}$/.test(q) && data && !data.some(o => String(o.number) === q) ? q : '';
   const { data: found } = useLoad(() => (older ? api<Order[]>('GET', `/orders?number=${older}`) : Promise.resolve([])), [older]);
-  const rows = [...(older && found ? found : []), ...(data ?? [])].reverse().filter(o => (!outletId || o.outletId === outletId) && (!q || String(o.number) === q || o.tillRef?.toLowerCase() === q || (o.tableLabel ?? '').toLowerCase().includes(q) || o.lines.some(l => l.name.toLowerCase().includes(q))));
+  const rows = [...(older && found ? found : []), ...(data ?? [])].reverse().filter(o => (!outletId || o.outletId === outletId) && (!q || String(o.number) === q || o.tillRef?.toLowerCase() === q || `${o.tableLabel ?? ''} ${o.guestName ?? ''}`.toLowerCase().includes(q) || o.lines.some(l => l.name.toLowerCase().includes(q))));
 
   return (
     <Page title="Orders" actions={can('pos.order.create') && <a className="button" href="#/pos"><Plus aria-hidden /> New order</a>}>
       <Tabs base="orders" current={view} items={[['open', 'Open'], ['all', 'All']]} />
+      {view === 'open' && <GuestOrders onAccepted={reload} />}
       {!data ? <Loading error={error} retry={reload} /> : <>
-        <div className="toolbar"><SearchBox label="Order number, table or item" value={search} onChange={setSearch} />{view === 'all' && data.length === 200 && <span className="muted">Latest 200 orders. Search a number to find an older one</span>}</div>
+        <div className="toolbar"><SearchBox label="Order number, table, name or item" value={search} onChange={setSearch} />{view === 'all' && data.length === 200 && <span className="muted">Latest 200 orders. Search a number to find an older one</span>}</div>
         {rows.length === 0 ? <Empty icon={ReceiptText} title={q ? 'No matching orders' : view === 'open' ? 'No open orders' : 'No orders yet'}>{!q && 'New orders appear here as soon as they are placed.'}</Empty> : (
           <Table caption="Orders" rows={rows} rowKey={o => o.id} onOpen={o => go(`orders/${view}/${o.id}`)} cols={[
             { head: 'Order', cell: o => `#${o.number}`, under: o => o.tillRef && <small>Taken as {o.tillRef}</small> },
             { head: 'Placed', cell: o => (view === 'open' ? ago(o.createdAt) : dateTime(o.createdAt)) },
-            { head: 'Type', cell: o => orderType(o.type) + (o.tableLabel ? `, table ${o.tableLabel}` : '') },
+            { head: 'Type', cell: o => orderType(o.type) + (o.tableLabel ? `, table ${o.tableLabel}` : o.guestName ? ` for ${o.guestName}` : '') },
             { head: 'Items', cell: o => <span className="clip">{nest(o.lines).map(l => `${l.qty} × ${l.name}`).join(', ')}</span> },
             { head: 'Status', cell: o => <Badge tone={TONE[o.status]}>{words(o.status)}</Badge> },
             { head: 'Payment', cell: o => <PaidBadge o={o} /> },
@@ -71,7 +73,7 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
     <Dialog side title={`Order #${o.number}`} onClose={onClose}>
       <div className="form-body">
         <p className="badges"><Badge tone={TONE[o.status]}>{words(o.status)}</Badge> <PaidBadge o={o} /></p>
-        <p className="muted">{orderType(o.type)}{o.tableLabel && `, table ${o.tableLabel}`} · {nameOf(o.outletId)} · {dateTime(o.createdAt)}</p>
+        <p className="muted">{orderType(o.type)}{o.tableLabel && `, table ${o.tableLabel}`}{o.guestName && ` for ${o.guestName}`} · {nameOf(o.outletId)} · {dateTime(o.createdAt)}</p>
         {o.tillRef && <p className="muted">Taken without internet as {o.tillRef}.</p>}
         {o.note && <Notice tone="info">{o.note}</Notice>}
         <ul className="lines plain">{nest(o.lines).map(l => <li key={l.id}><div><span>{l.qty} × {l.name}</span><Sold line={l} /></div><strong>{money(l.totalMinor)}</strong></li>)}</ul>
@@ -205,7 +207,7 @@ export function Receipt({ o, outlet }: { o: Order; outlet: string }) {
   return createPortal(
     <article className="receipt">
       <h1>{getSession()?.tenantName}</h1>
-      <p>{outlet}<br />Order {o.number ? `#${o.number}` : o.tillRef} · {orderType(o.type)}{o.tableLabel && ` · Table ${o.tableLabel}`}<br />{dateTime(o.createdAt)}</p>
+      <p>{outlet}<br />Order {o.number ? `#${o.number}` : o.tillRef} · {orderType(o.type)}{o.tableLabel && ` · Table ${o.tableLabel}`}{o.guestName && ` · ${o.guestName}`}<br />{dateTime(o.createdAt)}</p>
       <table><tbody>
         {nest(o.lines).map(l => <tr key={l.id}><td>{l.qty} × {l.name}<Sold line={l} /></td><td>{money(l.totalMinor)}</td></tr>)}
         {o.discountMinor > 0 && <tr><td>Discount</td><td>−{money(o.discountMinor)}</td></tr>}

@@ -126,6 +126,16 @@ async function menuOf(client: pg.PoolClient, ids: string[] | null): Promise<Till
   };
 }
 
+// For guests: what is on sale, without where it is made or what it uses.
+export async function publicMenu(client: pg.PoolClient) {
+  const { items, groups } = await menuOf(client, null);
+  return {
+    items: items.filter(i => i.available).map(({ station: _, ...i }) => i),
+    groups: groups.map(g => ({ ...g, choices: g.choices.filter(c => c.available).map(({ uses: _, ...c }) => c) })),
+  };
+}
+export const totalOf = (lines: NewLine[]) => lines.reduce((s, l) => s + l.qty * l.parts.reduce((t, p) => t + p.unitPriceMinor, l.unitPriceMinor), 0);
+
 // A till that loses its connection goes on selling from this copy, so the server keeps it as well.
 export async function menuForTill(pool: Db, tenantId: string): Promise<TillMenu & { id: string }> {
   return withTenant(pool, tenantId, async client => {

@@ -23,5 +23,5 @@ export default defineConfig({
       writeFileSync(`${options.dir}/sw.js`, readFileSync('src/sw.js', 'utf8').replace("'VERSION'", `'${version}'`).replace('/* FILES */', files.map(f => `'${f}'`).join(', ')));
     },
   }],
-  build: { rollupOptions: { input: ['index.html', 'restaurants.html', 'hotels.html'] } },
+  build: { rollupOptions: { input: ['index.html', 'restaurants.html', 'hotels.html', 'order.html'] } },
 });

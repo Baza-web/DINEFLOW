@@ -4,7 +4,7 @@ import type pg from 'pg';
 import { withPlatform, withTenant, type Db } from './db.ts';
 import { hashPassword, verifyPassword } from './auth.ts';
 
-const ACTIVE_STATUSES = new Set(['trial', 'active', 'grace']);
+export const ACTIVE_STATUSES = new Set(['trial', 'active', 'grace']);
 
 export interface PgUser { id: string; tenantId: string | null; email: string; passwordHash: string; active: boolean; sessionsValidFrom: number }
 
@@ -368,7 +368,7 @@ export async function createOutlet(pool: pg.Pool, ctx: { user: PgUser; tenantId:
 }
 
 export async function listOutlets(pool: pg.Pool, tenantId: string) {
-  return withTenant(pool, tenantId, async client => (await client.query('SELECT id, tenant_id AS "tenantId", company_id AS "companyId", brand_id AS "brandId", name FROM outlets ORDER BY name')).rows);
+  return withTenant(pool, tenantId, async client => (await client.query('SELECT id, tenant_id AS "tenantId", company_id AS "companyId", brand_id AS "brandId", name, qr_mode AS "qrMode" FROM outlets ORDER BY name')).rows);
 }
 
 // The current calendar day where the tenant is.

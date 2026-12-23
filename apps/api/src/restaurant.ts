@@ -22,8 +22,10 @@ export interface Deps {
   // one-off parameter, consistent with how `authorize` itself is shared across every module.
   authorizePlatform: (req: IncomingMessage, permission: string) => Promise<PgUser | { status: number; error: string }>;
   send: (res: ServerResponse, status: number, body: unknown) => void;
-  readJson: (req: IncomingMessage) => Promise<Record<string, unknown>>;
+  readJson: (req: IncomingMessage, maxBytes?: number) => Promise<Record<string, unknown>>;
   str: (v: unknown) => string | undefined;
+  // Counts a request, and says whether there were more than `max` with this key in a minute.
+  tooMany: (key: string, max: number) => boolean;
 }
 
 interface Failure { failStatus: number; error: string }

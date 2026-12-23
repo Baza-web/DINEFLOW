@@ -6,6 +6,7 @@ import { changePlan, financeRoutes } from './finance.ts';
 import { procurementRoutes } from './procurement.ts';
 import { restaurantRoutes } from './restaurant.ts';
 import { menuRoutes } from './menu.ts';
+import { qrRoutes } from './qr.ts';
 import { reportRoutes } from './reports.ts';
 import { franchiseRoutes } from './franchise.ts';
 import { diningRoutes } from './dining.ts';
@@ -60,12 +61,12 @@ class HttpError extends Error {
 
 // Malformed input is the caller's fault (400); anything unrecognised is ours (500, logged).
 // Postgres 22P02 = text that isn't a uuid/number, 22003 = number out of range, 22021 = invalid
-// byte sequence, 22008/22007 = impossible date, 22001 = text too long. 23505 = a concurrent duplicate, so 409.
+// byte sequence, 22P05 = a character JSON text cannot hold, 22008/22007 = impossible date, 22001 = text too long. 23505 = a concurrent duplicate, so 409.
 function clientError(e: unknown): { status: number; code: string } | undefined {
   if (e instanceof HttpError) return { status: e.status, code: e.code };
   if (e instanceof SyntaxError) return { status: 400, code: 'bad_request' };
   const pgCode = (e as { code?: string } | null)?.code;
-  if (pgCode && ['22P02', '22003', '22021', '22007', '22008', '22001'].includes(pgCode)) return { status: 400, code: 'bad_request' };
+  if (pgCode && ['22P02', '22P05', '22003', '22021', '22007', '22008', '22001'].includes(pgCode)) return { status: 400, code: 'bad_request' };
   if (pgCode === '23505') return { status: 409, code: 'conflict' };
   return undefined;
 }
@@ -75,12 +76,12 @@ export interface AppOptions { corsOrigin?: string; loginLimit?: number }
 export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}): Server {
   const attempts = new Map<string, { count: number; resetAt: number }>();
   const loginLimit = opts.loginLimit ?? 10;
-  const tooManyAttempts = (key: string) => {
+  const tooManyAttempts = (key: string, max = loginLimit) => {
     const now = Date.now();
     if (attempts.size > 5000) for (const [k, v] of attempts) if (v.resetAt < now) attempts.delete(k);
     const a = attempts.get(key);
     if (!a || a.resetAt < now) { attempts.set(key, { count: 1, resetAt: now + 60_000 }); return false; }
-    return ++a.count > loginLimit;
+    return ++a.count > max;
   };
   // Only failures count: tills sharing one login must not lock each other out. Clearing the
   // counter instead would let a same-email user in another tenant reset it between guesses.
@@ -91,12 +92,12 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
     res.end(JSON.stringify(body));
   };
 
-  const readJson = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
+  const readJson = async (req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> => {
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
       size += (chunk as Buffer).length;
-      if (size > MAX_BODY_BYTES) throw new HttpError(413, 'body_too_large');
+      if (size > maxBytes) throw new HttpError(413, 'body_too_large');
       chunks.push(chunk as Buffer);
     }
     if (size === 0) return {};
@@ -373,7 +374,8 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
         return send(res, 200, rows.reverse().map(r => ({ id: Number(r.id), email: r.email, action: r.action, entity: r.entity, entityId: r.entity_id, at: r.at.getTime() })));
       }
 
-      const deps = { pool, authorize, authorizePlatform, send, readJson, str };
+      const deps = { pool, authorize, authorizePlatform, send, readJson, str, tooMany: tooManyAttempts };
+      if (await qrRoutes(deps, req, res, url)) return;
       if (await menuRoutes(deps, req, res, url.pathname)) return;
       if (await restaurantRoutes(deps, req, res, url.pathname)) return;
       if (await inventoryRoutes(deps, req, res, url)) return;

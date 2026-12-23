@@ -61,11 +61,16 @@ const Restaurants = () => (
       <p>The till asks what you would ask: which size, how spicy, any extras. It adds the price, and the kitchen sees every choice.</p>
       <p>You see only what a cart needs: the till, orders, the kitchen, the cash drawer and your menu. Stock, suppliers and accounts appear when your plan includes them.</p>
     </Feature>
-    <Feature plan="Stock and recipes from the Restaurant plan. Purchasing from Pro." flip title="Know what every plate costs" picture={<Screen name="stock" alt="Stock list for three outlets with quantities, values and low-stock marks" />}>
+    <Feature plan="On every plan, from Street" flip title="Guests order from their own phone" picture={<Screen name="guest" phone alt="A guest's phone showing a kottu cart's menu, with two dishes chosen and the total" />}>
+      <p>Print a code for your counter and, from the Restaurant plan, one for each table. Guests scan it, choose with all the extras, and send the order. There is no app to install.</p>
+      <p>Nothing goes to the kitchen until you accept it. The guest sees when it is accepted, being prepared and ready, and pays you as usual.</p>
+      <p>Prefer to take orders yourself? Let the code show only the menu.</p>
+    </Feature>
+    <Feature plan="Stock and recipes from the Restaurant plan. Purchasing from Pro." title="Know what every plate costs" picture={<Screen name="stock" alt="Stock list for three outlets with quantities, values and low-stock marks" />}>
       <p>Give each dish its recipe once. When the kitchen starts an order, its ingredients come off your stock, so you can see what is running low, what was wasted, and what the ingredients in each dish cost you.</p>
       <p>Orders to suppliers, deliveries and their bills are in the same place. Nobody can approve a purchase they raised themselves.</p>
     </Feature>
-    <Feature plan="From the Pro plan" title="Accounts that keep up with you" picture={<Screen name="finance" height={900} alt="Profit and loss for the month: sales, cost of food, running costs and net profit" />}>
+    <Feature plan="From the Pro plan" flip title="Accounts that keep up with you" picture={<Screen name="finance" height={900} alt="Profit and loss for the month: sales, cost of food, running costs and net profit" />}>
       <p>Each sale, refund, delivery and supplier payment goes into proper double-entry books as it happens. You add rent, wages and other costs. Profit and loss and the balance sheet are ready whenever you look.</p>
       <p>Every hour we compare your books with your sales and stock. If they disagree, our team sees it.</p>
     </Feature>
@@ -75,6 +80,7 @@ const Restaurants = () => (
     <Questions items={[
       ['What do I need to buy?', 'Nothing special. It runs in the web browser of a phone, tablet or computer.'],
       ['What if the internet goes down?', 'Keep selling. Orders and payments are saved on the device and sent when the connection is back. The other screens need the internet.'],
+      ['Can guests pay on their phone?', 'Not yet. They order on their phone and pay your staff.'],
       ['Does it take card payments?', 'It records them. Charge the card on your own terminal, then mark the payment as received.'],
       ['Does it work out tax?', 'Not yet. Prices are entered as the customer pays them.'],
       ['Who can see what?', 'You decide. Each person has their own sign-in, and a role that shows only the screens they need.'],
@@ -101,6 +107,7 @@ const Hotels = () => (
     </Feature>
     <Feature flip title="Tables and reservations too" picture={<Screen name="floor" alt="Restaurant floor: each table with its seats, who is sitting there and what comes next" />}>
       <p>Take a reservation and you are given the smallest table that fits and is free at that time. Seat the party, and the open orders you took for them move too if they change tables.</p>
+      <p>Print a code for each table, and guests can read the menu or send their order from their own phone. Your staff accept it first.</p>
       <p>Guests who have been before are found by name, with how many bookings they have come for.</p>
     </Feature>
     <Feature title="A bill the guest can follow" picture={<Screen name="bill" phone alt="A guest's bill on a phone: each night, restaurant order and payment with its date, then the total and what is left to pay" />}>

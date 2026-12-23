@@ -71,6 +71,7 @@ export function chooseOutlet(id: string) {
   outletListeners.forEach(l => l());
 }
 let known: Outlet[] = [];
+export const chosenOutlet = () => (known.some(o => o.id === chosen) ? chosen : '');
 let knownTo: string | undefined;
 export async function loadOutlets() {
   // The last person's outlets must not show, even for a moment, to the next.

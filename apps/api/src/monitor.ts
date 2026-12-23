@@ -61,6 +61,8 @@ const CHECKS: Check[] = [
     SELECT o.tenant_id, 'Order #' || o.number AS example FROM orders o
     LEFT JOIN (SELECT order_id, SUM(qty * unit_price_minor) AS value FROM order_lines GROUP BY order_id) l ON l.order_id = o.id
     WHERE o.subtotal_minor <> COALESCE(l.value, 0) OR o.total_minor <> o.subtotal_minor - o.discount_minor` },
+  { code: 'guest_order', about: 'Every guest order that was accepted became an order for the same amount', sql: `
+    SELECT q.tenant_id, 'Order #' || o.number AS example FROM qr_orders q JOIN orders o ON o.id = q.order_id WHERE o.subtotal_minor <> q.total_minor OR o.outlet_id <> q.outlet_id OR o.tenant_id <> q.tenant_id` },
   { code: 'order_overpaid', about: 'No order has more money taken than its total, or more refunded than paid', sql: `
     SELECT o.tenant_id, 'Order #' || o.number AS example FROM orders o
     JOIN LATERAL (SELECT COALESCE(SUM(amount_minor), 0) AS paid FROM payments WHERE order_id = o.id AND status = 'captured') p ON true

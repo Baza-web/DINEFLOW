@@ -1,6 +1,9 @@
 import { ApiError, getSession } from './api';
 
-const currency = () => getSession()?.currency ?? 'USD';
+// A guest's page has no session, only a place.
+let placeCurrency: string | undefined;
+export const setCurrency = (code: string) => { placeCurrency = code; };
+const currency = () => placeCurrency ?? getSession()?.currency ?? 'USD';
 const zone = () => getSession()?.timezone;
 
 // Amounts are typed with a decimal point, so they are shown with one too, even where the browser's
@@ -91,6 +94,14 @@ const MESSAGES: Record<string, string> = {
   orders_not_paid: 'An order for this table is not paid yet.',
   reservation_closed: 'This reservation is already finished.',
   invalid_reservation: 'This party is no longer at the table. Start the order again without them.',
+  code_not_found: 'This code is no longer in use. Ask the staff.',
+  ordering_closed: 'Orders from phones are switched off right now. Please order with the staff.',
+  menu_changed: 'The menu or a price has just changed. Look at your order again, then send it.',
+  too_many_waiting: 'Several orders from this code are still waiting for an answer. Please ask the staff.',
+  name_needed: 'Enter your name, so we can call you when it is ready.',
+  guest_order_changed: 'The menu or a price has changed since the guest sent this. Decline it and ask them to order again.',
+  guest_order_gone: 'This order is no longer waiting. The guest took it back, or someone else answered it.',
+  guest_party_left: 'The guests who sent this have left the table. Decline it.',
   bad_request: 'Some details are missing or not valid. Check the form and try again.',
   conflict: 'That already exists or was changed by someone else. Refresh and try again.',
   internal_error: 'Something went wrong on our side and nothing was saved. Try again.',

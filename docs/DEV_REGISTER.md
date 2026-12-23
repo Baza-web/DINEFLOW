@@ -21,6 +21,7 @@ Statuses: Not Started · Partially Implemented · Tested · Requires Configurati
 | Finance | Double-entry ledger with automatic posting, profit and loss, balance sheet, journal, expenses, reversals | Tested |
 | Franchise | Flat and banded royalties with a minimum, booked by both sides | Tested |
 | Hotel | Room types, seasonal and weekend prices, bookings, check-in and out, moves and longer stays, guest bills, orders signed to the room, housekeeping with supplies, occupancy | Tested |
+| Ordering from the guest's phone | QR codes per table and counter, menu only or ordering, staff accept or decline, live progress for the guest, printable sheet | Tested |
 | Reservations | Tables by area, best-fitting free table, seat, move, no-show, returning guests | Tested |
 | Monitor | Hourly check of every tenant's books, stock, cash and bookings | Tested |
 | Demo data | A cart, a restaurant group, a hotel and a franchisee (`npm run demo`) | Partially Implemented (run by hand; checked by the monitor) |
@@ -37,7 +38,7 @@ Statuses: Not Started · Partially Implemented · Tested · Requires Configurati
 | WhatsApp, SMS, email, delivery platforms, AI features | Credentials (G4) |
 | Tax and VAT, payroll | Rules confirmed by a professional in each country (G5) |
 | Online room booking, booking sites (OTA), door locks | Provider accounts (G4) |
-| Employees and HR, shifts and rotas, loyalty, online ordering | – |
+| Employees and HR, shifts and rotas, loyalty, ordering for delivery from a website | – |
 | Batches and expiry dates, production and central kitchen | – |
 | Bank reconciliation, period close, several currencies in one tenant | – |
 | Access limited to one outlet or brand per user | – |

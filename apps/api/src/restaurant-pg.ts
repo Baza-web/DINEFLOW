@@ -6,14 +6,14 @@
 import type pg from 'pg';
 import { withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
-import { checkParts, keptMenu, partsOf, priceLines, writeParts, type LineInput, type Part, type PartInput, type TakenChoice, type Use } from './menu-pg.ts';
+import { checkParts, keptMenu, partsOf, priceLines, totalOf, writeParts, type LineInput, type Part, type PartInput, type TakenChoice, type Use } from './menu-pg.ts';
 
 export interface MenuItemRow { id: string; tenantId: string; name: string; category: string; station: string; available: boolean; priceMinor: number; prices: { priceMinor: number; at: number }[]; parts: Part[] }
 // A combo is one line with its price, then a line for each part with only what that part adds.
 export interface OrderLineRow { id: string; itemId: string; name: string; unitPriceMinor: number; qty: number; station: string; choices: Omit<TakenChoice, 'uses'>[]; note: string | null; partOf: string | null; comboName?: string }
 export interface OrderRow {
   id: string; tenantId: string; number: number; outletId: string; type: string; idempotencyKey: string;
-  tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null;
+  tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null; guestName: string | null;
   lines: OrderLineRow[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; totalMinor: number;
   status: string; consumed: boolean; costMinor: number | null;
   history: { status: string; by: string; at: number }[];
@@ -22,7 +22,7 @@ export interface OrderRow {
   paidMinor: number; pendingMinor: number;
 }
 export interface OrderPayment { id: string; method: string; amountMinor: number; refundedMinor: number; status: 'pending' | 'captured' | 'voided'; bookingId: string | null; createdAt: number }
-export interface TicketRow { id: string; tenantId: string; orderId: string; outletId: string; station: string; status: string; lines: OrderLineRow[]; orderNumber: number; orderType: string; tableLabel: string | null; note: string | null; createdAt: number }
+export interface TicketRow { id: string; tenantId: string; orderId: string; outletId: string; station: string; status: string; lines: OrderLineRow[]; orderNumber: number; orderType: string; tableLabel: string | null; guestName: string | null; note: string | null; createdAt: number }
 export interface PaymentRow { id: string; tenantId: string; orderId: string; method: string; amountMinor: number; status: 'pending' | 'captured' | 'voided'; idempotencyKey: string }
 
 const LINE = 'l.id, l.order_id, l.ticket_id, l.item_id, l.name, l.unit_price_minor, l.qty, l.station, l.choices, l.note, l.part_of';
@@ -115,7 +115,7 @@ async function viewsOf(client: pg.PoolClient, orders: any[]): Promise<OrderRow[]
     const total = (status: string) => own.reduce((s, p) => (p.status === status ? s + p.amountMinor - p.refundedMinor : s), 0);
     return {
       id: o.id, tenantId: o.tenant_id, number: Number(o.number), outletId: o.outlet_id, type: o.type, idempotencyKey: o.idempotency_key,
-      tableLabel: o.table_label, note: o.note, createdAt: ms(o.created_at), tillRef: o.till_ref,
+      tableLabel: o.table_label, note: o.note, createdAt: ms(o.created_at), tillRef: o.till_ref, guestName: o.guest_name,
       subtotalMinor: Number(o.subtotal_minor), discountMinor: Number(o.discount_minor), discountReason: o.discount_reason, totalMinor: Number(o.total_minor),
       status: o.status, consumed: o.consumed, costMinor: o.cost_minor === null ? null : Number(o.cost_minor),
       lines: (lines.get(o.id) ?? []).map(toLine),
@@ -161,7 +161,7 @@ export async function listOrders(pool: Db, tenantId: string, opts: { open: boole
 export async function createOrder(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
-  input: { idempotencyKey: string; outletId: string; type: string; items: LineInput[]; tableLabel?: string; note?: string; reservationId?: string; discount?: { amountMinor: number; reason: string }; offline?: { menuId: string; at: Date; ref: string }; totalMinor?: number },
+  input: { idempotencyKey: string; outletId: string; type: string; items: LineInput[]; tableLabel?: string; note?: string; reservationId?: string; discount?: { amountMinor: number; reason: string }; offline?: { menuId: string; at: Date; ref: string }; totalMinor?: number; guestName?: string },
 ): Promise<OrderRow | { error: 'sale_too_old' | 'total_changed' | 'invalid_outlet' | 'invalid_reservation' | 'invalid_item' | 'invalid_choice' | 'discount_exceeds_total' }> {
   return withTenant(pool, ctx.tenantId, async client => {
     const outlet = await client.query('SELECT id FROM outlets WHERE id = $1', [input.outletId]);
@@ -180,7 +180,7 @@ export async function createOrder(
     if (input.offline && !kept) return { error: 'sale_too_old' as const };
     const lines = await priceLines(client, input.items, kept);
     if ('error' in lines) return lines;
-    const subtotalMinor = lines.reduce((s, l) => s + l.qty * l.parts.reduce((t, p) => t + p.unitPriceMinor, l.unitPriceMinor), 0);
+    const subtotalMinor = totalOf(lines);
     const discountMinor = input.discount?.amountMinor ?? 0;
     if (discountMinor > subtotalMinor) return { error: 'discount_exceeds_total' as const };
     // The till had an older price. The customer has to hear the new total before anything is made.
@@ -195,9 +195,9 @@ export async function createOrder(
     const number = Number(seq.rows[0].number);
 
     const o = await client.query(
-      `INSERT INTO orders (tenant_id, number, outlet_id, type, idempotency_key, subtotal_minor, discount_minor, discount_reason, total_minor, table_label, note, reservation_id, status, till_ref, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'new',$13, COALESCE($14::timestamptz, now())) RETURNING *`,
-      [ctx.tenantId, number, input.outletId, input.type, input.idempotencyKey, subtotalMinor, discountMinor, input.discount?.reason ?? null, subtotalMinor - discountMinor, tableLabel, input.note ?? null, partyId, input.offline?.ref ?? null, input.offline?.at ?? null],
+      `INSERT INTO orders (tenant_id, number, outlet_id, type, idempotency_key, subtotal_minor, discount_minor, discount_reason, total_minor, table_label, note, reservation_id, status, till_ref, created_at, guest_name)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'new',$13, COALESCE($14::timestamptz, now()), $15) RETURNING *`,
+      [ctx.tenantId, number, input.outletId, input.type, input.idempotencyKey, subtotalMinor, discountMinor, input.discount?.reason ?? null, subtotalMinor - discountMinor, tableLabel, input.note ?? null, partyId, input.offline?.ref ?? null, input.offline?.at ?? null, input.guestName ?? null],
     );
     const orderId = o.rows[0].id;
 
@@ -494,7 +494,7 @@ export async function closeShift(pool: Db, ctx: { user: F.PgUser; tenantId: stri
 // ---------- KDS tickets ----------
 const TICKET_SELECT = `
   SELECT t.id, t.tenant_id AS "tenantId", t.order_id AS "orderId", t.station, t.status,
-         o.outlet_id AS "outletId", o.number AS "orderNumber", o.type AS "orderType", o.table_label AS "tableLabel", o.note, o.created_at AS "createdAt"
+         o.outlet_id AS "outletId", o.number AS "orderNumber", o.type AS "orderType", o.table_label AS "tableLabel", o.guest_name AS "guestName", o.note, o.created_at AS "createdAt"
   FROM kds_tickets t JOIN orders o ON o.id = t.order_id`;
 
 async function ticketViews(client: pg.PoolClient, rows: any[]): Promise<TicketRow[]> {

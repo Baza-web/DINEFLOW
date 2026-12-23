@@ -34,7 +34,7 @@ export function Kitchen() {
                   <h2>#{t.orderNumber}</h2>
                   <Badge tone={min >= 20 ? 'bad' : min >= 10 ? 'warn' : 'neutral'}><Clock aria-hidden /> {min} min{min >= 20 && ', late'}</Badge>
                 </header>
-                <p className="muted">{t.tableLabel ? `Table ${t.tableLabel}` : orderType(t.orderType)} · {words(t.station)}{!outletId && outlets.length > 1 && ` · ${nameOf(t.outletId)}`}</p>
+                <p className="muted">{t.tableLabel ? `Table ${t.tableLabel}` : orderType(t.orderType)}{t.guestName && ` for ${t.guestName}`} · {words(t.station)}{!outletId && outlets.length > 1 && ` · ${nameOf(t.outletId)}`}</p>
                 <ul>{t.lines.map(l => <li key={l.id}><b>{l.qty}</b><div>{l.name}{l.comboName && <small className="muted">part of {l.comboName}</small>}<Details choices={l.choices} note={l.note} each /></div></li>)}</ul>
                 {t.note && <Notice tone="info">{t.note}</Notice>}
                 {can('kds.ticket.update') && <button className={t.status === 'new' ? 'ghost big' : 'big'} disabled={busy} onClick={() => move(t)}>{t.status === 'new' ? 'Start cooking' : 'Ready'}</button>}

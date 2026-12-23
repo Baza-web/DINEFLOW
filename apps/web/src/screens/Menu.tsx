@@ -8,11 +8,17 @@ import type { Ingredient, MenuItem, RecipeVersion, Stock } from '../lib/types';
 import { readUses, Uses, type UseLine } from '../ui/dish';
 import { check, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Table, Tabs, toast } from '../ui/ui';
 import { Options } from './MenuOptions';
+import { QrCodes } from './QrCodes';
 
 export const showsRecipes = () => hasModule('inventory') && can('inv.ingredient.view');
-const Sections = ({ at }: { at: string }) => <Tabs base="menu" current={at} items={[['items', 'Items'], ['options', 'Options']]} />;
+const Sections = ({ at }: { at: string }) => <Tabs base="menu" current={at} items={[['items', 'Items'], ['options', 'Options'], ...(can('org.outlet.view') ? [['codes', 'QR codes'] as [string, string]] : [])]} />;
 
 export function Menu({ parts }: { parts: string[] }) {
+  if (parts[0] === 'codes') return <QrCodes tabs={<Sections at="codes" />} />;
+  return <Dishes parts={parts} />;
+}
+
+function Dishes({ parts }: { parts: string[] }) {
   const { data: card, error, reload } = useLoad(loadMenu, []);
   if (!card) return <Page title="Menu"><Loading error={error} retry={reload} /></Page>;
   return parts[0] === 'options' ? <Options card={card} reload={reload} tabs={<Sections at="options" />} /> : <Items card={card} reload={reload} />;

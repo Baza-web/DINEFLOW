@@ -20,6 +20,16 @@ export const Sold = ({ line }: { line: ReturnType<typeof nest>[number] }) => <>
   <Details choices={line.choices} note={line.note} />
 </>;
 
+// What a guest asked for, as they and whoever accepts it see it.
+export interface AskedLine { name: string; qty: number; unitPriceMinor: number; note: string | null; choices: { name: string; priceMinor: number }[]; parts: AskedLine[] }
+export function Asks({ lines }: { lines: AskedLine[] }) {
+  return <ul className="lines plain">{lines.map((l, i) => {
+    const each = l.unitPriceMinor + l.parts.reduce((s, p) => s + p.unitPriceMinor, 0);
+    const named = (x: AskedLine, id: string): ReturnType<typeof nest>[number] => ({ ...x, id, itemId: '', station: '', partOf: null, totalMinor: 0, choices: x.choices.map(c => ({ ...c, group: '' })), parts: x.parts.map((p, n) => named(p, `${n}`)) });
+    return <li key={i}><div><span>{l.qty} × {l.name}</span><Sold line={named(l, `${i}`)} /></div><strong>{money(each * l.qty)}</strong></li>;
+  })}</ul>;
+}
+
 export function Stepper({ name, qty, min = 0, disabled, onChange }: { name: string; qty: number; min?: number; disabled?: boolean; onChange: (qty: number) => void }) {
   return (
     <div className="stepper">

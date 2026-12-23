@@ -1,11 +1,13 @@
-import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Armchair, Banknote, BedDouble, BookOpen, Building2, ChefHat, CircleUserRound, Handshake, History, Landmark, LayoutDashboard, Menu as MenuIcon, Package, Plus, ReceiptText, Truck, Users, type LucideIcon } from 'lucide-react';
 import { can, getSession, hasModule, post, renewSession, setSession, useSession, type Session } from './lib/api';
 import { chooseOutlet, loadOutlets, useOutlets, useRoute } from './lib/hooks';
 import { errorText, plural, words } from './lib/format';
 import { useSales } from './lib/offline';
+import { useGuestPolling } from './lib/guests';
+import { GuestNotice } from './ui/guests';
 import { ConnectionNotice, useSender } from './ui/unsent';
-import { check, Dialog, Field, FormDialog, Loading, Notice, Page, Toasts, toast } from './ui/ui';
+import { check, Dialog, Field, FormDialog, Guard, Loading, Notice, Page, Toasts, toast } from './ui/ui';
 import { Activity, Franchise, Organisation } from './screens/Business';
 import { Cash } from './screens/Cash';
 import { Dashboard } from './screens/Dashboard';
@@ -61,6 +63,7 @@ function Workspace({ session }: { session: Session }) {
   const { parts } = useRoute();
   const { outlets } = useOutlets();
   useSender();
+  useGuestPolling();
   const [ready, setReady] = useState(false);
   const [problem, setProblem] = useState('');
   const [sheet, setSheet] = useState<'more' | 'account' | null>(null);
@@ -104,6 +107,7 @@ function Workspace({ session }: { session: Session }) {
       </header>
       <main ref={main} tabIndex={-1}>
         {ready && <ConnectionNotice />}
+        {ready && !(screen?.id === 'orders' && parts[1] !== 'all') && <GuestNotice />}
         {problem ? <Notice>{problem} <button className="link" onClick={load}>Try again</button></Notice>
           : !ready ? <Loading retry={load} />
             : screen ? <Guard key={screen.id}>{screen.show(parts.slice(1))}</Guard>
@@ -165,13 +169,4 @@ function ChangePassword({ onClose }: { onClose: () => void }) {
       <Field label="New password" hint="At least 8 characters"><input type="password" autoComplete="new-password" value={next} onChange={e => setNext(e.target.value)} /></Field>
     </FormDialog>
   );
-}
-
-// A fault in one screen must not take the whole till down with it.
-class Guard extends Component<{ children: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
-  static getDerivedStateFromError() { return { failed: true }; }
-  render() {
-    return this.state.failed ? <Page title="Something went wrong"><Notice>This screen stopped working. Nothing you already saved is lost. <button className="link" onClick={() => location.reload()}>Reload</button></Notice></Page> : this.props.children;
-  }
 }

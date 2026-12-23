@@ -1,4 +1,4 @@
-export interface Outlet { id: string; name: string; brandId: string | null; companyId: string | null }
+export interface Outlet { id: string; name: string; brandId: string | null; companyId: string | null; qrMode: 'off' | 'menu' | 'order' }
 export interface MenuItem { id: string; name: string; category: string; station: string; available: boolean; priceMinor: number; parts: ComboPart[] }
 export interface ComboPart { id: string; name: string; items: { itemId: string; extraMinor: number }[] }
 export interface Choice { id: string; name: string; priceMinor: number; available: boolean; uses?: { ingredientId: string; qty: number }[] }
@@ -7,13 +7,13 @@ export interface OrderLine { id: string; itemId: string; name: string; unitPrice
 export interface OrderPayment { id: string; method: string; amountMinor: number; refundedMinor: number; status: 'pending' | 'captured' | 'voided'; createdAt: number }
 export type OrderStatus = 'new' | 'preparing' | 'ready' | 'completed' | 'cancelled';
 export interface Order {
-  id: string; number: number; outletId: string; type: string; status: OrderStatus; tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null;
+  id: string; number: number; outletId: string; type: string; status: OrderStatus; tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null; guestName: string | null;
   lines: OrderLine[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; totalMinor: number;
   history: { status: string; by: string; at: number }[]; payments: OrderPayment[]; paidMinor: number; pendingMinor: number;
 }
 export interface Ticket {
   id: string; orderId: string; outletId: string; station: string; status: 'new' | 'preparing'; orderNumber: number; orderType: string;
-  tableLabel: string | null; note: string | null; createdAt: number; lines: OrderLine[];
+  tableLabel: string | null; guestName: string | null; note: string | null; createdAt: number; lines: OrderLine[];
 }
 export interface Shift {
   id: string; outletId: string; openedBy: string; openedAt: number; openingFloatMinor: number; closedBy: string | null; closedAt: number | null;

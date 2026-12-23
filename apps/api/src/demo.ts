@@ -310,6 +310,13 @@ for (const [b, o] of [[urban, urban.outlets[0]!], [hotel, hotel.outlets[1]!]] as
   const due = (await b.own('GET', `/dining/reservations?outletId=${o.id}&date=${today()}`)).filter((r: { status: string }) => r.status === 'booked');
   for (const r of due.slice(0, 2)) if (await unless(['table_occupied'], b.own('POST', `/dining/reservations/${r.id}/seat`))) await order(b, o, { type: 'dine_in', reservationId: r.id });
 }
+// Codes that guests scan, with an order from a phone waiting at each.
+for (const [b, o, name, table, dishes] of [[cart, cart.outlets[0]!, 'Kasun', null, [['Egg Roti', 3], ['Ginger Beer', 1]]], [urban, urban.outlets[0]!, undefined, '3', [['Lamprais', 2], ['King Coconut', 2]]], [hotel, hotel.outlets[1]!, undefined, '5', [['Seafood Fried Rice', 1], ['Lime Soda', 2]]]] as [Business, Outlet, string | undefined, string | null, [string, number][]][]) {
+  const { codes } = await b.own('POST', `/qr/outlets/${o.id}`, { mode: 'order' });
+  const items = dishes.map(([dish, qty]) => ({ itemId: b.ids[b.dishes.findIndex(d => d[0] === dish)], qty }));
+  const totalMinor = dishes.reduce((s, [dish, qty]) => s + qty * b.dishes.find(d => d[0] === dish)![2] * 100, 0);
+  await b.own('POST', `/guest/${codes.find((c: { table: string | null }) => c.table === table).code}/orders`, { ...key(), items, totalMinor, guestName: name });
+}
 await urban.manager('POST', '/purchase-orders', { supplierId: urban.suppliers[2]!.id, outletId: urban.outlets[1]!.id, lines: [{ ingredientId: urban.stock['Fresh milk']!.id, qty: 20000, totalMinor: 920000 }] });
 
 const agreement = await admin('POST', '/franchise/agreements', { franchisorTenantId: urban.tenantId, franchiseeTenantId: partner.tenantId, royaltyModel: 'flat', flatRateBp: 600, minimumGuaranteedMinor: 2_500_000 });

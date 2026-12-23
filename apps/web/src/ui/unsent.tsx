@@ -12,7 +12,7 @@ import { Sold } from './dish';
 import { Badge, Dialog, FormDialog, Notice, toast } from './ui';
 
 const asOrder = (s: Sale): Order => ({
-  ...s.view, id: s.key, number: 0, tillRef: s.ref, status: 'new', createdAt: s.soldAt, history: [],
+  ...s.view, id: s.key, number: 0, tillRef: s.ref, guestName: null, status: 'new', createdAt: s.soldAt, history: [],
   payments: s.payment ? [{ id: s.payment.key, method: s.payment.method, amountMinor: s.payment.amountMinor, refundedMinor: 0, status: 'captured', createdAt: s.soldAt }] : [],
   paidMinor: s.payment?.amountMinor ?? 0, pendingMinor: 0,
 });
