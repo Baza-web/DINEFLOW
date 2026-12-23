@@ -25,7 +25,7 @@ export interface TierRow { tierOrder: number; salesFromMinor: number; salesToMin
 export interface AgreementRow {
   id: string; franchisorTenantId: string; franchiseeTenantId: string; status: 'active' | 'terminated';
   royaltyModel: RoyaltyModel; basis: 'gross_sales'; flatRateBp: number | null; minimumGuaranteedMinor: number | null;
-  createdBy: string; createdAt: number; tiers: TierRow[];
+  startsOn: string; endsOn: string | null; createdBy: string; createdAt: number; tiers: TierRow[];
 }
 export interface AgreementWithRole extends AgreementRow { role: 'franchisor' | 'franchisee'; counterpartName: string }
 export interface RoyaltyStatementRow {
@@ -33,23 +33,24 @@ export interface RoyaltyStatementRow {
   computedRoyaltyMinor: number; royaltyDueMinor: number; status: 'computed' | 'invoiced' | 'paid';
   computedBy: string; computedAt: number;
 }
-export interface StatementWithRole extends RoyaltyStatementRow { role: 'franchisor' | 'franchisee' }
+// paidOn: when this side says it was paid.
+export interface StatementWithRole extends RoyaltyStatementRow { role: 'franchisor' | 'franchisee'; paidOn: string | null }
 
-type AgreementErr = { error: 'same_tenant' | 'unknown_tenant' | 'invalid_flat_rate' | 'flat_model_has_no_tiers' | 'tiered_model_has_no_flat_rate' | 'invalid_tiers' | 'currencies_differ' | 'active_agreement_exists' };
-type ComputeErr = { error: 'not_found' | 'forbidden' | 'agreement_not_active' | 'franchisee_finance_module_required' | 'period_not_finished' | 'period_already_computed' };
+type AgreementErr = { error: 'same_tenant' | 'unknown_tenant' | 'invalid_flat_rate' | 'flat_model_has_no_tiers' | 'tiered_model_has_no_flat_rate' | 'invalid_tiers' | 'currencies_differ' | 'active_agreement_exists' | 'overlaps_earlier_agreement' };
+type ComputeErr = { error: 'not_found' | 'forbidden' | 'outside_agreement' | 'franchisee_finance_module_required' | 'period_not_finished' | 'period_already_computed' };
 
 function toTier(r: { tier_order: number; sales_from_minor: string; sales_to_minor: string | null; rate_bp: number }): TierRow {
   return { tierOrder: r.tier_order, salesFromMinor: Number(r.sales_from_minor), salesToMinor: r.sales_to_minor === null ? null : Number(r.sales_to_minor), rateBp: r.rate_bp };
 }
 function toAgreement(
-  r: { id: string; franchisor_tenant_id: string; franchisee_tenant_id: string; status: string; royalty_model: string; basis: string; flat_rate_bp: number | null; minimum_guaranteed_minor: string | null; created_by: string; created_at: string },
+  r: { id: string; franchisor_tenant_id: string; franchisee_tenant_id: string; status: string; royalty_model: string; basis: string; flat_rate_bp: number | null; minimum_guaranteed_minor: string | null; starts_on: string; ends_on: string | null; created_by: string; created_at: string },
   tiers: TierRow[],
 ): AgreementRow {
   return {
     id: r.id, franchisorTenantId: r.franchisor_tenant_id, franchiseeTenantId: r.franchisee_tenant_id,
     status: r.status as 'active' | 'terminated', royaltyModel: r.royalty_model as RoyaltyModel, basis: r.basis as 'gross_sales',
     flatRateBp: r.flat_rate_bp, minimumGuaranteedMinor: r.minimum_guaranteed_minor === null ? null : Number(r.minimum_guaranteed_minor),
-    createdBy: r.created_by, createdAt: new Date(r.created_at).getTime(), tiers,
+    startsOn: r.starts_on, endsOn: r.ends_on, createdBy: r.created_by, createdAt: new Date(r.created_at).getTime(), tiers,
   };
 }
 function toStatement(r: { id: string; agreement_id: string; period_start: string; period_end: string; gross_sales_minor: string; computed_royalty_minor: string; royalty_due_minor: string; status: string; computed_by: string; computed_at: string }): RoyaltyStatementRow {
@@ -89,7 +90,7 @@ function validateTiers(tiers: TierInput[]): boolean {
 export async function createAgreement(
   pool: pg.Pool,
   admin: F.PgUser,
-  input: { franchisorTenantId: string; franchiseeTenantId: string; royaltyModel: RoyaltyModel; flatRateBp?: number; minimumGuaranteedMinor?: number; tiers?: TierInput[] },
+  input: { franchisorTenantId: string; franchiseeTenantId: string; royaltyModel: RoyaltyModel; flatRateBp?: number; minimumGuaranteedMinor?: number; tiers?: TierInput[]; startsOn?: string },
 ): Promise<AgreementRow | AgreementErr> {
   if (input.franchisorTenantId === input.franchiseeTenantId) return { error: 'same_tenant' };
   if (input.royaltyModel === 'flat') {
@@ -102,7 +103,7 @@ export async function createAgreement(
   if (input.minimumGuaranteedMinor !== undefined && (!Number.isSafeInteger(input.minimumGuaranteedMinor) || input.minimumGuaranteedMinor < 0)) return { error: 'invalid_tiers' };
 
   return withPlatform(pool, async client => {
-    const t = await client.query('SELECT id, currency FROM tenants WHERE id = ANY($1::uuid[])', [[input.franchisorTenantId, input.franchiseeTenantId]]);
+    const t = await client.query('SELECT id, currency, (now() AT TIME ZONE timezone)::date AS today FROM tenants WHERE id = ANY($1::uuid[])', [[input.franchisorTenantId, input.franchiseeTenantId]]);
     if (t.rows.length !== 2) return { error: 'unknown_tenant' as const };
     // Royalties are worked out in the franchisee's currency and booked by both sides. Nothing here
     // converts between currencies yet, so both must use the same one.
@@ -113,11 +114,15 @@ export async function createAgreement(
       [input.franchisorTenantId, input.franchiseeTenantId],
     );
     if (existing.rows[0]) return { error: 'active_agreement_exists' as const };
+    const startsOn = input.startsOn ?? t.rows.find(x => x.id === input.franchiseeTenantId.toLowerCase())!.today as string;
+    // The same sales must not fall under two agreements.
+    const overlaps = await client.query('SELECT 1 FROM franchise_agreements WHERE franchisor_tenant_id = $1 AND franchisee_tenant_id = $2 AND ends_on >= $3', [input.franchisorTenantId, input.franchiseeTenantId, startsOn]);
+    if (overlaps.rows[0]) return { error: 'overlaps_earlier_agreement' as const };
 
     const r = await client.query(
-      `INSERT INTO franchise_agreements (franchisor_tenant_id, franchisee_tenant_id, royalty_model, flat_rate_bp, minimum_guaranteed_minor, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-      [input.franchisorTenantId, input.franchiseeTenantId, input.royaltyModel, input.flatRateBp ?? null, input.minimumGuaranteedMinor ?? null, admin.id],
+      `INSERT INTO franchise_agreements (franchisor_tenant_id, franchisee_tenant_id, royalty_model, flat_rate_bp, minimum_guaranteed_minor, created_by, starts_on)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [input.franchisorTenantId, input.franchiseeTenantId, input.royaltyModel, input.flatRateBp ?? null, input.minimumGuaranteedMinor ?? null, admin.id, startsOn],
     );
     const agreementId = r.rows[0].id;
     const tiers: TierRow[] = [];
@@ -134,6 +139,27 @@ export async function createAgreement(
     await F.log(client, { tenantId: input.franchisorTenantId, userId: admin.id, action: 'franchise.agreement.create', entity: 'franchise_agreement', entityId: agreementId });
     await F.log(client, { tenantId: input.franchiseeTenantId, userId: admin.id, action: 'franchise.agreement.create', entity: 'franchise_agreement', entityId: agreementId });
     return toAgreement(r.rows[0], tiers);
+  });
+}
+
+// For the platform administrator, who sets agreements up and ends them.
+export async function allAgreements(pool: pg.Pool) {
+  return withPlatform(pool, async client => (await client.query(
+    `SELECT a.id, r.name AS franchisor, e.name AS franchisee, a.status, a.starts_on AS "startsOn", a.ends_on AS "endsOn"
+     FROM franchise_agreements a JOIN tenants r ON r.id = a.franchisor_tenant_id JOIN tenants e ON e.id = a.franchisee_tenant_id ORDER BY a.status, a.created_at DESC`)).rows);
+}
+
+// Sets the last day of an agreement. Royalties can still be worked out up to that day.
+export async function endAgreement(pool: pg.Pool, admin: F.PgUser, id: string, endsOn: string): Promise<{ error: 'not_found' | 'agreement_ended' | 'before_start' | 'already_billed_past_that' } | { id: string; endsOn: string }> {
+  return withPlatform(pool, async client => {
+    const a = (await client.query('SELECT * FROM franchise_agreements WHERE id = $1 FOR UPDATE', [id])).rows[0];
+    if (!a) return { error: 'not_found' as const };
+    if (a.status !== 'active') return { error: 'agreement_ended' as const };
+    if (endsOn < a.starts_on) return { error: 'before_start' as const };
+    if ((await client.query('SELECT 1 FROM royalty_statements WHERE agreement_id = $1 AND period_end > $2', [id, endsOn])).rows[0]) return { error: 'already_billed_past_that' as const };
+    await client.query(`UPDATE franchise_agreements SET status = 'terminated', ends_on = $2 WHERE id = $1`, [id, endsOn]);
+    for (const tenantId of [a.franchisor_tenant_id, a.franchisee_tenant_id]) await F.log(client, { tenantId, userId: admin.id, action: 'franchise.agreement.end', entity: 'franchise_agreement', entityId: id });
+    return { id, endsOn };
   });
 }
 
@@ -215,8 +241,7 @@ export async function computeRoyaltyStatement(
   pool: pg.Pool,
   ctx: { user: F.PgUser; tenantId: string },
   agreementId: string,
-  periodStart: string,
-  periodEnd: string,
+  month: string, // YYYY-MM
 ): Promise<RoyaltyStatementRow | ComputeErr> {
   const agreement = await withTenant(pool, ctx.tenantId, async client => {
     const r = await client.query('SELECT * FROM franchise_agreements WHERE id = $1', [agreementId]);
@@ -225,7 +250,12 @@ export async function computeRoyaltyStatement(
   });
   if (!agreement) return { error: 'not_found' };
   if (agreement.franchisorTenantId !== ctx.tenantId) return { error: 'forbidden' };
-  if (agreement.status !== 'active') return { error: 'agreement_not_active' };
+  // Bands and the minimum are for a calendar month. The first and last month may be shorter.
+  const first = `${month}-01`, days = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5)), 0)).getUTCDate(), last = `${month}-${days}`;
+  const periodStart = agreement.startsOn > first ? agreement.startsOn : first;
+  const periodEnd = agreement.endsOn && agreement.endsOn < last ? agreement.endsOn : last;
+  if (periodStart > periodEnd) return { error: 'outside_agreement' };
+  const covered = Number(periodEnd.slice(8)) - Number(periodStart.slice(8)) + 1;
 
   // Auto-posting to the franchisee's ledger only happens when its plan includes finance
   // (see finance.ts's autoPost) - without that, account 4000 would simply never accumulate
@@ -238,7 +268,8 @@ export async function computeRoyaltyStatement(
   return withTenant(pool, ctx.tenantId, async client => {
     // Statements are permanent, so two for the same days would bill the same sales twice. The lock
     // makes simultaneous requests for one agreement take turns.
-    await client.query('SELECT 1 FROM franchise_agreements WHERE id = $1 FOR UPDATE', [agreementId]);
+    const { ends_on: endsOn } = (await client.query('SELECT ends_on FROM franchise_agreements WHERE id = $1 FOR UPDATE', [agreementId])).rows[0];
+    if (endsOn !== agreement.endsOn) return { error: 'outside_agreement' as const }; // it was ended a moment ago
     const overlap = await client.query('SELECT 1 FROM royalty_statements WHERE agreement_id = $1 AND period_start <= $3 AND period_end >= $2', [agreementId, periodStart, periodEnd]);
     if (overlap.rows[0]) return { error: 'period_already_computed' as const };
 
@@ -246,7 +277,7 @@ export async function computeRoyaltyStatement(
     const computedRoyaltyMinor = agreement.royaltyModel === 'flat'
       ? royaltyForFlat(agreement.flatRateBp!, grossSalesMinor)
       : royaltyForTiers(agreement.tiers, grossSalesMinor);
-    const royaltyDueMinor = Math.max(computedRoyaltyMinor, agreement.minimumGuaranteedMinor ?? 0);
+    const royaltyDueMinor = Math.max(computedRoyaltyMinor, Math.round((agreement.minimumGuaranteedMinor ?? 0) * covered / days));
 
     const r = await client.query(
       `INSERT INTO royalty_statements (agreement_id, period_start, period_end, gross_sales_minor, computed_royalty_minor, royalty_due_minor, computed_by)
@@ -273,12 +304,31 @@ export async function computeRoyaltyStatement(
 export async function listStatementsForTenant(pool: pg.Pool, tenantId: string): Promise<StatementWithRole[]> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(
-      `SELECT rs.*, fa.franchisor_tenant_id
+      `SELECT rs.*, fa.franchisor_tenant_id, p.paid_on
        FROM royalty_statements rs JOIN franchise_agreements fa ON fa.id = rs.agreement_id
+       LEFT JOIN royalty_settlements p ON p.statement_id = rs.id AND p.tenant_id = $1
        WHERE fa.franchisor_tenant_id = $1 OR fa.franchisee_tenant_id = $1
        ORDER BY rs.computed_at`,
       [tenantId],
     );
-    return r.rows.map(row => ({ ...toStatement(row), role: row.franchisor_tenant_id === tenantId ? 'franchisor' as const : 'franchisee' as const }));
+    return r.rows.map(row => ({ ...toStatement(row), role: row.franchisor_tenant_id === tenantId ? 'franchisor' as const : 'franchisee' as const, paidOn: row.paid_on }));
+  });
+}
+
+// Each side says for itself that the money moved, and only its own books change.
+export async function settleStatement(pool: pg.Pool, ctx: { user: F.PgUser; tenantId: string }, id: string, paidOn: string, account: '1000' | '1020'): Promise<{ error: 'not_found' | 'nothing_due' | 'already_settled' | 'date_in_future' | 'before_period_end' } | { id: string; paidOn: string }> {
+  return withTenant(pool, ctx.tenantId, async client => {
+    const s = (await client.query('SELECT rs.*, fa.franchisor_tenant_id FROM royalty_statements rs JOIN franchise_agreements fa ON fa.id = rs.agreement_id WHERE rs.id = $1', [id])).rows[0];
+    if (!s) return { error: 'not_found' as const };
+    const due = Number(s.royalty_due_minor);
+    if (!due) return { error: 'nothing_due' as const };
+    if (paidOn > await F.tenantToday(client, ctx.tenantId)) return { error: 'date_in_future' as const };
+    if (paidOn <= s.period_end) return { error: 'before_period_end' as const };
+    const added = await client.query('INSERT INTO royalty_settlements (statement_id, tenant_id, paid_on, by) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', [id, ctx.tenantId, paidOn, ctx.user.id]);
+    if (!added.rowCount) return { error: 'already_settled' as const };
+    const [dr, cr] = s.franchisor_tenant_id === ctx.tenantId ? [account, '1100'] : ['2200', account];
+    await autoPost(client, ctx.tenantId, `Royalty ${s.period_start} to ${s.period_end} paid`, 'royalty_paid', `royalty_paid:${id}`, ctx.user.id, [[dr, 'dr', due], [cr, 'cr', due]], paidOn);
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'royalty.paid', entity: 'royalty_statement', entityId: id });
+    return { id, paidOn };
   });
 }

@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from 'react';
-import { AlertTriangle, CheckCircle2, Plus, RefreshCw, Store, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Handshake, Plus, RefreshCw, Store, Trash2 } from 'lucide-react';
 import { api, post } from '../lib/api';
-import { ago, count, dateTime, decimals, parseMoney, plural, words } from '../lib/format';
+import { ago, count, dateTime, day, decimals, parseMoney, plural, today, words } from '../lib/format';
 import { useLoad, useRoute } from '../lib/hooks';
-import type { Monitor, Plan, Tenant } from '../lib/types';
+import type { AnyAgreement, Monitor, Plan, Tenant } from '../lib/types';
 import { Badge, check, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, Stat, Table, Tabs, toast, useAct } from '../ui/ui';
 
 const STATUSES = ['trial', 'active', 'payment_pending', 'past_due', 'grace', 'suspended', 'cancelled', 'expired'];
@@ -12,20 +12,18 @@ const WORKING = new Set(['trial', 'active', 'grace']);
 const price = (p: Plan) => (p.priceUsdCents === null ? 'Not for sale' : `$${count(p.priceUsdCents / 100)} a month`);
 
 export function Platform() {
-  const tab = useRoute().parts[1] === 'health' ? 'health' : 'restaurants';
+  const at = useRoute().parts[1], tab = at === 'health' || at === 'franchise' ? at : 'restaurants';
   const { data, error, reload } = useLoad(async () => { const [tenants, plans] = await Promise.all([api<Tenant[]>('GET', '/platform/tenants'), api<Plan[]>('GET', '/platform/plans')]); return { tenants, plans }; }, []);
   const [search, setSearch] = useState('');
-  const [doing, setDoing] = useState<'new' | 'franchise' | Tenant | null>(null);
-  const tabs = <Tabs base="platform" current={tab} items={[['restaurants', 'Restaurants'], ['health', 'Health']]} />;
+  const [doing, setDoing] = useState<'new' | Tenant | null>(null);
+  const tabs = <Tabs base="platform" current={tab} items={[['restaurants', 'Restaurants'], ['franchise', 'Franchise agreements'], ['health', 'Health']]} />;
+  if (tab === 'franchise') return <Agreements tabs={tabs} tenants={data?.tenants ?? []} />;
   if (tab === 'health') return <Health tabs={tabs} />;
   if (!data) return <Page title="Restaurants">{tabs}<Loading error={error} retry={reload} /></Page>;
   const { tenants, plans } = data;
   const rows = tenants.filter(t => `${t.name} ${t.country}`.toLowerCase().includes(search.trim().toLowerCase())).reverse();
   return (
-    <Page title="Restaurants" sub="Every restaurant and hotel on DINEFLOW" actions={<>
-      {tenants.length > 1 && <button className="ghost" onClick={() => setDoing('franchise')}>New franchise agreement</button>}
-      <button onClick={() => setDoing('new')}><Plus aria-hidden /> Add restaurant</button>
-    </>}>
+    <Page title="Restaurants" sub="Every restaurant and hotel on DINEFLOW" actions={<button onClick={() => setDoing('new')}><Plus aria-hidden /> Add restaurant</button>}>
       {tabs}
       {tenants.length === 0 ? <Empty icon={Store} title="No restaurants yet">Add the first one and give its owner their sign-in details.</Empty> : <>
         <div className="stats">{plans.map(p => <Stat key={p.code} label={p.name} value={count(tenants.filter(t => t.plan === p.code).length)} note={price(p)} />)}<Stat label="Not working" value={count(tenants.filter(t => !WORKING.has(t.status)).length)} /></div>
@@ -37,9 +35,33 @@ export function Platform() {
         ]} />
       </>}
       {doing === 'new' && <NewTenant plans={plans} onClose={() => setDoing(null)} onDone={reload} />}
-      {doing === 'franchise' && <NewAgreement tenants={tenants} onClose={() => setDoing(null)} />}
       {doing && typeof doing === 'object' && <EditTenant t={doing} plans={plans} onClose={() => setDoing(null)} onDone={reload} />}
     </Page>
+  );
+}
+
+function Agreements({ tabs, tenants }: { tabs: ReactNode; tenants: Tenant[] }) {
+  const { data, error, reload } = useLoad(() => api<AnyAgreement[]>('GET', '/franchise/all-agreements'), []);
+  const [doing, setDoing] = useState<'new' | AnyAgreement | null>(null);
+  return (
+    <Page title="Franchise agreements" sub="Who pays a royalty to whom. Both sides see it, and the franchisor works the royalty out each month." actions={tenants.length > 1 && <button onClick={() => setDoing('new')}><Plus aria-hidden /> New agreement</button>}>
+      {tabs}
+      {!data ? <Loading error={error} retry={reload} /> : data.length === 0 ? <Empty icon={Handshake} title="No agreements yet">Add one once both businesses are on DINEFLOW.</Empty> : <Table caption="Franchise agreements" rows={data} rowKey={a => a.id} cols={[
+        { head: 'Franchisor', cell: a => a.franchisor }, { head: 'Franchisee', cell: a => a.franchisee }, { head: 'From', cell: a => day(a.startsOn) }, { head: 'Last day', cell: a => (a.endsOn ? day(a.endsOn) : '–') },
+        { head: '', cell: a => a.status === 'active' && <button className="ghost small" onClick={() => setDoing(a)}>End agreement</button> },
+      ]} />}
+      {doing === 'new' && <NewAgreement tenants={tenants} onClose={() => setDoing(null)} onDone={reload} />}
+      {doing && doing !== 'new' && <EndAgreement a={doing} onClose={() => setDoing(null)} onDone={reload} />}
+    </Page>
+  );
+}
+function EndAgreement({ a, onClose, onDone }: { a: AnyAgreement; onClose: () => void; onDone: () => Promise<void> }) {
+  const [endsOn, setEndsOn] = useState(today());
+  return (
+    <FormDialog danger title="End this agreement?" submit="End agreement" dismiss="Keep it" onClose={onClose} onSubmit={async () => { await post(`/franchise/agreements/${a.id}/end`, { endsOn: check(endsOn, 'Choose the last day.') }); await onDone(); toast('Agreement ended'); }}>
+      <p>{a.franchisee} owes {a.franchisor} no royalty on sales after the last day. Months up to then can still be worked out. This cannot be undone.</p>
+      <Field label="Last day"><input data-autofocus type="date" value={endsOn} min={a.startsOn} onChange={e => setEndsOn(e.target.value)} /></Field>
+    </FormDialog>
   );
 }
 
@@ -87,8 +109,9 @@ function NewTenant({ plans, onClose, onDone }: { plans: Plan[]; onClose: () => v
 function EditTenant({ t, plans, onClose, onDone }: { t: Tenant; plans: Plan[]; onClose: () => void; onDone: () => Promise<void> }) {
   const [plan, setPlan] = useState(t.plan ?? '');
   const [status, setStatus] = useState(t.status);
+  const [owner, setOwner] = useState<string | null>(null);
   const stops = WORKING.has(t.status) && !WORKING.has(status);
-  return (
+  return <>
     <FormDialog title={t.name} submit="Save changes" danger={stops} disabled={plan === t.plan && status === t.status} onClose={onClose} onSubmit={async () => {
       if (plan !== t.plan) await post(`/platform/tenants/${t.id}/subscription`, { planCode: plan });
       if (status !== t.status) await post(`/platform/tenants/${t.id}/status`, { status });
@@ -97,12 +120,25 @@ function EditTenant({ t, plans, onClose, onDone }: { t: Tenant; plans: Plan[]; o
       <Field label="Plan"><select value={plan} onChange={e => setPlan(e.target.value)}>{plans.map(p => <option key={p.code} value={p.code}>{p.name}, {price(p)}</option>)}</select></Field>
       <Field label="Status"><select value={status} onChange={e => setStatus(e.target.value)}>{STATUSES.map(s => <option key={s} value={s}>{words(s)}</option>)}</select></Field>
       {stops && <p>Everyone at {t.name} loses access straight away. Their data is kept.</p>}
+      {t.owners.map(email => <p key={email}>Owner: {email} <button type="button" className="link" onClick={() => setOwner(email)}>Give a new password</button></p>)}
       <p className="muted">Account ID {t.id}</p>
+    </FormDialog>
+    {owner && <OwnerPassword t={t} email={owner} onClose={() => setOwner(null)} />}
+  </>;
+}
+
+function OwnerPassword({ t, email, onClose }: { t: Tenant; email: string; onClose: () => void }) {
+  const [password, setPassword] = useState('');
+  return (
+    <FormDialog title="New password for the owner" submit="Set password" onClose={onClose} onSubmit={async () => { await post(`/platform/tenants/${t.id}/owner-password`, { email, password }); toast('Password set'); }}>
+      <p>First make sure that you are really talking to the owner of {t.name}. {email} is signed out everywhere and signs in with this password.</p>
+      <Field label="New password" hint="At least 8 characters. Ask them to change it after signing in."><input data-autofocus type="password" autoComplete="new-password" value={password} onChange={e => setPassword(e.target.value)} /></Field>
     </FormDialog>
   );
 }
 
-function NewAgreement({ tenants, onClose }: { tenants: Tenant[]; onClose: () => void }) {
+function NewAgreement({ tenants, onClose, onDone }: { tenants: Tenant[]; onClose: () => void; onDone: () => Promise<void> }) {
+  const [startsOn, setStartsOn] = useState(today());
   const [franchisor, setFranchisor] = useState('');
   const [franchisee, setFranchisee] = useState('');
   const [model, setModel] = useState<'flat' | 'tiered'>('flat');
@@ -124,19 +160,20 @@ function NewAgreement({ tenants, onClose }: { tenants: Tenant[]; onClose: () => 
         from = to ?? from;
         return tier;
       }) };
-      await post('/franchise/agreements', { franchisorTenantId: franchisor, franchiseeTenantId: franchisee, royaltyModel: model, ...terms, ...(minimum.trim() ? { minimumGuaranteedMinor: check(parseMoney(minimum, places), 'Enter the minimum as an amount.') } : {}) });
-      toast('Agreement created');
+      await post('/franchise/agreements', { franchisorTenantId: franchisor, franchiseeTenantId: franchisee, royaltyModel: model, startsOn: check(startsOn, 'Choose the first day.'), ...terms, ...(minimum.trim() ? { minimumGuaranteedMinor: check(parseMoney(minimum, places), 'Enter the minimum as an amount.') } : {}) });
+      await onDone(); toast('Agreement created');
     }}>
       {pick('Franchisor (receives the royalty)', franchisor, setFranchisor)}{pick('Franchisee (pays it)', franchisee, setFranchisee)}
+      <Field label="First day" hint="Sales count from this day"><input type="date" value={startsOn} onChange={e => setStartsOn(e.target.value)} /></Field>
       <Segmented label="Royalty type" value={model} options={[['flat', 'One rate'], ['tiered', 'Rate by sales band']]} onChange={setModel} />
       {model === 'flat' ? <Field label="Percent of sales"><input inputMode="decimal" value={rate} onChange={e => setRate(e.target.value)} /></Field> : <>
         {tiers.map((t, i) => <div className="pair" key={i}>
-          {i < tiers.length - 1 ? <Field label="Sales up to"><input inputMode="decimal" value={t.to} onChange={e => setTiers(ts => ts.map((x, j) => (j === i ? { ...x, to: e.target.value } : x)))} /></Field> : <Field label="Sales up to"><input disabled value="Everything above" /></Field>}
+          {i < tiers.length - 1 ? <Field label="Sales in a month up to"><input inputMode="decimal" value={t.to} onChange={e => setTiers(ts => ts.map((x, j) => (j === i ? { ...x, to: e.target.value } : x)))} /></Field> : <Field label="Sales in a month up to"><input disabled value="Everything above" /></Field>}
           <Field label="Percent"><input inputMode="decimal" value={t.rate} onChange={e => setTiers(ts => ts.map((x, j) => (j === i ? { ...x, rate: e.target.value } : x)))} /></Field>
         </div>)}
         <div className="row-buttons"><button type="button" className="link" onClick={() => setTiers(ts => [{ to: '', rate: ts[0]!.rate }, ...ts])}><Plus aria-hidden /> Add band</button>{tiers.length > 2 && <button type="button" className="link" onClick={() => setTiers(ts => ts.slice(1))}><Trash2 aria-hidden /> Remove first band</button>}</div>
       </>}
-      <Field label="Minimum each period (optional)" hint="Due even when the percentage comes to less"><input inputMode="decimal" value={minimum} onChange={e => setMinimum(e.target.value)} /></Field>
+      <Field label="Minimum each month (optional)" hint="Due even when the percentage comes to less"><input inputMode="decimal" value={minimum} onChange={e => setMinimum(e.target.value)} /></Field>
     </FormDialog>
   );
 }

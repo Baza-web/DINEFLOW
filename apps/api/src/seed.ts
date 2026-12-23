@@ -18,9 +18,13 @@ export const DEFAULT_PLANS: F.Plan[] = [
   { code: 'enterprise', name: 'Enterprise', priceUsdCents: 150000, modules: ['organisation', 'pos', 'dining', 'inventory', 'procurement', 'finance', 'hotel', 'franchise'], limits: {} },
 ];
 
+export const PLATFORM_PERMISSIONS = ['platform.tenant.manage'];
 export async function seedPlatform(pool: pg.Pool, email: string, password: string): Promise<F.PgUser> {
   await F.seedPlans(pool, DEFAULT_PLANS);
-  return F.seedPlatformAdmin(pool, email, password, ['platform.tenant.manage']);
+  // Only the first start makes an administrator, so a changed setting never leaves a second one behind.
+  const [admin] = await F.platformAdmins(pool);
+  if (admin && admin.email.toLowerCase() !== email.toLowerCase()) console.warn('PLATFORM_ADMIN_EMAIL is not the administrator in the database. To change it, run: npm run admin');
+  return admin ?? F.seedPlatformAdmin(pool, email, password, PLATFORM_PERMISSIONS);
 }
 
 // Fictional demo group for demonstrations and training only. Org hierarchy (tenant,

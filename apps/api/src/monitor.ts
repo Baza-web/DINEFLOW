@@ -11,7 +11,7 @@ interface Check { code: string; about: string; sql: string }
 const LEDGER = `ledger AS (SELECT a.tenant_id, a.code, SUM(l.debit_minor - l.credit_minor) AS net FROM journal_lines l JOIN accounts a ON a.id = l.account_id GROUP BY a.tenant_id, a.code)`;
 // When a tenant's books began: at the plan change that turned them on, or else at the first entry.
 // (Sources left out can carry an earlier date than the day they were posted.)
-const BOOKS = `books AS (SELECT s.tenant_id, COALESCE(s.books_since, MIN(e.at)) AS since FROM subscriptions s JOIN plan_modules m ON m.plan_id = s.plan_id AND m.module = 'finance' JOIN journal_entries e ON e.tenant_id = s.tenant_id WHERE e.source NOT IN ('manual','reversal','royalty','room_night') GROUP BY s.tenant_id, s.books_since)`;
+const BOOKS = `books AS (SELECT s.tenant_id, COALESCE(s.books_since, MIN(e.at)) AS since FROM subscriptions s JOIN plan_modules m ON m.plan_id = s.plan_id AND m.module = 'finance' JOIN journal_entries e ON e.tenant_id = s.tenant_id WHERE e.source NOT IN ('manual','reversal','royalty','royalty_paid','room_night') GROUP BY s.tenant_id, s.books_since)`;
 const FOLIO = `folio AS (SELECT b.tenant_id, b.id, b.number, b.status, COALESCE(SUM(f.amount_minor), 0) AS balance FROM bookings b LEFT JOIN folio_entries f ON f.booking_id = b.id GROUP BY b.id)`;
 
 // Every query returns one row per fault: tenant_id and a short, readable example.

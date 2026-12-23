@@ -1,15 +1,40 @@
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
 
 export function hashPassword(password: string): string {
   const salt = randomBytes(16);
   return `${salt.toString('hex')}:${scryptSync(password, salt, 32).toString('hex')}`;
 }
 
-export function verifyPassword(password: string, stored: string): boolean {
+// Off the main thread, so that many sign-ins at once do not hold up every other request.
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const [saltHex, hashHex] = stored.split(':');
   const expected = Buffer.from(hashHex, 'hex');
-  const actual = scryptSync(password, Buffer.from(saltHex, 'hex'), 32);
+  const actual = await promisify<string, Buffer, number, Buffer>(scrypt)(password, Buffer.from(saltHex, 'hex'), 32);
   return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+
+// Checked when nobody has the email, so that the answer takes as long as for a wrong password.
+export const NOBODY = hashPassword(randomBytes(16).toString('hex'));
+
+const COMMON = /^(pass(word|w0rd|code)|p[a@]ss?w[o0]rd|qwert\w*|asdf\w*|zxcv\w*|1q2w3e\w*|abc+|abcd\w*|welcome|admin(istrator)?|iloveyou|letmein|sunshine|princess|football|cricket|baseball|monkey|dragon|master|superman|srilanka|colombo|dineflow|restaurant|hotel|changeme|secret)?[\d\W_]*$/i;
+export function passwordProblem(password: unknown, own: (string | undefined)[] = [], min = 8): 'password_too_short' | 'password_too_common' | undefined {
+  if (typeof password !== 'string' || password.length < min) return 'password_too_short';
+  const bare = (s: string) => s.toLowerCase().replace(/[^a-z]/g, '');
+  const mine = own.flatMap(o => (o ? [o, o.split('@')[0]!] : [])).map(bare).filter(o => o.length > 2);
+  // Numbers and signs alone are tried first by anyone who guesses, unless there are very many.
+  if ((COMMON.test(password) && !/^[\d\W_]{14,}$/.test(password)) || /^(.)\1+$/.test(password) || mine.includes(bare(password))) return 'password_too_common';
+  return undefined;
+}
+
+// Given to a device once someone has signed in there. It opens nothing: it only means that strangers
+// guessing at an account cannot lock out the devices its owner already uses.
+const deviceSeal = (id: string, userId: string, secret: string) => createHmac('sha256', secret).update(`device|${id}|${userId}`).digest('base64url');
+export const newDevice = (userId: string, secret: string) => { const id = randomBytes(9).toString('base64url'); return `${id}.${deviceSeal(id, userId, secret)}`; };
+export function isDevice(device: unknown, userId: string, secret: string): device is string {
+  if (typeof device !== 'string') return false;
+  const [id = '', seal = ''] = device.split('.'), given = Buffer.from(seal), expected = Buffer.from(deviceSeal(id, userId, secret));
+  return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
 export interface Claims {

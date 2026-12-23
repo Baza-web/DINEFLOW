@@ -122,7 +122,7 @@ test('late cash counts on the day and in the drawer it was taken', async () => {
 test('a late sale never changes a period whose royalty is already worked out', async () => {
   const t = await setup('f4'), boss = await setup('f4-boss');
   const agreement = (await withPlatform(pool, async c => (await c.query(
-    `INSERT INTO franchise_agreements (franchisor_tenant_id, franchisee_tenant_id, royalty_model, basis, flat_rate_bp, created_by) SELECT $1, $2, 'flat', 'gross_sales', 500, id FROM users WHERE tenant_id = $1 LIMIT 1 RETURNING id, created_by`, [boss.tenantId, t.tenantId])).rows[0]));
+    `INSERT INTO franchise_agreements (franchisor_tenant_id, franchisee_tenant_id, royalty_model, basis, flat_rate_bp, created_by, starts_on) SELECT $1, $2, 'flat', 'gross_sales', 500, id, '2020-01-01' FROM users WHERE tenant_id = $1 LIMIT 1 RETURNING id, created_by`, [boss.tenantId, t.tenantId])).rows[0]));
   await withPlatform(pool, c => c.query(`INSERT INTO royalty_statements (agreement_id, period_start, period_end, gross_sales_minor, computed_royalty_minor, royalty_due_minor, computed_by) VALUES ($1, $2, $3, 0, 0, 0, $4)`, [agreement.id, day(5 * DAY), day(2 * DAY), agreement.created_by]));
   const [covered, after] = [(await t.sell({}, 3 * DAY)).body, (await t.sell({}, DAY)).body];
   for (const o of [covered, after]) assert.equal((await t.pay(o.id)).status, 201);

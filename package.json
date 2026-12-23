@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node apps/api/src/server.ts",
     "migrate": "node scripts/migrate.mjs",
+    "admin": "node apps/api/src/admin.ts",
     "demo": "node apps/api/src/demo.ts",
     "test": "node scripts/test-with-db.mjs",
     "test:nodb": "node --test apps/api/test/*.test.ts",

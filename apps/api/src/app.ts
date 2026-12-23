@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type pg from 'pg';
-import { signToken, verifyToken } from './auth.ts';
+import { isDevice, newDevice, NOBODY, passwordProblem, signToken, verifyPassword, verifyToken } from './auth.ts';
 import { inventoryRoutes } from './inventory.ts';
 import { changePlan, financeRoutes } from './finance.ts';
 import { procurementRoutes } from './procurement.ts';
@@ -22,7 +22,7 @@ export const OWNER_PERMISSIONS = [
   'org.outlet.view', 'org.outlet.create', 'org.outlet.update', 'iam.role.view', 'iam.role.create',
   'iam.user.view', 'iam.user.create', 'iam.user.deactivate', 'iam.audit.view',
   'menu.item.view', 'menu.item.create', 'menu.item.update', 'menu.item.price',
-  'pos.order.view', 'pos.order.create', 'pos.order.status', 'pos.order.discount',
+  'pos.order.view', 'pos.order.create', 'pos.order.status', 'pos.order.discount', 'pos.order.void',
   'pos.payment.create', 'pos.payment.verify', 'pos.payment.refund',
   'pos.shift.view', 'pos.shift.manage', 'report.sales.view',
   'kds.ticket.view', 'kds.ticket.update',
@@ -49,7 +49,6 @@ type Denied = { status: number; error: string };
 // renews its own, up to one long working day after the person signed in.
 const TOKEN_SECONDS = 8 * 3600;
 const SESSION_SECONDS = 16 * 3600;
-const MIN_PASSWORD = 8;
 
 const MAX_BODY_BYTES = 1_000_000;
 
@@ -66,21 +65,30 @@ function clientError(e: unknown): { status: number; code: string } | undefined {
   if (e instanceof HttpError) return { status: e.status, code: e.code };
   if (e instanceof SyntaxError) return { status: 400, code: 'bad_request' };
   const pgCode = (e as { code?: string } | null)?.code;
+  if (pgCode === 'ERR_INVALID_URL') return { status: 400, code: 'bad_request' };
   if (pgCode && ['22P02', '22P05', '22003', '22021', '22007', '22008', '22001'].includes(pgCode)) return { status: 400, code: 'bad_request' };
   if (pgCode === '23505') return { status: 409, code: 'conflict' };
   return undefined;
 }
 
-export interface AppOptions { corsOrigin?: string; loginLimit?: number }
+// trustedProxies: how many proxies stand in front of the API. Each adds the address it was called from to
+// X-Forwarded-For; anything further left was written by the caller and proves nothing.
+export interface AppOptions { corsOrigin?: string; loginLimit?: number; trustedProxies?: number }
 
 export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}): Server {
   const attempts = new Map<string, { count: number; resetAt: number }>();
   const loginLimit = opts.loginLimit ?? 10;
-  const tooManyAttempts = (key: string, max = loginLimit) => {
+  const addressOf = (req: IncomingMessage) => {
+    const hops = opts.trustedProxies ?? 0;
+    const a = (hops > 0 && String(req.headers['x-forwarded-for'] ?? '').split(',').at(-hops)?.trim()) || req.socket.remoteAddress || '';
+    // One IPv6 customer has a whole block of addresses.
+    return a.includes(':') && !a.includes('.') ? a.split(':').slice(0, 4).join(':') : a;
+  };
+  const tooManyAttempts = (key: string, max = loginLimit, windowMs = 60_000) => {
     const now = Date.now();
     if (attempts.size > 5000) for (const [k, v] of attempts) if (v.resetAt < now) attempts.delete(k);
     const a = attempts.get(key);
-    if (!a || a.resetAt < now) { attempts.set(key, { count: 1, resetAt: now + 60_000 }); return false; }
+    if (!a || a.resetAt < now) { attempts.set(key, { count: 1, resetAt: now + windowMs }); return false; }
     return ++a.count > max;
   };
   // Only failures count: tills sharing one login must not lock each other out. Clearing the
@@ -88,7 +96,7 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
   const attemptSucceeded = (key: string) => { const a = attempts.get(key); if (a) a.count--; };
 
   const send = (res: ServerResponse, status: number, body: unknown) => {
-    res.writeHead(status, { 'content-type': 'application/json' });
+    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
     res.end(JSON.stringify(body));
   };
 
@@ -163,21 +171,28 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
       if (route === 'GET /health') return send(res, 200, { ok: true });
 
       if (route === 'POST /auth/login') {
-        const { tenantId, email, password } = await readJson(req);
+        const { tenantId, email, password, device } = await readJson(req);
         if (typeof email !== 'string' || email.length > 254) return send(res, 401, { error: 'invalid_credentials' });
         // Taken before the password is checked, so a password change in the meantime ends this session.
         const startedAt = Date.now();
-        const key = `${req.socket.remoteAddress}|${email.toLowerCase()}`;
-        if (tooManyAttempts(key)) return send(res, 429, { error: 'too_many_attempts' });
         // Accept a tenant id, or an exact, unique tenant name (for the login form).
         const scope: string | null | undefined = tenantId === 'platform' ? null : str(tenantId);
         const user = scope !== undefined && str(email) ? await F.findUserForLogin(pool, scope, email) : undefined;
-        if (!user || !user.active || typeof password !== 'string' || !F.verifyPassword(password, user.passwordHash)) {
+        const account = user?.id ?? `${scope}|${email.trim().toLowerCase()}`, address = addressOf(req);
+        const known = user !== undefined && isDevice(device, user.id, secret);
+        // The first limit reached stops the count, so one address cannot use up the limit of the account.
+        const limits: [string, number?, number?][] = known ? [[`device|${device}`]]
+          : [[`${address}|${account}`], [`address|${address}`, loginLimit * 10], [`account|${account}`, loginLimit * 10, 3_600_000]];
+        if (limits.some(l => tooManyAttempts(...l))) return send(res, 429, { error: 'too_many_attempts' });
+        const right = await verifyPassword(typeof password === 'string' ? password : '', user?.passwordHash ?? NOBODY);
+        if (!user || !user.active || !right) {
+          console.warn('Sign-in refused:', JSON.stringify({ business: scope, email, address, forwardedFor: req.headers['x-forwarded-for'] }));
+          if (user) await F.logLogin(pool, user, 'auth.refused');
           return send(res, 401, { error: 'invalid_credentials' });
         }
-        attemptSucceeded(key);
+        for (const [key] of limits) attemptSucceeded(key);
         await F.logLogin(pool, user);
-        return send(res, 200, await sessionView(user, startedAt));
+        return send(res, 200, { ...await sessionView(user, startedAt), device: known ? device : newDevice(user.id, secret) });
       }
 
       if (route === 'POST /auth/refresh') {
@@ -191,10 +206,11 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
         if (!session) return send(res, 401, { error: 'unauthenticated' });
         const { currentPassword, newPassword } = await readJson(req);
         if (tooManyAttempts(`password|${session.user.id}`)) return send(res, 429, { error: 'too_many_attempts' });
-        if (typeof currentPassword !== 'string' || !F.verifyPassword(currentPassword, session.user.passwordHash)) return send(res, 403, { error: 'wrong_current_password' });
-        if (typeof newPassword !== 'string' || newPassword.length < MIN_PASSWORD) return send(res, 400, { error: 'password_too_short' });
+        if (typeof currentPassword !== 'string' || !(await verifyPassword(currentPassword, session.user.passwordHash))) return send(res, 403, { error: 'wrong_current_password' });
+        const problem = passwordProblem(newPassword, [session.user.email]);
+        if (problem) return send(res, 400, { error: problem });
         const now = Date.now();
-        await F.changeOwnPassword(pool, session.user, newPassword, now);
+        await F.changeOwnPassword(pool, session.user, newPassword as string, now);
         return send(res, 200, await sessionView(session.user, now));
       }
 
@@ -215,21 +231,28 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
           const b = await readJson(req);
           const [name, country, currency, timezone, planCode, ownerEmail] =
             ['name', 'country', 'currency', 'timezone', 'planCode', 'ownerEmail'].map(k => str(b[k]));
-          if (!name || !country || !currency || !timezone || !planCode || !ownerEmail || typeof b.ownerPassword !== 'string' || b.ownerPassword.length < MIN_PASSWORD) {
-            return send(res, 400, { error: 'invalid_input' });
-          }
+          if (!name || !country || !currency || !timezone || !planCode || !ownerEmail) return send(res, 400, { error: 'invalid_input' });
+          const problem = passwordProblem(b.ownerPassword, [ownerEmail, name]);
+          if (problem) return send(res, 400, { error: problem });
           if (!isCountry(country) || !isCurrency(currency)) return send(res, 400, { error: 'invalid_country_or_currency' });
           if (!(await F.isTimezone(pool, timezone))) return send(res, 400, { error: 'invalid_timezone' });
-          const r = await F.createTenant(pool, admin, { name, country, currency, timezone, planCode, ownerEmail, ownerPassword: b.ownerPassword, ownerPermissions: [...OWNER_PERMISSIONS] });
-          if ('error' in r) return send(res, 400, { error: r.error });
+          const r = await F.createTenant(pool, admin, { name, country, currency, timezone, planCode, ownerEmail, ownerPassword: b.ownerPassword as string, ownerPermissions: [...OWNER_PERMISSIONS] });
+          if ('error' in r) return send(res, r.error === 'name_in_use' ? 409 : 400, { error: r.error });
           return send(res, 201, r);
         }
 
-        const t = match(/^\/platform\/tenants\/([\w-]+)\/(status|subscription)$/);
+        const t = match(/^\/platform\/tenants\/([\w-]+)\/(status|subscription|owner-password)$/);
         if (t && req.method === 'POST') {
           const existing = await F.getTenant(pool, t[1]);
           if (!existing) return send(res, 404, { error: 'not_found' });
           const b = await readJson(req);
+          if (t[2] === 'owner-password') {
+            const email = str(b.email), problem = passwordProblem(b.password, [email, existing.name]);
+            if (!email) return send(res, 400, { error: 'invalid_input' });
+            if (problem) return send(res, 400, { error: problem });
+            const r = await F.resetOwnerPassword(pool, admin, t[1], email, b.password as string);
+            return 'error' in r ? send(res, 404, r) : send(res, 200, r);
+          }
           if (t[2] === 'status') {
             const status = str(b.status);
             if (!status || !TENANT_STATUSES.has(status)) return send(res, 400, { error: 'invalid_status' });
@@ -350,8 +373,10 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
         const b = await readJson(req);
         const email = str(b.email);
         const roleIds = Array.isArray(b.roleIds) && b.roleIds.every(r => typeof r === 'string') ? (b.roleIds as string[]) : undefined;
-        if (!email || !roleIds || typeof b.password !== 'string' || b.password.length < MIN_PASSWORD) return send(res, 400, { error: 'invalid_input' });
-        const r = await F.createUser(pool, ctx, { email, password: b.password, roleIds });
+        if (!email || !roleIds) return send(res, 400, { error: 'invalid_input' });
+        const problem = passwordProblem(b.password, [email]);
+        if (problem) return send(res, 400, { error: problem });
+        const r = await F.createUser(pool, ctx, { email, password: b.password as string, roleIds });
         if ('error' in r) {
           const status = r.error === 'invalid_role' ? 400 : r.error === 'cannot_grant_permissions_you_do_not_hold' ? 403 : r.error === 'email_in_use' ? 409 : 402;
           return send(res, status, { error: r.error });
@@ -366,8 +391,9 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
         let r;
         if (u[2] === 'password') {
           const { password } = await readJson(req);
-          if (typeof password !== 'string' || password.length < MIN_PASSWORD) return send(res, 400, { error: 'password_too_short' });
-          r = await F.resetUserPassword(pool, ctx, u[1], password);
+          const problem = passwordProblem(password);
+          if (problem) return send(res, 400, { error: problem });
+          r = await F.resetUserPassword(pool, ctx, u[1], password as string);
         } else {
           r = await F.setUserActive(pool, ctx, u[1], u[2] === 'reactivate');
         }

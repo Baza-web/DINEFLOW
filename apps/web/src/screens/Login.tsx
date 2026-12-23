@@ -7,6 +7,11 @@ import { Field, Notice } from '../ui/ui';
 const GROUP_KEY = 'dineflow.group';
 const remembered = () => { try { return localStorage.getItem(GROUP_KEY) ?? ''; } catch { return ''; } };
 
+// What the server gave this device the last time each person signed in. Without it, strangers guessing at
+// an account could make this till wait too.
+const DEVICE_KEY = 'dineflow.devices';
+const devices = (): Record<string, string> => { try { return JSON.parse(localStorage.getItem(DEVICE_KEY) ?? '{}'); } catch { return {}; } };
+
 export const Wordmark = () => <span className="brand">DINE<span>FLOW</span></span>;
 
 export function Login() {
@@ -23,8 +28,9 @@ export function Login() {
     if (!group.trim() || !email.trim() || !password) return setError('Fill in all three to sign in.');
     setBusy(true); setError('');
     try {
-      const s = await post<Session>('/auth/login', { tenantId: group.trim(), email: email.trim(), password });
-      try { localStorage.setItem(GROUP_KEY, group.trim()); } catch { /* not remembered */ }
+      const who = `${group.trim()}|${email.trim()}`.toLowerCase(), known = devices();
+      const { device, ...s } = await post<Session & { device: string }>('/auth/login', { tenantId: group.trim(), email: email.trim(), password, device: known[who] });
+      try { localStorage.setItem(GROUP_KEY, group.trim()); localStorage.setItem(DEVICE_KEY, JSON.stringify({ ...known, [who]: device })); } catch { /* not remembered */ }
       setSession(s, { keep });
     } catch (err) { setError(errorText(err)); setBusy(false); }
   }

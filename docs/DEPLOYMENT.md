@@ -17,18 +17,24 @@ Compared on 2026-12-23 for one small API container, one small PostgreSQL databas
 
 ## Before taking real orders
 - Use a database plan with backups, and restore one backup to prove it works. Free Render databases expire and have none.
-- Set `DEMO_SEED=false`. `render.yaml` turns the demo group on.
+- Leave `DEMO_SEED` unset. It adds a demo group with a known password.
 - Check the database plan name in `render.yaml` (`basic-256mb`) against what Render offers; it has not been tried.
 - Card payments are recorded by staff and confirmed by hand. No payment gateway is connected (Gap G3).
-- Tax is not calculated (Gap G5).
+- Service charge and tax use the rates each owner enters. Have a professional confirm them (Gap G5).
 
 ## 1. API on Render
 1. Render → New → Blueprint → select this repo. It creates the API and a PostgreSQL 16 database.
-2. Fill in `PLATFORM_ADMIN_EMAIL`, `PLATFORM_ADMIN_PASSWORD` and, if the demo group is on, `DEMO_OWNER_PASSWORD`. Use strong, unique values. `JWT_SECRET` is generated.
+2. Fill in `PLATFORM_ADMIN_EMAIL` and `PLATFORM_ADMIN_PASSWORD` (12 characters or more). They create the administrator on the first start only; changing them later changes nothing by itself. `JWT_SECRET` is generated.
 3. Add the custom domain `erpdineflow.baza-boutique.com`, then create the CNAME Render shows at your DNS provider.
 4. `https://erpdineflow.baza-boutique.com/health` should return `{"ok":true}`.
 
 The container applies new database migrations each time it starts, before the API. The API will not start if its database role can bypass row-level security, because tenants would then see each other's data.
+
+### The visitor's real address
+Sign-in limits are kept per address, but behind a host's proxy every visitor seems to come from the proxy. `TRUSTED_PROXIES` is the number of proxies in front of the API. With `0`, the safe default, limits still work but all new devices share one address. To set it: sign in once with a wrong password, find the line `Sign-in refused` in the log, and count from the right in `forwardedFor` to your own address. If yours is last, use `1`. Too high a number lets strangers write their own address, so when in doubt leave `0`.
+
+### Lost or stolen administrator password
+Set the new `PLATFORM_ADMIN_EMAIL` and `PLATFORM_ADMIN_PASSWORD`, then run `npm run admin` where the API runs (on Render: the service's Shell). It signs everyone out of the administrator account and turns any other administrator off.
 
 Run one instance. The sign-in limit is kept in memory, so each extra instance would have its own.
 
@@ -41,7 +47,6 @@ Run one instance. The sign-in limit is kept in memory, so each extra instance wo
 
 ## 3. Sign in
 - Platform admin: restaurant group `platform`, with the email and password you set. Add restaurants from there.
-- Demo group, if on: `DINEFLOW Demo Group`, `owner@demo.dineflow`, and your `DEMO_OWNER_PASSWORD`.
 
 ## Local run
 Needs Node 22.18 or later and PostgreSQL 16.

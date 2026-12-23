@@ -194,7 +194,8 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     if (sub === 'status' && req.method === 'POST') {
       const c = await authorize(req, MODULE, 'pos.order.status');
       if ('error' in c) return deny(c);
-      const next = str((await readJson(req)).status);
+      const b = await readJson(req), next = str(b.status), reason = str(b.reason)?.slice(0, 200);
+      const mayVoid = next === 'cancelled' && !('error' in await authorize(req, MODULE, 'pos.order.void'));
       const r = await withTenant(pool, c.tenantId, async (tx): Promise<RPG.OrderRow | Failure> => {
         const o = await RPG.lockOrder(tx, c.tenantId, id);
         if (!o) return fail(404, 'not_found');
@@ -202,12 +203,15 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
         if (next === 'completed' && o.paidMinor < o.totalMinor) return fail(409, 'order_not_fully_paid');
         if (next === 'cancelled') {
           if (o.paidMinor > 0) return fail(409, 'refund_before_cancelling');
+          // Food that was made and never paid for is how cash goes missing.
+          if (o.status !== 'new' && !mayVoid) return fail(403, 'cancel_needs_permission');
+          if (o.status !== 'new' && !reason) return fail(400, 'cancel_needs_reason');
           await RPG.voidPendingPayments(tx, c.tenantId, o.id);
           // The food was made and cannot go back on the shelf: it is waste, not cost of a sale.
           const cost = o.costMinor ?? 0;
           await autoPost(tx, c.tenantId, `Food wasted on cancelled order #${o.number}`, 'order_waste', `order_waste:${o.id}`, c.user.id, [['5100', 'dr', cost], ['5000', 'cr', cost]]);
         }
-        await RPG.appendOrderStatus(tx, c.tenantId, o.id, next, c.user.id);
+        await RPG.appendOrderStatus(tx, c.tenantId, o.id, next, c.user.id, next === 'cancelled' ? reason : undefined);
         if (next !== 'cancelled') await RPG.advanceTickets(tx, c.tenantId, o.id, next === 'preparing' ? next : 'ready');
         if (next === 'preparing' || next === 'completed') await consumeOrder(tx, c.tenantId, o.id, c.user.id);
         await F.logEvent(tx, c.tenantId, { userId: c.user.id, action: `order.${next}`, entity: 'order', entityId: o.id });
@@ -262,6 +266,7 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
       const { amountMinor } = b;
       const bookingId = str(b.bookingId);
       if (!key || !method || !isPosInt(amountMinor) || (method === 'room') !== (bookingId !== undefined) || (b.takenAt !== undefined && (!isMinor(b.takenAt) || bookingId))) { send(res, 400, { error: 'invalid_input' }); return true; }
+      const mayCorrect = b.takenAt === undefined || !('error' in await authorize(req, MODULE, 'pos.payment.refund'));
       const r = await withTenant(pool, c.tenantId, async (tx): Promise<{ payment: RPG.PaymentRow; created: boolean } | Failure> => {
         const o = await RPG.lockOrder(tx, c.tenantId, id);
         if (!o) return fail(404, 'not_found');
@@ -279,6 +284,7 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
         const at = o.tillRef && isMinor(b.takenAt) ? new Date(Math.max(o.createdAt, Math.min(b.takenAt, Date.now()))) : undefined;
         const takenAt = at && !tooOld(at) ? at : undefined;
         const held = method === 'cash' || bookingId, share = held ? RPG.shareOf(o, amountMinor) : { taxMinor: 0, serviceMinor: 0 };
+        if (method === 'cash' && takenAt && !mayCorrect && await RPG.closedByOthers(tx, c.user.id, o.outletId, takenAt)) return fail(409, 'drawer_counted_by_someone_else');
         const { late, ...payment } = await RPG.createPayment(tx, c, { orderId: o.id, outletId: o.outletId, method, amountMinor, idempotencyKey: key, bookingId, status: held ? 'captured' : 'pending', takenAt, share });
         if (payment.status === 'captured') await postSale(tx, payment, share, c.user.id, bookingId, late?.day);
         // This same cash is in the books already: closing the drawer posted it as more than expected, or

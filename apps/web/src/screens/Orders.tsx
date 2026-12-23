@@ -76,6 +76,7 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
         <p className="badges"><Badge tone={TONE[o.status]}>{words(o.status)}</Badge> <PaidBadge o={o} /></p>
         <p className="muted">{orderType(o.type)}{o.tableLabel && `, table ${o.tableLabel}`}{o.guestName && ` for ${o.guestName}`} · {nameOf(o.outletId)} · {dateTime(o.createdAt)}</p>
         {o.tillRef && <p className="muted">Taken without internet as {o.tillRef}.</p>}
+        {o.cancelReason && <p className="muted">Cancelled: {o.cancelReason}</p>}
         {o.note && <Notice tone="info">{o.note}</Notice>}
         <ul className="lines plain">{nest(o.lines).map(l => <li key={l.id}><div><span>{l.qty} × {l.name}</span><Sold line={l} /></div><strong>{money(l.totalMinor)}</strong></li>)}</ul>
         <Totals bill={o}>
@@ -100,18 +101,32 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
           <button className="ghost" onClick={() => window.print()}><Printer aria-hidden /> Print</button>
           {isOpen(o) && can('pos.order.discount') && <button className="ghost" onClick={() => setSub('discount')}>{o.discountMinor ? 'Change discount' : 'Discount'}</button>}
           {isOpen(o) && o.serviceBp > 0 && can('pos.order.discount') && <button className="ghost" onClick={() => setSub('service')}>No service charge</button>}
-          {isOpen(o) && canMove && <button className="ghost bad" onClick={() => setSub('cancel')}>Cancel order</button>}
+          {isOpen(o) && canMove && (o.status === 'new' || can('pos.order.void')) && <button className="ghost bad" onClick={() => setSub('cancel')}>Cancel order</button>}
         </div>
       </footer>
       {sub === 'pay' && <PayDialog title={`Payment for order #${o.number}`} due={owed(o)} order={o} onClose={() => setSub(null)} onPaid={() => { setSub(null); void refresh(); }} />}
       {sub === 'discount' && <DiscountDialog subtotalMinor={o.subtotalMinor} onClose={() => setSub(null)} onApply={async d => { await post(`/orders/${id}/discount`, { amountMinor: d.minor, reason: d.reason }); await refresh(); toast('Discount applied'); }} />}
       {sub === 'service' && <FormDialog title={`Take the service charge off order #${o.number}?`} submit="Take it off" onClose={() => setSub(null)} onSubmit={async () => { await post(`/orders/${id}/service`); await refresh(); toast('Service charge taken off'); }}><p>{money(o.serviceMinor)} comes off this bill, with any tax on it. It cannot be put back on this order.</p></FormDialog>}
-      {sub === 'cancel' && <FormDialog danger title={`Cancel order #${o.number}?`} submit="Cancel order" onClose={() => setSub(null)} disabled={o.paidMinor > 0} onSubmit={async () => { await post(`/orders/${id}/status`, { status: 'cancelled' }); await refresh(); toast(`Order #${o.number} cancelled`); }}>
-        {o.paidMinor > 0 ? <p>The customer has paid {money(o.paidMinor)}. Refund it first, then cancel the order.</p> : <p>The kitchen will stop seeing it. {o.status !== 'new' && 'Food already made is recorded as waste. '}This cannot be undone.</p>}
-      </FormDialog>}
+      {sub === 'cancel' && <CancelDialog o={o} onClose={() => setSub(null)} onDone={refresh} />}
       {refunding && <RefundDialog order={o} payment={refunding} onClose={() => setRefunding(null)} onDone={refresh} />}
       <Receipt o={o} outlet={nameOf(o.outletId)} />
     </Dialog>
+  );
+}
+
+function CancelDialog({ o, onClose, onDone }: { o: Order; onClose: () => void; onDone: () => Promise<void> }) {
+  const [reason, setReason] = useState('');
+  const started = o.status !== 'new';
+  return (
+    <FormDialog danger title={`Cancel order #${o.number}?`} submit="Cancel order" dismiss="Keep it" onClose={onClose} disabled={o.paidMinor > 0} onSubmit={async () => {
+      if (started) check(reason.trim(), 'Say why, so it can be checked later.');
+      await post(`/orders/${o.id}/status`, { status: 'cancelled', reason: reason.trim() || undefined }); await onDone(); toast(`Order #${o.number} cancelled`);
+    }}>
+      {o.paidMinor > 0 ? <p>The customer has paid {money(o.paidMinor)}. Refund it first, then cancel the order.</p> : <>
+        <p>The kitchen will stop seeing it. {started && 'Food already made is recorded as waste. '}This cannot be undone.</p>
+        <Field label={started ? 'Reason' : 'Reason (optional)'}><input data-autofocus value={reason} maxLength={200} onChange={e => setReason(e.target.value)} placeholder="e.g. customer left" /></Field>
+      </>}
+    </FormDialog>
   );
 }
 

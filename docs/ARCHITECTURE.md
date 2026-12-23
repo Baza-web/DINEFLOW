@@ -269,19 +269,32 @@ Migrations `0009_operations.sql` and `0010_books_agree.sql`.
 
 **Purchasing.** The person who raises an order cannot approve it. An invoice above the value received needs someone with approval rights to accept the difference.
 
-**Royalties.** Periods must be finished and cannot overlap. Both tenants' books are written in one transaction through `asOtherTenant` (`db.ts`); the two tenants must share a currency.
+**Royalties.** One statement covers one finished calendar month, and only the days between the agreement's `starts_on` and `ends_on`; the minimum shrinks with a shorter month. The platform administrator sets both dates. An agreement that has ended can still be billed up to its last day. Each side records the payment in its own books (`royalty_settlements`: 2200 or 1100 against bank or cash), and neither can write that the other has paid. Both tenants' books are written in one transaction through `asOtherTenant` (`db.ts`); the two tenants must share a currency.
 
 **Dates.** Days and months are those of the tenant's time zone. Reports take dates, never timestamps.
 
 **Database role.** The API refuses to start on a role that bypasses row-level security (a superuser, or `BYPASSRLS`). CI uses a restricted role for the same reason: as a superuser, tenant-isolation checks prove nothing.
 
-**Sign-in.** Sessions renew while in use and end when the password changes or access is turned off. Ten failed sign-ins a minute for one email lock it for the rest of that minute; successful ones do not count. Behind a proxy all clients share an address, so the limit is effectively per email.
+**Sign-in.** Sessions renew while in use and end when the password changes or access is turned off; turning access back on does not revive them. Only failures count towards a limit:
+
+| Who is trying | Limit |
+|---|---|
+| A device that has signed in to this account before | 10 a minute, of its own |
+| Any other, per address and account | 10 a minute |
+| Any other, per address | 100 a minute |
+| Any other, per account | 100 an hour |
+
+So a stranger can hold up new devices, never one its owner already uses. The device proves itself with a token given at sign-in, sealed for one user and useless without the password. Refusals are logged with the address and appear in the business's activity. `TRUSTED_PROXIES` says how much of `X-Forwarded-For` to believe. A password must have 8 characters (12 for the platform administrator) and not be a common one, a plain number or the person's own name.
+
+**Lost passwords.** Owners reset their staff; the platform administrator resets an owner; `npm run admin` on the server resets the platform administrator. No email is sent, so whoever resets must check who is asking.
+
+**Cancelling.** Anyone who runs orders can cancel a new one. Once the kitchen has started it takes `pos.order.void` and a reason. Late offline cash for a drawer that others opened and closed takes `pos.payment.refund`, and an offline sale at a price that is no longer today's is noted in the activity log (`order.old_price`).
 
 **Chosen limits**
 - One person can enter a supplier invoice and also pay it. Separate the roles if that matters.
 - No currency conversion between a franchisor and franchisee.
 - Moving to a plan with accounts posts the opening entry by itself (§26). Money owed to or by suppliers from before that day is not carried in.
-- Royalty statements have no "paid" step; settlement is a journal entry.
+- A royalty statement or its recorded payment cannot be undone; correct it with a journal entry.
 
 ## 25. Web app structure
 - `src/App.tsx` holds the list of screens. Each names the plan module and permissions it needs; one that is not allowed is not shown. This is convenience only: the API enforces access.

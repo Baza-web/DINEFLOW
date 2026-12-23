@@ -51,15 +51,15 @@ async function onboard(name: string, planCode = 'growth') {
 test('platform login finds the seeded admin and verifies the password', async () => {
   const u = await F.findUserForLogin(pool, null, 'root@dineflow');
   assert.ok(u);
-  assert.equal(F.verifyPassword('platform-pass', u!.passwordHash), true);
-  assert.equal(F.verifyPassword('wrong', u!.passwordHash), false);
+  assert.equal(await F.verifyPassword('platform-pass', u!.passwordHash), true);
+  assert.equal(await F.verifyPassword('wrong', u!.passwordHash), false);
   const perms = await F.permissionsForUser(pool, u!);
   assert.ok(perms.has('platform.tenant.manage'));
 });
 
 test('createTenant provisions subscription, owner role and working owner login', async () => {
   const { owner } = await onboard('alpha');
-  assert.equal(F.verifyPassword('owner-pass-1', owner.passwordHash), true);
+  assert.equal(await F.verifyPassword('owner-pass-1', owner.passwordHash), true);
   const perms = await F.permissionsForUser(pool, owner);
   assert.ok(perms.has('org.company.create'));
 });

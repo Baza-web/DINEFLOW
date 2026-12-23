@@ -19,7 +19,10 @@ export type Db = pg.Pool | pg.PoolClient;
 const openTenant = new WeakMap<object, string>();
 
 export function createPool(connectionString: string): pg.Pool {
-  return new Pool({ connectionString, allowExitOnIdle: true });
+  const pool = new Pool({ connectionString, allowExitOnIdle: true });
+  // Without this, a database restart would end the whole process.
+  pool.on('error', e => console.error('Lost an idle database connection:', e.message));
+  return pool;
 }
 
 // Superusers and BYPASSRLS roles skip row-level security even when it is FORCEd, which would

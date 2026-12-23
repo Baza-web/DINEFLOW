@@ -1,4 +1,5 @@
 import { createApp } from './app.ts';
+import { passwordProblem } from './auth.ts';
 import { assertRlsEnforced, createPool } from './db.ts';
 import { chargePastNights } from './hotel-pg.ts';
 import { runMonitor } from './monitor.ts';
@@ -16,11 +17,13 @@ if (secret.length < 32) { console.error('JWT_SECRET must be at least 32 characte
 const pool = createPool(need('DATABASE_URL'));
 await assertRlsEnforced(pool);
 
-const admin = await seedPlatform(pool, need('PLATFORM_ADMIN_EMAIL'), need('PLATFORM_ADMIN_PASSWORD'));
+const adminEmail = need('PLATFORM_ADMIN_EMAIL'), adminPassword = need('PLATFORM_ADMIN_PASSWORD');
+if (passwordProblem(adminPassword, [adminEmail], 12)) { console.error('PLATFORM_ADMIN_PASSWORD must be at least 12 characters and not easy to guess'); process.exit(1); }
+const admin = await seedPlatform(pool, adminEmail, adminPassword);
 if (process.env.DEMO_SEED === 'true') await seedDemo(pool, admin, need('DEMO_OWNER_PASSWORD'));
 
 const port = Number(process.env.PORT ?? 8080);
-const server = createApp(pool, secret, { corsOrigin: process.env.CORS_ORIGIN });
+const server = createApp(pool, secret, { corsOrigin: process.env.CORS_ORIGIN, trustedProxies: Number(process.env.TRUSTED_PROXIES ?? 0) });
 // Background work. A failure is logged and tried again next time; it never stops the API.
 const every = (minutes: number, name: string, job: () => Promise<unknown>) => {
   let running = false;

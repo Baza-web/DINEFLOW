@@ -73,8 +73,9 @@ export function Franchise({ parts }: { parts: string[] }) {
     return { agreements, statements: statements.sort((a, b) => b.periodStart.localeCompare(a.periodStart)) };
   }, []);
   const [computing, setComputing] = useState<Agreement | null>(null);
+  const [settling, setSettling] = useState<RoyaltyStatement | null>(null);
   const name = (id: string) => data?.agreements.find(a => a.id === id)?.counterpartName ?? '–';
-  const due = (role: string) => data!.statements.filter(s => s.role === role && s.status !== 'paid').reduce((t, s) => t + s.royaltyDueMinor, 0);
+  const due = (role: string) => data!.statements.filter(s => s.role === role && !s.paidOn).reduce((t, s) => t + s.royaltyDueMinor, 0);
   const both = new Set(data?.agreements.map(a => a.role)).size;
   return (
     <Page title="Franchise" sub="Agreements and the royalties due on them">
@@ -89,50 +90,66 @@ export function Franchise({ parts }: { parts: string[] }) {
           <Table caption="Franchise agreements" rows={data.agreements} rowKey={a => a.id} cols={[
             { head: both > 1 ? 'With' : data.agreements[0]!.role === 'franchisor' ? 'Franchisee' : 'Franchisor', cell: a => a.counterpartName },
             { head: 'Royalty', cell: a => (a.royaltyModel === 'flat' ? `${percent(a.flatRateBp!)} of sales` : a.tiers.map(t => <Fragment key={t.tierOrder}>{percent(t.rateBp)} {t.salesToMinor === null ? `above ${money(t.salesFromMinor)}` : `up to ${money(t.salesToMinor)}`}<br /></Fragment>)) },
-            { head: 'Minimum', num: true, cell: a => (a.minimumGuaranteedMinor === null ? '–' : money(a.minimumGuaranteedMinor)) },
-            { head: 'Status', cell: a => <Badge tone={a.status === 'active' ? 'ok' : 'neutral'}>{words(a.status)}</Badge> },
-            { head: '', cell: a => a.role === 'franchisor' && a.status === 'active' && can('franchise.royalty.compute') && <button className="ghost small" onClick={() => setComputing(a)}>Work out royalty</button> },
+            { head: 'Minimum a month', num: true, cell: a => (a.minimumGuaranteedMinor === null ? '–' : money(a.minimumGuaranteedMinor)) },
+            { head: 'From', cell: a => day(a.startsOn) },
+            { head: 'Status', cell: a => (a.endsOn ? <Badge>{a.endsOn < today() ? 'Ended' : 'Ends'} {day(a.endsOn)}</Badge> : <Badge tone="ok">Active</Badge>) },
+            { head: '', cell: a => a.role === 'franchisor' && can('franchise.royalty.compute') && <button className="ghost small" onClick={() => setComputing(a)}>Work out royalty</button> },
           ]} />
-        ) : data.statements.length === 0 ? <Empty icon={Handshake} title="No statements yet">The franchisor works these out for a period, from the franchisee's recorded sales.</Empty> : (
+        ) : data.statements.length === 0 ? <Empty icon={Handshake} title="No statements yet">The franchisor works these out for each month, from the franchisee's recorded sales.</Empty> : (
           <Table caption="Royalty statements" rows={data.statements} rowKey={s => s.id} cols={[
             { head: 'Period', cell: s => `${day(s.periodStart)} to ${day(s.periodEnd)}` }, { head: 'With', cell: s => name(s.agreementId) },
             { head: 'Sales', num: true, cell: s => money(s.grossSalesMinor) },
             { head: 'Royalty due', num: true, cell: s => <>{money(s.royaltyDueMinor)}{s.royaltyDueMinor > s.computedRoyaltyMinor && <small className="muted"> minimum</small>}</> },
-            { head: 'Status', cell: s => <Badge tone={s.status === 'paid' ? 'ok' : s.status === 'invoiced' ? 'warn' : 'info'}>{s.status === 'computed' ? 'Worked out' : words(s.status)}</Badge> },
+            { head: 'Status', cell: s => (s.paidOn ? <Badge tone="ok">{s.role === 'franchisor' ? 'Received' : 'Paid'} {day(s.paidOn)}</Badge> : s.royaltyDueMinor === 0 ? <Badge>Nothing due</Badge> : <Badge tone="warn">Not paid yet</Badge>) },
+            { head: '', cell: s => !s.paidOn && s.royaltyDueMinor > 0 && can('fin.journal.post') && <button className="ghost small" onClick={() => setSettling(s)}>{s.role === 'franchisor' ? 'Money received' : 'I paid this'}</button> },
           ]} />
         )}
       </>}
+      {settling && <SettleDialog s={settling} name={name(settling.agreementId)} onClose={() => setSettling(null)} onDone={reload} />}
       {computing && <ComputeDialog a={computing} onClose={() => setComputing(null)} onDone={reload} />}
     </Page>
   );
 }
 
 function ComputeDialog({ a, onClose, onDone }: { a: Agreement; onClose: () => void; onDone: () => Promise<void> }) {
-  const lastEnd = addDays(today().slice(0, 8) + '01', -1);
-  const [from, setFrom] = useState(lastEnd.slice(0, 8) + '01');
-  const [to, setTo] = useState(lastEnd);
+  const last = addDays(today().slice(0, 8) + '01', -1).slice(0, 7);
+  const [month, setMonth] = useState(a.endsOn && a.endsOn.slice(0, 7) < last ? a.endsOn.slice(0, 7) : last);
   return (
     <FormDialog title={`Royalty from ${a.counterpartName}`} submit="Create statement" onClose={onClose} onSubmit={async () => {
-      check(from && to && from < to, 'Choose an end date after the start date.');
-      check(to < today(), 'Choose a period that has finished, so no sales are missed.');
-      const s = await post<RoyaltyStatement>(`/franchise/agreements/${a.id}/royalty-statements`, { periodStart: from, periodEnd: to });
+      check(/^\d{4}-\d\d$/.test(month), 'Choose the month.');
+      const s = await post<RoyaltyStatement>(`/franchise/agreements/${a.id}/royalty-statements`, { month });
       await onDone(); toast(`Royalty due: ${money(s.royaltyDueMinor)}`);
     }}>
       <p className="muted">Uses sales recorded in {a.counterpartName}'s books, less refunds. It is added to both sides' accounts and cannot be changed later.</p>
-      <div className="pair"><Field label="First day"><input type="date" value={from} onChange={e => setFrom(e.target.value)} /></Field><Field label="Last day"><input type="date" value={to} max={addDays(today(), -1)} onChange={e => setTo(e.target.value)} /></Field></div>
+      <Field label="Month" hint="If the agreement starts or ends during the month, only its days are counted and the minimum is smaller."><input data-autofocus type="month" value={month} min={a.startsOn.slice(0, 7)} max={last} onChange={e => setMonth(e.target.value)} placeholder="2026-11" /></Field>
+    </FormDialog>
+  );
+}
+
+function SettleDialog({ s, name, onClose, onDone }: { s: RoyaltyStatement; name: string; onClose: () => void; onDone: () => Promise<void> }) {
+  const [paidOn, setPaidOn] = useState(today());
+  const [account, setAccount] = useState('1020');
+  const got = s.role === 'franchisor';
+  return (
+    <FormDialog title={got ? `Royalty received from ${name}` : `Royalty paid to ${name}`} submit={got ? 'Record it as received' : 'Record it as paid'} onClose={onClose} onSubmit={async () => {
+      await post(`/franchise/royalty-statements/${s.id}/paid`, { paidOn: check(paidOn, 'Choose the day.'), account }); await onDone(); toast(got ? 'Recorded as received' : 'Recorded as paid');
+    }}>
+      <p><strong>{money(s.royaltyDueMinor)}</strong> for {day(s.periodStart)} to {day(s.periodEnd)}. This goes into your own books only and cannot be undone. It moves no money.</p>
+      <div className="pair"><Field label="Day"><input type="date" value={paidOn} min={addDays(s.periodEnd, 1)} max={today()} onChange={e => setPaidOn(e.target.value)} /></Field>
+        <Field label={got ? 'Paid into' : 'Paid from'}><select value={account} onChange={e => setAccount(e.target.value)}><option value="1020">Bank</option><option value="1000">Cash</option></select></Field></div>
     </FormDialog>
   );
 }
 
 // ---------- Activity ----------
 const ACTIONS: Record<string, string> = {
-  'auth.login': 'Signed in', 'order.create': 'Placed an order', 'order.preparing': 'Started an order', 'order.ready': 'Marked an order ready', 'order.completed': 'Completed an order', 'order.cancelled': 'Cancelled an order', 'order.discount': 'Discounted an order',
+  'auth.login': 'Signed in', 'auth.refused': 'Sign-in refused, wrong password', 'order.old_price': 'Sent an order taken without internet at an older price', 'order.create': 'Placed an order', 'order.preparing': 'Started an order', 'order.ready': 'Marked an order ready', 'order.completed': 'Completed an order', 'order.cancelled': 'Cancelled an order', 'order.discount': 'Discounted an order',
   'payment.create': 'Took a payment', 'payment.verify': 'Confirmed a payment', 'payment.refund': 'Refunded a payment', 'payment.void': 'Dropped a card payment', 'order.offline': 'Sent an order taken without internet', 'shift.late_sale': 'Added a late cash sale to a closed drawer', 'shift.cash': 'Moved cash in or out of a drawer', 'shift.open': 'Opened a cash drawer', 'shift.close': 'Closed a cash drawer', 'ticket.preparing': 'Started a kitchen ticket', 'ticket.ready': 'Finished a kitchen ticket',
   'menu.item.create': 'Added a menu item', 'menu.item.update': 'Edited a menu item', 'menu.item.price': 'Changed a price', 'menu.option.save': 'Changed menu options', 'menu.option.remove': 'Removed menu options', 'ingredient.create': 'Added an ingredient', 'recipe.set': 'Changed a recipe',
   'stock.receipt': 'Received stock', 'stock.adjustment': 'Adjusted stock', 'stock.count': 'Counted stock', 'stock.transfer': 'Transferred stock', 'supplier.create': 'Added a supplier', 'po.create': 'Raised a purchase order', 'po.approve': 'Approved a purchase order', 'po.receive': 'Received a delivery', 'po.cancel': 'Cancelled a purchase order',
   'invoice.create': 'Entered a supplier invoice', 'invoice.pay': 'Paid a supplier invoice', 'journal.post': 'Posted a journal entry', 'journal.reverse': 'Reversed a journal entry', 'account.create': 'Added an account',
   'user.create': 'Added a person', 'user.deactivate': "Turned off someone's access", 'user.reactivate': "Turned on someone's access", 'user.password_reset': "Reset someone's password", 'user.password_change': 'Changed their password', 'role.create': 'Created a role',
-  'company.create': 'Added a company', 'brand.create': 'Added a brand', 'outlet.create': 'Added an outlet', 'outlet.charges': 'Changed service charge or tax', 'order.no_service': 'Took the service charge off an order', 'royalty.compute': 'Worked out a royalty', 'tenant.create': 'Set up this account', 'tenant.status': 'Changed the account status', 'tenant.subscription': 'Changed the plan', 'franchise.agreement.create': 'Created a franchise agreement',
+  'company.create': 'Added a company', 'brand.create': 'Added a brand', 'outlet.create': 'Added an outlet', 'outlet.charges': 'Changed service charge or tax', 'order.no_service': 'Took the service charge off an order', 'royalty.compute': 'Worked out a royalty', 'tenant.create': 'Set up this account', 'tenant.status': 'Changed the account status', 'tenant.subscription': 'Changed the plan', 'royalty.paid': 'Recorded a royalty as paid', 'franchise.agreement.create': 'Created a franchise agreement', 'franchise.agreement.end': 'Ended a franchise agreement',
 };
 export function Activity() {
   const { data, error, reload } = useLoad(() => api<AuditRow[]>('GET', '/audit'), []);

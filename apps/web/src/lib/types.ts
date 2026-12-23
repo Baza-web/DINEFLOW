@@ -10,7 +10,7 @@ export interface OrderPayment { id: string; method: string; amountMinor: number;
 export type OrderStatus = 'new' | 'preparing' | 'ready' | 'completed' | 'cancelled';
 export interface Order {
   id: string; number: number; outletId: string; type: string; status: OrderStatus; tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null; guestName: string | null;
-  lines: OrderLine[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; totalMinor: number;
+  lines: OrderLine[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; cancelReason?: string | null; totalMinor: number;
   serviceBp: number; serviceMinor: number; taxes: Charges['taxes']; taxIncluded: boolean;
   history: { status: string; by: string; at: number }[]; payments: OrderPayment[]; paidMinor: number; pendingMinor: number;
 }
@@ -62,15 +62,16 @@ export interface Dashboard {
 interface Totals { salesMinor: number; orders: number; averageOrderMinor: number | null }
 export interface User { id: string; email: string; active: boolean; roleIds: string[] }
 export interface Role { id: string; name: string; permissions: string[] }
-export interface Tenant { id: string; name: string; country: string; currency: string; timezone: string; status: string; plan: string | null }
+export interface Tenant { id: string; name: string; country: string; currency: string; timezone: string; status: string; plan: string | null; owners: string[] }
 export interface AuditRow { id: number; email: string | null; action: string; entity: string | null; entityId: string | null; at: number }
 export interface Agreement {
   id: string; counterpartName: string; status: 'active' | 'terminated'; royaltyModel: 'flat' | 'tiered'; flatRateBp: number | null; minimumGuaranteedMinor: number | null;
-  tiers: { tierOrder: number; salesFromMinor: number; salesToMinor: number | null; rateBp: number }[]; role: 'franchisor' | 'franchisee';
+  tiers: { tierOrder: number; salesFromMinor: number; salesToMinor: number | null; rateBp: number }[]; role: 'franchisor' | 'franchisee'; startsOn: string; endsOn: string | null;
 }
+export interface AnyAgreement { id: string; franchisor: string; franchisee: string; status: 'active' | 'terminated'; startsOn: string; endsOn: string | null }
 export interface RoyaltyStatement {
   id: string; agreementId: string; periodStart: string; periodEnd: string; grossSalesMinor: number; computedRoyaltyMinor: number; royaltyDueMinor: number;
-  status: 'computed' | 'invoiced' | 'paid'; role: 'franchisor' | 'franchisee';
+  role: 'franchisor' | 'franchisee'; paidOn: string | null;
 }
 
 // ---------- Hotel ----------

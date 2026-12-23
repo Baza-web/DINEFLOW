@@ -324,8 +324,9 @@ for (const [b, o, name, table, dishes] of [[cart, cart.outlets[0]!, 'Kasun', nul
 }
 await urban.manager('POST', '/purchase-orders', { supplierId: urban.suppliers[2]!.id, outletId: urban.outlets[1]!.id, lines: [{ ingredientId: urban.stock['Fresh milk']!.id, qty: 20000, totalMinor: 920000 }] });
 
-const agreement = await admin('POST', '/franchise/agreements', { franchisorTenantId: urban.tenantId, franchiseeTenantId: partner.tenantId, royaltyModel: 'flat', flatRateBp: 600, minimumGuaranteedMinor: 2_500_000 });
-await urban.own('POST', `/franchise/agreements/${agreement.id}/royalty-statements`, { periodStart: plus(-DAYS), periodEnd: plus(-1) });
+const agreement = await admin('POST', '/franchise/agreements', { franchisorTenantId: urban.tenantId, franchiseeTenantId: partner.tenantId, royaltyModel: 'flat', flatRateBp: 600, minimumGuaranteedMinor: 2_500_000, startsOn: plus(-DAYS) });
+const lastMonth = plus(-Number(today().slice(8)));
+if (lastMonth >= plus(-DAYS)) await urban.own('POST', `/franchise/agreements/${agreement.id}/royalty-statements`, { month: lastMonth.slice(0, 7) });
 
 const problems = await runMonitor(pool);
 console.log(problems?.length ? `The monitor found problems: ${JSON.stringify(problems, null, 1)}` : 'The monitor checked everything: no problems.');

@@ -387,7 +387,7 @@ dialog.side[open] { animation-name: slide; }
 dialog.side > .dialog-body { height: 100%; }
 .dialog-body > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 12px 6px 22px; }
 .dialog-body > header h2 { font-size: 18px; }
-.form-body { flex: 1; min-height: 0; display: grid; gap: 16px; align-content: start; padding: 8px 22px 20px; overflow-y: auto; }
+.form-body { flex: 1; min-height: 0; display: grid; grid-auto-rows: max-content; gap: 16px; align-content: start; padding: 8px 22px 20px; overflow-y: auto; }
 .form-error { padding: 0 22px 14px; }
 .form-error .notice { margin: 0; }
 .dialog-body footer { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 22px; border-top: 1px solid var(--line); background: #fafbfc; }

@@ -483,7 +483,7 @@ test('food made for a cancelled order becomes waste, and refunds count in the fo
   const a = (await order(t, {}, 2)).body, b = (await order(t, {}, 2)).body;
   for (const o of [a, b]) await status(t, o.id, 'preparing');
   await status(t, a.id, 'ready');
-  assert.equal((await status(t, a.id, 'cancelled')).status, 200, 'a customer can walk out after the food is ready');
+  assert.equal((await api(t.owner, 'POST', `/orders/${a.id}/status`, { status: 'cancelled', reason: 'walked out' })).status, 200, 'a customer can walk out after the food is ready');
   assert.deepEqual([await bal(t, '5000'), await bal(t, '5100')], [200, 200]);
   const p = (await pay(t, b.id, 2000)).body;
   await refund(t, b.id, p.id, 500);

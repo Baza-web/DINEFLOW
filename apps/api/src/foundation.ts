@@ -99,6 +99,7 @@ export async function createTenant(pool: pg.Pool, admin: PgUser, input: { name: 
   return withPlatform(pool, async client => {
     const plan = await planByCode(client, input.planCode);
     if (!plan) return { error: 'unknown_plan' as const };
+    if ((await client.query('SELECT 1 FROM tenants WHERE lower(name) = lower($1)', [input.name])).rows[0]) return { error: 'name_in_use' as const };
     const t = await client.query(
       `INSERT INTO tenants (name, country, currency, timezone, status) VALUES ($1,$2,$3,$4,'trial') RETURNING id, name, country, currency, timezone, status`,
       [input.name, input.country, input.currency, input.timezone],
@@ -134,7 +135,7 @@ export async function getTenant(pool: pg.Pool, tenantId: string) {
 // checking whether it already ran.
 export async function seedPlatformAdmin(pool: pg.Pool, email: string, password: string, permissions: string[]): Promise<PgUser> {
   return withPlatform(pool, async client => {
-    const existing = await client.query('SELECT id, tenant_id, email, password_hash, active, sessions_valid_from FROM users WHERE tenant_id IS NULL AND email = $1', [email]);
+    const existing = await client.query('SELECT id, tenant_id, email, password_hash, active, sessions_valid_from FROM users WHERE tenant_id IS NULL AND lower(email) = lower($1)', [email]);
     if (existing.rows[0]) return toUser(existing.rows[0]);
     const role = await client.query(`INSERT INTO roles (tenant_id, name) VALUES (NULL, 'Platform Super Admin') RETURNING id`);
     for (const p of permissions) await client.query('INSERT INTO role_permissions (role_id, permission) VALUES ($1,$2)', [role.rows[0].id, p]);
@@ -147,10 +148,38 @@ export async function seedPlatformAdmin(pool: pg.Pool, email: string, password: 
   });
 }
 
+// Returns how many other administrators were turned off.
+export async function resetPlatformAdmin(pool: pg.Pool, email: string, password: string, permissions: string[]): Promise<number> {
+  const user = await seedPlatformAdmin(pool, email, password, permissions);
+  return withPlatform(pool, async client => {
+    await client.query('UPDATE users SET active = true WHERE id = $1', [user.id]);
+    await storePassword(client, user.id, password, Date.now());
+    await log(client, { tenantId: null, userId: user.id, action: 'user.password_reset', entity: 'user', entityId: user.id });
+    return (await client.query('UPDATE users SET active = false, sessions_valid_from = now() WHERE tenant_id IS NULL AND active AND id <> $1', [user.id])).rowCount ?? 0;
+  });
+}
+export async function platformAdmins(pool: pg.Pool): Promise<PgUser[]> {
+  return withPlatform(pool, async client => (await client.query('SELECT id, tenant_id, email, password_hash, active, sessions_valid_from FROM users WHERE tenant_id IS NULL AND active ORDER BY email')).rows.map(toUser));
+}
+
+// For an owner who cannot sign in any more: nobody inside the business may reset an owner.
+export async function resetOwnerPassword(pool: pg.Pool, admin: PgUser, tenantId: string, email: string, password: string): Promise<{ error: 'not_found' } | { id: string }> {
+  return withPlatform(pool, async client => {
+    const u = (await client.query(`SELECT u.id ${OWNERS} AND u.tenant_id = $1 AND lower(u.email) = lower($2)`, [tenantId, email])).rows[0];
+    if (!u) return { error: 'not_found' as const };
+    await client.query('UPDATE users SET active = true WHERE id = $1', [u.id]);
+    await storePassword(client, u.id, password, Date.now());
+    await log(client, { tenantId, userId: admin.id, action: 'user.password_reset', entity: 'user', entityId: u.id });
+    return { id: u.id as string };
+  });
+}
+const OWNERS = `FROM users u JOIN user_roles ur ON ur.user_id = u.id JOIN roles r ON r.id = ur.role_id WHERE r.name = 'Restaurant Group Owner'`;
+
 export async function listTenants(pool: pg.Pool) {
   return withPlatform(pool, async client => {
     const r = await client.query(
-      `SELECT t.id, t.name, t.country, t.currency, t.timezone, t.status, p.code AS plan
+      `SELECT t.id, t.name, t.country, t.currency, t.timezone, t.status, p.code AS plan,
+              ARRAY(SELECT u.email ${OWNERS} AND u.tenant_id = t.id ORDER BY u.email) AS owners
        FROM tenants t LEFT JOIN subscriptions s ON s.tenant_id = t.id LEFT JOIN plans p ON p.id = s.plan_id
        ORDER BY t.created_at`,
     );
@@ -188,7 +217,7 @@ export async function setTenantPlan(db: Db, admin: PgUser, tenantId: string, pla
 export async function findUserForLogin(pool: pg.Pool, scope: string | null, email: string): Promise<PgUser | undefined> {
   if (scope === null) {
     return withPlatform(pool, async client => {
-      const r = await client.query('SELECT id, tenant_id, email, password_hash, active, sessions_valid_from FROM users WHERE tenant_id IS NULL AND email = $1', [email]);
+      const r = await client.query('SELECT id, tenant_id, email, password_hash, active, sessions_valid_from FROM users WHERE tenant_id IS NULL AND lower(email) = lower($1)', [email]);
       return r.rows[0] && toUser(r.rows[0]);
     });
   }
@@ -205,7 +234,7 @@ export async function findUserForLogin(pool: pg.Pool, scope: string | null, emai
       if (byName.rows.length !== 1) return undefined;
       tenantId = byName.rows[0].id;
     }
-    const r = await client.query('SELECT id, tenant_id, email, password_hash, active, sessions_valid_from FROM users WHERE tenant_id = $1 AND email = $2', [tenantId, email]);
+    const r = await client.query('SELECT id, tenant_id, email, password_hash, active, sessions_valid_from FROM users WHERE tenant_id = $1 AND lower(email) = lower($2)', [tenantId, email]);
     return r.rows[0] && toUser(r.rows[0]);
   });
 }
@@ -232,11 +261,11 @@ export async function getUserById(pool: pg.Pool, id: string): Promise<PgUser | u
   });
 }
 
-export async function logLogin(pool: pg.Pool, user: PgUser) {
+export async function logLogin(pool: pg.Pool, user: PgUser, action = 'auth.login') {
   if (user.tenantId === null) {
-    await withPlatform(pool, c => log(c, { tenantId: null, userId: user.id, action: 'auth.login' }));
+    await withPlatform(pool, c => log(c, { tenantId: null, userId: user.id, action }));
   } else {
-    await withTenant(pool, user.tenantId, c => log(c, { tenantId: user.tenantId, userId: user.id, action: 'auth.login' }));
+    await withTenant(pool, user.tenantId, c => log(c, { tenantId: user.tenantId, userId: user.id, action }));
   }
 }
 
@@ -467,7 +496,7 @@ export async function createUser(pool: pg.Pool, ctx: { user: PgUser; tenantId: s
     const rolePerms = new Set<string>();
     for (const role of roles.rows) for (const p of await permissionsOfRole(client, role.id)) rolePerms.add(p);
     if (!(await canGrant(client, ctx.user, [...rolePerms]))) return { error: 'cannot_grant_permissions_you_do_not_hold' as const };
-    const existing = await client.query('SELECT id FROM users WHERE tenant_id = $1 AND email = $2', [ctx.tenantId, input.email]);
+    const existing = await client.query('SELECT id FROM users WHERE tenant_id = $1 AND lower(email) = lower($2)', [ctx.tenantId, input.email]);
     if (existing.rows[0]) return { error: 'email_in_use' as const };
     const limit = await limitFor(client, ctx.tenantId, 'users');
     if (limit !== undefined) {
@@ -511,7 +540,8 @@ export async function setUserActive(pool: pg.Pool, ctx: { user: PgUser; tenantId
       const count = await client.query('SELECT count(*) FROM users WHERE tenant_id = $1 AND active AND id <> $2', [ctx.tenantId, targetId]);
       if (limit !== undefined && Number(count.rows[0].count) >= limit) return { error: 'user_limit_reached' };
     }
-    await client.query('UPDATE users SET active = $2 WHERE id = $1', [targetId, active]);
+    // Whoever was signed in stays out when access is turned on again.
+    await client.query('UPDATE users SET active = $2, sessions_valid_from = CASE WHEN $2 THEN sessions_valid_from ELSE now() END WHERE id = $1', [targetId, active]);
     await log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: active ? 'user.reactivate' : 'user.deactivate', entity: 'user', entityId: targetId });
     return { id: targetId, active };
   });

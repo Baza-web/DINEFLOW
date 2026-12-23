@@ -15,7 +15,7 @@ export interface OrderLineRow { id: string; itemId: string; name: string; unitPr
 export interface OrderRow {
   id: string; tenantId: string; number: number; outletId: string; type: string; idempotencyKey: string;
   tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null; guestName: string | null;
-  lines: OrderLineRow[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; totalMinor: number;
+  lines: OrderLineRow[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; cancelReason: string | null; totalMinor: number;
   // netMinor is the sale without tax and service charge. The two `taken` are what is in paidMinor.
   serviceBp: number; serviceMinor: number; taxes: Charges['taxes']; taxMinor: number; taxIncluded: boolean; netMinor: number; taxTakenMinor: number; serviceTakenMinor: number;
   status: string; consumed: boolean; costMinor: number | null;
@@ -121,7 +121,7 @@ async function viewsOf(client: pg.PoolClient, orders: any[]): Promise<OrderRow[]
     return {
       id: o.id, tenantId: o.tenant_id, number: Number(o.number), outletId: o.outlet_id, type: o.type, idempotencyKey: o.idempotency_key,
       tableLabel: o.table_label, note: o.note, createdAt: ms(o.created_at), tillRef: o.till_ref, guestName: o.guest_name,
-      subtotalMinor: Number(o.subtotal_minor), discountMinor: Number(o.discount_minor), discountReason: o.discount_reason, totalMinor: Number(o.total_minor),
+      subtotalMinor: Number(o.subtotal_minor), discountMinor: Number(o.discount_minor), discountReason: o.discount_reason, cancelReason: o.cancel_reason, totalMinor: Number(o.total_minor),
       serviceBp: o.service_bp, serviceMinor: Number(o.service_minor), taxes: o.taxes, taxMinor: Number(o.tax_minor), taxIncluded: o.tax_included, netMinor: Number(o.net_minor),
       taxTakenMinor: paid.reduce((s, p) => s + Number(p.tax), 0), serviceTakenMinor: paid.reduce((s, p) => s + Number(p.service), 0),
       status: o.status, consumed: o.consumed, costMinor: o.cost_minor === null ? null : Number(o.cost_minor),
@@ -192,6 +192,9 @@ export async function createOrder(
     if (discountMinor > subtotalMinor) return { error: 'discount_exceeds_total' as const };
     const rates = ratesFor((kept ? kept.rates : await ratesAt(client, input.outletId))?.[input.outletId] ?? NO_CHARGES, input.type);
     const c = chargesOn(subtotalMinor - discountMinor, rates);
+    // The customer's price stands, but a till could name an old menu on purpose, so it is on record.
+    const now = kept && await priceLines(client, input.items);
+    const oldPrice = now && ('error' in now || totalOf(now) !== subtotalMinor);
     // The till had an older price. The customer has to hear the new total before anything is made.
     if (!input.offline && input.totalMinor !== undefined && input.totalMinor !== c.totalMinor) return { error: 'total_changed' as const };
 
@@ -225,7 +228,7 @@ export async function createOrder(
       for (const p of l.parts) await add(p, id, l.note);
     }
     await client.query('INSERT INTO order_status_history (order_id, status, by, at) VALUES ($1,$2,$3,$4)', [orderId, 'new', ctx.user.id, o.rows[0].created_at]);
-    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: input.offline ? 'order.offline' : 'order.create', entity: 'order', entityId: orderId });
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: oldPrice ? 'order.old_price' : input.offline ? 'order.offline' : 'order.create', entity: 'order', entityId: orderId });
 
     return (await viewsOf(client, o.rows))[0]!;
   });
@@ -249,9 +252,9 @@ export async function tryClaimConsumption(pool: Db, tenantId: string, orderId: s
   });
 }
 
-export async function appendOrderStatus(pool: Db, tenantId: string, orderId: string, status: string, by: string) {
+export async function appendOrderStatus(pool: Db, tenantId: string, orderId: string, status: string, by: string, cancelReason?: string) {
   await withTenant(pool, tenantId, async client => {
-    await client.query('UPDATE orders SET status = $1 WHERE id = $2', [status, orderId]);
+    await client.query('UPDATE orders SET status = $1, cancel_reason = $3 WHERE id = $2', [status, orderId, cancelReason ?? null]);
     await client.query('INSERT INTO order_status_history (order_id, status, by) VALUES ($1,$2,$3)', [orderId, status, by]);
   });
 }
@@ -323,6 +326,10 @@ export async function createPayment(pool: Db, ctx: { user: F.PgUser; tenantId: s
     return { ...r.rows[0], amountMinor: Number(r.rows[0].amountMinor), late: late && { day: late.day, countedAs: late.countedAs } };
   });
 }
+
+// Whether that money belongs in a drawer that other people opened and counted: they would answer for it.
+export const closedByOthers = async (client: pg.PoolClient, userId: string, outletId: string, at: Date): Promise<boolean> =>
+  !!(await client.query('SELECT 1 FROM cash_shifts WHERE outlet_id = $1 AND opened_at <= $2 AND closed_at > $2 AND $3 NOT IN (opened_by, closed_by)', [outletId, at, userId])).rows[0];
 
 interface Late { shift: string | null; at: Date | null; day?: string; countedAs?: '5200' | '3000' }
 // Money taken without internet counts on the day, and in the drawer, it was taken. If that day is
