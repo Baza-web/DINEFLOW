@@ -23,6 +23,7 @@ Statuses: Not Started · Partially Implemented · Tested · Requires Configurati
 | Hotel | Room types, seasonal and weekend prices, bookings, check-in and out, moves and longer stays, guest bills, orders signed to the room, housekeeping with supplies, occupancy | Tested |
 | Service charge and tax | Owner's own rates per outlet, on orders, receipts, guests' phones, offline sales and hotel bills; in the books and a report | Tested (rates need confirming by a professional, G5) |
 | Ordering from the guest's phone | QR codes per table and counter, menu only or ordering, staff accept or decline, live progress for the guest, printable sheet | Tested |
+| Putting mistakes right | Undo drawer cash, recount a drawer, cancel invoices and deliveries, supplier credits, correct guest payments, undo a check-in, give back a kept deposit. History kept, books reversed | Tested |
 | Reservations | Tables by area, best-fitting free table, seat, move, no-show, returning guests | Tested |
 | Monitor | Hourly check of every tenant's books, stock, cash and bookings | Tested |
 | Demo data | A cart, a restaurant group, a hotel and a franchisee (`npm run demo`) | Partially Implemented (run by hand; checked by the monitor) |

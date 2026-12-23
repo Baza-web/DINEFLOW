@@ -24,6 +24,7 @@ export interface MovementRow {
   id: string; tenantId: string; outletId: string; ingredientId: string;
   type: 'receipt' | 'consumption' | 'adjustment' | 'transfer_out' | 'transfer_in' | 'revaluation';
   reason?: string; qty: number; valueMinor: number; ref?: string; by: string; at: number; idempotencyKey?: string;
+  undone?: boolean; undoes?: string;
   // Set when this movement ended a spell of negative stock: how much the value on hand was restated by.
   restatedMinor?: number;
 }
@@ -34,14 +35,14 @@ const toIngredient = (r: { id: string; tenant_id: string; name: string; unit: st
 
 const toMovement = (r: {
   id: string; tenant_id: string; outlet_id: string; ingredient_id: string; type: string;
-  reason: string | null; qty: string; value_minor: string; ref: string | null; by: string; at: string; idempotency_key: string | null;
+  reason: string | null; qty: string; value_minor: string; ref: string | null; by: string; at: string; idempotency_key: string | null; undone?: boolean; reverses: string | null;
 }): MovementRow => ({
   id: r.id, tenantId: r.tenant_id, outletId: r.outlet_id, ingredientId: r.ingredient_id, type: r.type as MovementRow['type'],
   reason: r.reason ?? undefined, qty: Number(r.qty), valueMinor: Number(r.value_minor), ref: r.ref ?? undefined,
-  by: r.by, at: Number(r.at), idempotencyKey: r.idempotency_key ?? undefined,
+  by: r.by, at: Number(r.at), idempotencyKey: r.idempotency_key ?? undefined, undone: r.undone, undoes: r.reverses ?? undefined,
 });
 
-const MOVEMENT_COLS = `id, tenant_id, outlet_id, ingredient_id, type, reason, qty, value_minor, ref, by, floor(extract(epoch FROM at) * 1000) AS at, idempotency_key`;
+const MOVEMENT_COLS = `id, tenant_id, outlet_id, ingredient_id, type, reason, qty, value_minor, ref, by, floor(extract(epoch FROM at) * 1000) AS at, idempotency_key, reverses`;
 
 // ---------- Ingredients ----------
 export async function listIngredients(pool: Db, tenantId: string): Promise<IngredientRow[]> {
@@ -84,12 +85,14 @@ export async function listStock(pool: Db, tenantId: string, outletId: string | n
   });
 }
 
+interface Balance { qty: number; valueMinor: number; lastUnitCostMinor: number }
+
 // Locks the (outlet, ingredient) balance row for the rest of the open transaction,
 // creating it at zero first if it doesn't exist yet. Must only be called from inside an
 // already-open `withTenant`/`withPlatform` transaction, immediately before computing and
 // writing a new value - never read and cached across an `await` boundary that could let
 // another transaction's write slip in between.
-async function lockBalance(client: pg.PoolClient, outletId: string, ingredientId: string): Promise<{ qty: number; valueMinor: number; lastUnitCostMinor: number }> {
+async function lockBalance(client: pg.PoolClient, outletId: string, ingredientId: string): Promise<Balance> {
   await client.query(
     `INSERT INTO stock_balances (tenant_id, outlet_id, ingredient_id) VALUES (current_setting('app.tenant_id')::uuid, $1, $2) ON CONFLICT (outlet_id, ingredient_id) DO NOTHING`,
     [outletId, ingredientId],
@@ -104,12 +107,12 @@ async function lockBalance(client: pg.PoolClient, outletId: string, ingredientId
 async function insertMovement(
   client: pg.PoolClient,
   tenantId: string,
-  m: { outletId: string; ingredientId: string; type: MovementRow['type']; reason?: string; qty: number; valueMinor: number; ref?: string; by: string; idempotencyKey?: string },
+  m: { outletId: string; ingredientId: string; type: MovementRow['type']; reason?: string; qty: number; valueMinor: number; ref?: string; by: string; idempotencyKey?: string; reverses?: string },
 ): Promise<MovementRow> {
   const r = await client.query(
-    `INSERT INTO movements (tenant_id, outlet_id, ingredient_id, type, reason, qty, value_minor, ref, by, idempotency_key)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING ${MOVEMENT_COLS}`,
-    [tenantId, m.outletId, m.ingredientId, m.type, m.reason ?? null, m.qty, m.valueMinor, m.ref ?? null, m.by, m.idempotencyKey ?? null],
+    `INSERT INTO movements (tenant_id, outlet_id, ingredient_id, type, reason, qty, value_minor, ref, by, idempotency_key, reverses)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING ${MOVEMENT_COLS}`,
+    [tenantId, m.outletId, m.ingredientId, m.type, m.reason ?? null, m.qty, m.valueMinor, m.ref ?? null, m.by, m.idempotencyKey ?? null, m.reverses ?? null],
   );
   return toMovement(r.rows[0]);
 }
@@ -124,7 +127,28 @@ export async function findMovementByIdempotencyKey(pool: Db, tenantId: string, k
 // The most recent `limit` movements, oldest first.
 export async function listMovements(pool: Db, tenantId: string, limit: number): Promise<MovementRow[]> {
   return withTenant(pool, tenantId, async client =>
-    (await client.query(`SELECT * FROM (SELECT ${MOVEMENT_COLS} FROM movements WHERE ${MINE} ORDER BY at DESC, id DESC LIMIT $1) recent ORDER BY at, id`, [limit])).rows.map(toMovement));
+    (await client.query(`SELECT recent.*, EXISTS (SELECT 1 FROM movements r WHERE r.reverses = recent.id) AS undone FROM (SELECT ${MOVEMENT_COLS} FROM movements WHERE ${MINE} ORDER BY at DESC, id DESC LIMIT $1) recent ORDER BY at, id`, [limit])).rows.map(toMovement));
+}
+
+// What one movement does to a balance. `restated` is by how much ending a spell of negative stock
+// changes the value on hand.
+function step(bal: Balance, c: { qty: number; valueMinor?: number }): { after: Balance; valueMinor: number; restated: number } {
+  const average = bal.qty > 0 ? (bal.valueMinor * c.qty) / bal.qty : bal.lastUnitCostMinor * c.qty;
+  const valueMinor = c.valueMinor ?? (Math.round(average) || 0);
+  const lastUnitCostMinor = c.valueMinor === undefined ? bal.lastUnitCostMinor : c.valueMinor / c.qty;
+  const qty = bal.qty + c.qty, value = bal.valueMinor + valueMinor;
+  const restated = bal.qty < 0 && c.qty > 0 ? Math.round(lastUnitCostMinor * qty) - value : 0;
+  return { after: { qty, valueMinor: value + restated, lastUnitCostMinor }, valueMinor, restated };
+}
+
+const saveBalance = (client: pg.PoolClient, m: { outletId: string; ingredientId: string }, b: Balance) => client.query(
+  'UPDATE stock_balances SET qty = $1, value_minor = $2, last_unit_cost_minor = $3 WHERE outlet_id = $4 AND ingredient_id = $5',
+  [b.qty, b.valueMinor, b.lastUnitCostMinor, m.outletId, m.ingredientId]);
+
+async function restate(client: pg.PoolClient, ctx: { user: { id: string }; tenantId: string }, m: MovementRow, restated: number) {
+  if (restated === 0) return;
+  await insertMovement(client, ctx.tenantId, { outletId: m.outletId, ingredientId: m.ingredientId, type: 'revaluation', qty: 0, valueMinor: restated, ref: m.id, by: ctx.user.id });
+  m.restatedMinor = restated;
 }
 
 // The one place a stock balance changes, so that value_minor is always exactly the sum of the
@@ -140,26 +164,34 @@ async function changeStock(
   ctx: { user: { id: string }; tenantId: string },
   c: { outletId: string; ingredientId: string; type: MovementRow['type']; qty: number; valueMinor?: number; reason?: string; ref?: string; idempotencyKey?: string },
 ): Promise<MovementRow> {
-  const bal = await lockBalance(client, c.outletId, c.ingredientId);
-  const average = bal.qty > 0 ? (bal.valueMinor * c.qty) / bal.qty : bal.lastUnitCostMinor * c.qty;
-  const valueMinor = c.valueMinor ?? (Math.round(average) || 0);
-  const unitCost = c.valueMinor === undefined ? bal.lastUnitCostMinor : c.valueMinor / c.qty;
-  const qty = bal.qty + c.qty;
+  const { after, valueMinor, restated } = step(await lockBalance(client, c.outletId, c.ingredientId), c);
   const movement = await insertMovement(client, ctx.tenantId, { ...c, valueMinor, by: ctx.user.id });
-  let value = bal.valueMinor + valueMinor;
-  if (bal.qty < 0 && c.qty > 0) {
-    const restated = Math.round(unitCost * qty) - value;
-    if (restated !== 0) {
-      await insertMovement(client, ctx.tenantId, { outletId: c.outletId, ingredientId: c.ingredientId, type: 'revaluation', qty: 0, valueMinor: restated, ref: movement.id, by: ctx.user.id });
-      movement.restatedMinor = restated;
-      value += restated;
-    }
-  }
-  await client.query(
-    'UPDATE stock_balances SET qty = $1, value_minor = $2, last_unit_cost_minor = $3 WHERE outlet_id = $4 AND ingredient_id = $5',
-    [qty, value, unitCost, c.outletId, c.ingredientId],
-  );
+  await restate(client, ctx, movement, restated);
+  await saveBalance(client, c, after);
   return movement;
+}
+
+// Takes back goods that were never received, or not in that quantity. What was used since was costed as
+// if they had been there, so the item's history is worked out again without them. The difference is
+// recorded as a restatement, which the caller posts to cost of goods sold like any other.
+export async function cancelReceipt(client: pg.PoolClient, ctx: { user: F.PgUser; tenantId: string }, id: string, valueMinor: number): Promise<MovementRow> {
+  const wrong = toMovement((await client.query(`SELECT ${MOVEMENT_COLS} FROM movements WHERE id = $1`, [id])).rows[0]);
+  const bal = await lockBalance(client, wrong.outletId, wrong.ingredientId);
+  const rest = (await client.query(
+    `SELECT m.type, m.qty, m.value_minor FROM movements m
+     WHERE m.${MINE} AND m.outlet_id = $1 AND m.ingredient_id = $2 AND m.id <> $3 AND m.type <> 'revaluation' AND m.reverses IS NULL AND NOT EXISTS (SELECT 1 FROM movements u WHERE u.reverses = m.id)
+     ORDER BY m.at, m.id`, [wrong.outletId, wrong.ingredientId, id])).rows;
+  let real: Balance = { qty: 0, valueMinor: 0, lastUnitCostMinor: 0 };
+  for (const m of rest) {
+    const qty = Number(m.qty), value = Number(m.value_minor);
+    // What another outlet was sent, it holds at the value it was sent at.
+    if (m.type === 'transfer_out') real = { ...real, qty: real.qty + qty, valueMinor: real.valueMinor + value };
+    else real = step(real, { qty, valueMinor: m.type === 'receipt' || m.type === 'transfer_in' ? value : undefined }).after;
+  }
+  const back = await insertMovement(client, ctx.tenantId, { outletId: wrong.outletId, ingredientId: wrong.ingredientId, type: 'receipt', qty: -wrong.qty, valueMinor: -valueMinor || 0, ref: wrong.ref, by: ctx.user.id, reverses: id });
+  await restate(client, ctx, back, real.valueMinor - (bal.valueMinor - valueMinor));
+  await saveBalance(client, wrong, real);
+  return back;
 }
 
 export async function postReceipt(

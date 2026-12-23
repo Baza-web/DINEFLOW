@@ -2,6 +2,7 @@
 // less refunds, without tax and service
 // charge) on the day it was received, in the tenant's own time zone. The ledger posts sales the
 // same way, so the two agree unless someone posts to the sales accounts by hand.
+import { OWED } from './procurement-pg.ts';
 import { MINE, withTenant, type Db } from './db.ts';
 
 export interface DashboardAccess { inventory: boolean; purchasing: boolean; invoices: boolean; cash: boolean }
@@ -72,7 +73,7 @@ export async function dashboard(db: Db, tenantId: string, days: number, outletId
       overdueInvoices: access.invoices ? await count(
         `SELECT COUNT(*) AS n FROM supplier_invoices i JOIN purchase_orders po ON po.id = i.purchase_order_id
          WHERE i.${MINE} AND i.due_date < $2::date AND ($1::uuid IS NULL OR po.outlet_id = $1)
-           AND i.total_minor > COALESCE((SELECT SUM(p.amount_minor) FROM supplier_payments p WHERE p.invoice_id = i.id), 0)`,
+           AND ${OWED} > 0`,
         [outletId, today],
       ) : null,
     };

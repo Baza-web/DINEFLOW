@@ -394,3 +394,26 @@ API: `qr.ts`, `qr-pg.ts`, migration 0015. Web: `order.html`, `src/guest/`, `ui/g
 - Tax on a room counts on the day of the night or extra, as the income does in the books, not when it is paid. Restaurant orders count when paid or signed to the room.
 - Occupancy and average income a night are without tax and service charge.
 - Monitor: `room_charges` checks every night against the booking's rates; `tax_in_books` covers room bills too.
+
+## 31. Putting mistakes right
+`corrections-pg.ts`, `corrections.ts`, migration 0021, `test/corrections.test.ts`. The rule: **the wrong record stays, and a second record that points at it (`reverses`) takes it back**, in the books too. A record can be taken back once (unique index on `reverses`); every correction asks for a reason and is logged. Each needs the right the mistake itself was made with.
+
+| Mistake | Route | What happens |
+|---|---|---|
+| Cash put in or taken out of a drawer | `POST /cash-movements/:id/undo` | Opposite movement in the same drawer; the entry is reversed. Only bank, expense and safe movements: the others follow their own record |
+| Drawer counted wrong | `POST /shifts/:id/recount` | New count and banked amount; the old ones are kept in `cash_recounts`. Until the next drawer of that outlet opens, since that starts from this count |
+| Supplier payment, credit or money back | `POST /supplier-payments/:id/undo` | Negative row in `supplier_payments`; cash goes back to the drawer it came from |
+| Supplier invoice | `POST /supplier-invoices/:id/cancel` | Payments first. The number and the goods are free again, so the right invoice can be entered |
+| Supplier gives something back | `POST /supplier-invoices/:id/credits` | `how`: `owed` takes it off what is owed, `cash` or `bank` records money back. Both go to 5050. Goods sent back leave stock as an adjustment with reason `returned`, which posts to 5050 as well |
+| Delivery on a purchase order | `POST /purchase-orders/:id/cancel-delivery` | Invoice first. See stock below |
+| Stock received without an order | `POST /stock/receipts/:id/undo` | See stock below |
+| Line on a guest's bill | `POST /hotel/bookings/:id/undo` | Payments, refunds, extras and amounts taken off. With `method` a payment is entered again as paid that way, also after checkout |
+| Wrong guest checked in | `POST /hotel/bookings/:id/undo-check-in` | Only while nothing but payments is on the bill |
+| Deposit kept at cancellation | `POST /hotel/bookings/:id/refunds` | Up to what was kept, at any time later; comes out of 4500 |
+
+- **Cash is corrected in the drawer of the mistake, not today's**, because no cash changes hands now. If that drawer was already counted, the amount it seemed to be over or short was this mistake, so that goes back as well (entry `recount:<movement>`).
+- **A record and its cash are found by the same instant** (`at`), read as text: a JavaScript date drops the microseconds and then finds nothing.
+- **Stock:** `cancelReceipt` works the item's whole history out again without the cancelled goods, because everything used since was costed as if they had been there. The difference is a `revaluation` movement, posted to 5000 like any other. A stock count made in between was a count of what was really there, so count again after cancelling.
+- **Checks before money moves:** nobody can take more out of a drawer than it should hold (`not_enough_in_drawer`), and closing a drawer more than 5% from what it should hold asks once more on screen.
+- **Monitor:** `supplier_not_in_books` covers cancelled invoices and credits, `drawer_in_books` the recounts, `cash_unexplained` money back from suppliers.
+- **Not correctable this way:** a completed sale (refund it), a checkout, a cancellation of a booking, a stock count (count again), a royalty payment.

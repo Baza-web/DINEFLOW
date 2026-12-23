@@ -105,11 +105,10 @@ export async function procurementRoutes(d: Deps, req: IncomingMessage, res: Serv
         await postRestatement(tx, c.tenantId, receipt, c.user.id);
         value += l.valueMinor;
       }
-      const lines = po.lines.map(l => ({ ...l, receivedQty: l.receivedQty + (got.get(l.ingredientId)?.qty ?? 0), receivedMinor: l.receivedMinor + (got.get(l.ingredientId)?.valueMinor ?? 0) }));
-      const status = lines.every(l => l.receivedQty === l.qty) ? 'received' : 'partial';
+      const status = po.lines.every(l => l.receivedQty + (got.get(l.ingredientId)?.qty ?? 0) === l.qty) ? 'received' : 'partial';
       await PPG.recordReceipt(tx, c, po.id, key!, [...got].map(([ingredientId, l]) => ({ ingredientId, qty: l.qty })), status);
       await autoPost(tx, c.tenantId, `Goods received for PO #${po.number}`, 'goods_receipt', `grn:${po.id}:${key}`, c.user.id, [['1200', 'dr', value], ['2100', 'cr', value]]);
-      return { ...po, lines, status };
+      return (await PPG.lockPurchaseOrder(tx, c.tenantId, po.id))!;
     });
     if ('error' in r) { send(res, r.status, { error: r.error }); return true; }
     send(res, 200, r);
@@ -172,7 +171,8 @@ export async function procurementRoutes(d: Deps, req: IncomingMessage, res: Serv
       if (!invoice) return { error: 'not_found', status: 404 };
       const usedFor = await PPG.supplierPaymentInvoice(tx, c.tenantId, key);
       if (usedFor) return usedFor === invoice.id ? invoice : { error: 'conflict', status: 409 };
-      if (amountMinor > invoice.totalMinor - invoice.paidMinor) return { error: 'exceeds_outstanding', status: 409 };
+      if (invoice.status === 'cancelled') return { error: 'invoice_cancelled', status: 409 };
+      if (amountMinor > invoice.dueMinor) return { error: 'exceeds_outstanding', status: 409 };
       if (method === 'cash') {
         const refused = await payFromDrawer(tx, c, { outletId: invoice.outletId, kind: 'supplier', amountMinor, reason: `Invoice ${invoice.invoiceNumber}`, fromDrawer });
         if (refused) return { ...refused, status: 409 };

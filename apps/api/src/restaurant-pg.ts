@@ -405,7 +405,8 @@ export interface ShiftRow {
   id: string; outletId: string; openedBy: string; openedAt: number; openingFloatMinor: number;
   closedBy: string | null; closedAt: number | null; expectedMinor: number; countedMinor: number | null; varianceMinor: number | null; note: string | null;
   lateMinor: number; // cash sales that arrived after the drawer was counted
-  openingNote: string | null; bankedMinor: number | null; movements: { kind: CashKind; amountMinor: number; reason: string; at: number }[];
+  openingNote: string | null; bankedMinor: number | null; movements: { id: string; kind: CashKind; amountMinor: number; reason: string; at: number; undone: boolean; undoes: boolean }[];
+  recounts: { countedMinor: number; bankedMinor: number; reason: string; by: string; at: number }[]; // what the count was before each correction
 }
 export type CashKind = 'bank' | 'expense' | 'to_safe' | 'from_safe' | 'supplier' | 'stock' | 'guest_payment' | 'guest_refund';
 
@@ -419,8 +420,10 @@ const SHIFT_SELECT = `
            + COALESCE((SELECT SUM(m.amount_minor) FROM cash_movements m WHERE m.shift_id = s.id), 0)
          ) AS expected_now,
          COALESCE((SELECT SUM(p.amount_minor) FROM payments p WHERE p.shift_id = s.id AND p.method = 'cash' AND p.arrived_at > s.closed_at), 0) AS late,
-         COALESCE((SELECT json_agg(json_build_object('kind', m.kind, 'amountMinor', m.amount_minor, 'reason', m.reason, 'at', floor(extract(epoch FROM m.at) * 1000)) ORDER BY m.at)
-                   FROM cash_movements m WHERE m.shift_id = s.id), '[]') AS movements
+         COALESCE((SELECT json_agg(json_build_object('id', m.id, 'undone', EXISTS (SELECT 1 FROM cash_movements r WHERE r.reverses = m.id), 'undoes', m.reverses IS NOT NULL, 'kind', m.kind, 'amountMinor', m.amount_minor, 'reason', m.reason, 'at', floor(extract(epoch FROM m.at) * 1000)) ORDER BY m.at)
+                   FROM cash_movements m WHERE m.shift_id = s.id), '[]') AS movements,
+         COALESCE((SELECT json_agg(json_build_object('countedMinor', c.old_counted_minor, 'bankedMinor', c.old_banked_minor, 'reason', c.reason, 'by', u.email, 'at', floor(extract(epoch FROM c.at) * 1000)) ORDER BY c.at)
+                   FROM cash_recounts c JOIN users u ON u.id = c.by WHERE c.shift_id = s.id), '[]') AS recounts
   FROM cash_shifts s JOIN users ou ON ou.id = s.opened_by LEFT JOIN users cu ON cu.id = s.closed_by`;
 
 const toShift = (r: any): ShiftRow => ({
@@ -428,7 +431,7 @@ const toShift = (r: any): ShiftRow => ({
   closedBy: r.closed_email, closedAt: r.closed_at && ms(r.closed_at), expectedMinor: Number(r.expected_now),
   countedMinor: r.counted_minor === null ? null : Number(r.counted_minor),
   varianceMinor: r.counted_minor === null ? null : Number(r.counted_minor) - Number(r.expected_now), note: r.note,
-  openingNote: r.opening_note, bankedMinor: r.banked_minor === null ? null : Number(r.banked_minor), movements: r.movements, lateMinor: Number(r.late),
+  openingNote: r.opening_note, bankedMinor: r.banked_minor === null ? null : Number(r.banked_minor), movements: r.movements, recounts: r.recounts, lateMinor: Number(r.late),
 });
 
 // A shared lock: payments don't block one another, but closing the shift waits for any payment
@@ -438,13 +441,19 @@ async function lockOpenShift(client: pg.PoolClient, outletId: string): Promise<s
   return r.rows[0]?.id ?? null;
 }
 
-async function insertCashMovement(client: pg.PoolClient, ctx: { user: F.PgUser; tenantId: string }, m: { shiftId: string; kind: CashKind; amountMinor: number; reason: string; idempotencyKey?: string }): Promise<string> {
-  const signed = m.kind === 'from_safe' || m.kind === 'guest_payment' ? m.amountMinor : -m.amountMinor;
+// A reversal gives its amount as it changes the drawer; anything else gives it without a sign.
+export async function insertCashMovement(client: pg.PoolClient, ctx: { user: F.PgUser; tenantId: string }, m: { shiftId: string; kind: CashKind; amountMinor: number; reason: string; idempotencyKey?: string; reverses?: string }): Promise<string> {
+  const signed = m.reverses || m.kind === 'from_safe' || m.kind === 'guest_payment' ? m.amountMinor : -m.amountMinor;
   return (await client.query(
-    'INSERT INTO cash_movements (tenant_id, shift_id, kind, amount_minor, reason, by, idempotency_key) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id',
-    [ctx.tenantId, m.shiftId, m.kind, signed, m.reason, ctx.user.id, m.idempotencyKey ?? null],
+    'INSERT INTO cash_movements (tenant_id, shift_id, kind, amount_minor, reason, by, idempotency_key, reverses) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id',
+    [ctx.tenantId, m.shiftId, m.kind, signed, m.reason, ctx.user.id, m.idempotencyKey ?? null, m.reverses ?? null],
   )).rows[0].id;
 }
+
+export const getShift = async (client: pg.PoolClient, id: string): Promise<ShiftRow> => toShift((await client.query(`${SHIFT_SELECT} WHERE s.id = $1`, [id])).rows[0]);
+
+// Nobody can take out more than is there, so an amount above that was typed wrong or came from elsewhere.
+const tooMuch = async (client: pg.PoolClient, shiftId: string, amountMinor: number) => amountMinor > 0 && amountMinor > (await getShift(client, shiftId)).expectedMinor;
 
 // Cash paid to a supplier comes out of the outlet's open drawer unless the person says it came from
 // somewhere else (a safe, their pocket). Without this the drawer would be reported short.
@@ -452,11 +461,12 @@ export async function payFromDrawer(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   input: { outletId: string; kind: 'supplier' | 'stock'; amountMinor: number; reason: string; fromDrawer?: boolean },
-): Promise<{ error: 'no_open_shift' } | undefined> {
+): Promise<{ error: 'no_open_shift' | 'not_enough_in_drawer' } | undefined> {
   if (input.fromDrawer === false || input.amountMinor === 0) return undefined;
   return withTenant(pool, ctx.tenantId, async client => {
     const shiftId = await lockOpenShift(client, input.outletId);
     if (!shiftId) return input.fromDrawer ? { error: 'no_open_shift' as const } : undefined;
+    if (await tooMuch(client, shiftId, input.amountMinor)) return { error: 'not_enough_in_drawer' as const };
     await insertCashMovement(client, ctx, { ...input, shiftId });
     return undefined;
   });
@@ -472,16 +482,17 @@ export async function moveCash(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
   input: { shiftId: string; kind: CashKind; amountMinor: number; reason: string; idempotencyKey: string },
-): Promise<{ shift: ShiftRow; movementId?: string } | { error: 'not_found' | 'shift_already_closed' | 'conflict' }> {
+): Promise<{ shift: ShiftRow; movementId?: string } | { error: 'not_found' | 'shift_already_closed' | 'conflict' | 'not_enough_in_drawer' }> {
   return withTenant(pool, ctx.tenantId, async client => {
     const shift = (await client.query('SELECT closed_at FROM cash_shifts WHERE id = $1 FOR UPDATE', [input.shiftId])).rows[0];
     if (!shift) return { error: 'not_found' as const };
     const dup = (await client.query(`SELECT shift_id FROM cash_movements WHERE ${MINE} AND idempotency_key = $1`, [input.idempotencyKey])).rows[0];
     if (dup && dup.shift_id !== input.shiftId) return { error: 'conflict' as const };
     if (!dup && shift.closed_at) return { error: 'shift_already_closed' as const };
+    if (!dup && input.kind !== 'from_safe' && await tooMuch(client, input.shiftId, input.amountMinor)) return { error: 'not_enough_in_drawer' as const };
     const movementId = dup ? undefined : await insertCashMovement(client, ctx, input);
     if (movementId) await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'shift.cash', entity: 'cash_shift', entityId: input.shiftId });
-    return { shift: toShift((await client.query(`${SHIFT_SELECT} WHERE s.id = $1`, [input.shiftId])).rows[0]), movementId };
+    return { shift: await getShift(client, input.shiftId), movementId };
   });
 }
 
@@ -512,7 +523,7 @@ export async function openShift(pool: Db, ctx: { user: F.PgUser; tenantId: strin
     );
     if (!r.rows[0]) return { error: 'shift_already_open' as const };
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'shift.open', entity: 'cash_shift', entityId: r.rows[0].id });
-    return toShift((await client.query(`${SHIFT_SELECT} WHERE s.id = $1`, [r.rows[0].id])).rows[0]);
+    return getShift(client, r.rows[0].id);
   });
 }
 
@@ -521,10 +532,10 @@ export async function closeShift(pool: Db, ctx: { user: F.PgUser; tenantId: stri
     const shift = (await client.query('SELECT closed_at FROM cash_shifts WHERE id = $1 FOR UPDATE', [id])).rows[0];
     if (!shift) return { error: 'not_found' as const };
     if (shift.closed_at) return { error: 'shift_already_closed' as const };
-    const { expectedMinor } = toShift((await client.query(`${SHIFT_SELECT} WHERE s.id = $1`, [id])).rows[0]);
+    const { expectedMinor } = await getShift(client, id);
     await client.query('UPDATE cash_shifts SET closed_by = $2, closed_at = now(), expected_minor = $3, counted_minor = $4, note = $5, banked_minor = $6 WHERE id = $1', [id, ctx.user.id, expectedMinor, countedMinor, note, bankedMinor]);
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'shift.close', entity: 'cash_shift', entityId: id });
-    return toShift((await client.query(`${SHIFT_SELECT} WHERE s.id = $1`, [id])).rows[0]);
+    return getShift(client, id);
   });
 }
 

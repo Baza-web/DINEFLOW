@@ -139,7 +139,7 @@ export async function hotelRoutes(d: Deps, req: IncomingMessage, res: ServerResp
     return 'error' in r ? reply(r) : reply(r.booking, r.created);
   }
 
-  const m = /^\/hotel\/bookings\/([\w-]+)(?:\/(change|check-in|check-out|cancel|no-show|charges|adjustments|payments|refunds))?$/.exec(path);
+  const m = /^\/hotel\/bookings\/([\w-]+)(?:\/(change|check-in|undo-check-in|check-out|undo|cancel|no-show|charges|adjustments|payments|refunds))?$/.exec(path);
   if (!m) return false;
   const [, id, action] = m as unknown as [string, string, string | undefined];
   if (!action) {
@@ -148,13 +148,18 @@ export async function hotelRoutes(d: Deps, req: IncomingMessage, res: ServerResp
     return c ? reply((await H.getBooking(pool, c.tenantId, id)) ?? { error: 'not_found' }) : true;
   }
   if (req.method !== 'POST') return false;
-  const c = await may(({ charges: 'hotel.folio.charge', payments: 'hotel.folio.payment', adjustments: 'hotel.folio.adjust', refunds: 'hotel.folio.adjust' } as Record<string, string>)[action] ?? 'hotel.booking.manage');
+  const c = await may(({ charges: 'hotel.folio.charge', payments: 'hotel.folio.payment', adjustments: 'hotel.folio.adjust', undo: 'hotel.folio.adjust', refunds: 'hotel.folio.adjust' } as Record<string, string>)[action] ?? 'hotel.booking.manage');
   if (!c) return true;
   const b = await readJson(req);
   const method = METHODS.has(b.method as string) ? (b.method as H.Method) : undefined;
   const reason = short(b.reason, 200);
 
   if (action === 'check-in') return reply(await H.checkIn(pool, c, id));
+  if (action === 'undo-check-in') return reply(await H.undoCheckIn(pool, c, id));
+  if (action === 'undo') {
+    const entryId = str(b.entryId);
+    return entryId && reason && (b.method === undefined || method) ? reply(await H.undoEntry(pool, c, id, { entryId, reason, method })) : bad();
+  }
   if (action === 'check-out') return reply(await H.checkOut(pool, c, id, { leftOnTime: b.leftOnTime === true }));
   if (action === 'change') {
     if ((b.arrival !== undefined && !isDate(b.arrival)) || (b.departure !== undefined && !isDate(b.departure))) return bad('invalid_dates');

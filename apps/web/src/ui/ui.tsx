@@ -154,7 +154,7 @@ export function Dialog({ title, onClose, side, children }: { title: string; onCl
   );
 }
 // `onSubmit` may throw a plain Error with a sentence to show, or let an API error through. It returns
-// 'handled' when it has already closed the dialog. Nothing closes it while it is saving: the save
+// 'handled' when it has already closed the dialog, or 'stay' to keep it open with something more to ask. Nothing closes it while it is saving: the save
 // would go through regardless, unseen.
 export function FormDialog({ title, submit, dismiss = 'Cancel', danger, disabled, onClose, onSubmit, children }: { title: string; submit: string; dismiss?: string; danger?: boolean; disabled?: boolean; onClose: () => void; onSubmit: () => Promise<unknown>; children: ReactNode }) {
   const [busy, setBusy] = useState(false);
@@ -166,7 +166,7 @@ export function FormDialog({ title, submit, dismiss = 'Cancel', danger, disabled
     e.preventDefault();
     if (busy) return;
     setBusy(true); setError('');
-    try { if (await onSubmit() !== 'handled') onClose(); } catch (err) { setError(errorText(err)); setBusy(false); }
+    try { const r = await onSubmit(); if (r === 'stay') setBusy(false); else if (r !== 'handled') onClose(); } catch (err) { setError(errorText(err)); setBusy(false); }
   }
   const close = () => { if (!busy) onClose(); };
   return (
@@ -177,6 +177,16 @@ export function FormDialog({ title, submit, dismiss = 'Cancel', danger, disabled
         <footer><button type="button" className="ghost" disabled={busy} onClick={close}>{dismiss}</button><button className={danger ? 'danger' : undefined} disabled={busy || disabled}>{busy ? 'Saving…' : submit}</button></footer>
       </form>
     </Dialog>
+  );
+}
+// Taking something back: the wrong record stays in the history, with this reason.
+export function UndoDialog({ title, submit = 'Undo', done, onClose, run, children }: { title: string; submit?: string; done: string; onClose: () => void; run: (reason: string) => Promise<unknown>; children: ReactNode }) {
+  const [reason, setReason] = useState('');
+  return (
+    <FormDialog danger title={title} submit={submit} onClose={onClose} onSubmit={async () => { await run(check(reason.trim(), 'Say why, so it can be checked later.')); toast(done); }}>
+      <div>{children}</div>
+      <Field label="Reason"><input data-autofocus value={reason} maxLength={200} onChange={e => setReason(e.target.value)} placeholder="e.g. typed the wrong amount" /></Field>
+    </FormDialog>
   );
 }
 export function check<T>(value: T | undefined | false | null | '', message: string): T {

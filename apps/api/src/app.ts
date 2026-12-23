@@ -6,6 +6,7 @@ import { inventoryRoutes } from './inventory.ts';
 import { changePlan, financeRoutes } from './finance.ts';
 import { procurementRoutes } from './procurement.ts';
 import { restaurantRoutes } from './restaurant.ts';
+import { correctionRoutes } from './corrections.ts';
 import { menuRoutes } from './menu.ts';
 import { qrRoutes } from './qr.ts';
 import { reportRoutes } from './reports.ts';
@@ -428,6 +429,7 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
 
       const deps = { pool, authorize, authorizePlatform, send, readJson, str, tooMany: tooManyAttempts };
       if (await qrRoutes(deps, req, res, url)) return;
+      if (await correctionRoutes(deps, req, res, url.pathname)) return;
       if (await menuRoutes(deps, req, res, url.pathname)) return;
       if (await restaurantRoutes(deps, req, res, url.pathname)) return;
       if (await inventoryRoutes(deps, req, res, url)) return;

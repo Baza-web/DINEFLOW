@@ -22,21 +22,26 @@ export interface Ticket {
 export interface Shift {
   id: string; outletId: string; openedBy: string; openedAt: number; openingFloatMinor: number; closedBy: string | null; closedAt: number | null;
   expectedMinor: number; countedMinor: number | null; varianceMinor: number | null; note: string | null;
-  lateMinor: number; openingNote: string | null; bankedMinor: number | null; movements: { kind: string; amountMinor: number; reason: string; at: number }[];
+  lateMinor: number; openingNote: string | null; bankedMinor: number | null; movements: CashMovement[];
+  recounts: { countedMinor: number; bankedMinor: number; reason: string; by: string; at: number }[];
 }
+export interface CashMovement { id: string; kind: string; amountMinor: number; reason: string; at: number; undone: boolean; undoes: boolean }
 export interface Ingredient { id: string; name: string; unit: string; reorderLevel: number }
 export interface Stock { outletId: string; ingredientId: string; name: string; unit: string; qty: number; valueMinor: number; lastUnitCostMinor: number; low: boolean; negative: boolean }
-export interface Movement { id: string; outletId: string; ingredientId: string; type: string; reason?: string; qty: number; valueMinor: number; at: number }
+export interface Movement { id: string; outletId: string; ingredientId: string; type: string; reason?: string; qty: number; valueMinor: number; ref?: string; at: number; undone?: boolean; undoes?: string }
 export interface RecipeVersion { version: number; lines: { ingredientId: string; qty: number }[] }
 export interface FoodCost { orders: number; revenueMinor: number; costMinor: number; grossProfitMinor: number; foodCostBp: number | null; itemsWithoutRecipe: string[] }
 export interface Supplier { id: string; name: string; contact?: string; active: boolean }
 export interface PurchaseOrder {
   id: string; number: number; supplierId: string; outletId: string; status: 'draft' | 'approved' | 'partial' | 'received' | 'cancelled';
   lines: { ingredientId: string; qty: number; totalMinor: number; receivedQty: number; receivedMinor: number }[]; createdBy: string; totalMinor: number;
+  deliveries: { key: string; at: number; lines: { ingredientId: string; qty: number }[]; cancelled: boolean }[];
 }
 export interface Invoice {
   id: string; supplierId: string; purchaseOrderId: string; purchaseOrderNumber: number; invoiceNumber: string; invoiceDate: string; dueDate: string;
-  outletId: string; totalMinor: number; matchedMinor: number; paidMinor: number; status: 'unpaid' | 'part_paid' | 'paid';
+  outletId: string; totalMinor: number; matchedMinor: number; paidMinor: number; status: 'unpaid' | 'part_paid' | 'paid' | 'cancelled';
+  creditMinor: number; dueMinor: number; moneyBackMinor: number; cancelReason: string | null;
+  payments: { id: string; kind: 'payment' | 'credit' | 'money_back'; amountMinor: number; method: 'cash' | 'bank' | null; reason: string | null; at: number; undone: boolean }[];
 }
 export type AccountType = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';
 export interface Account { id: string; code: string; name: string; type: AccountType }
@@ -84,7 +89,7 @@ export interface Booking {
   arrival: string; departure: string; status: 'booked' | 'in_house' | 'checked_out' | 'cancelled' | 'no_show'; source: string; note: string | null; closedReason: string | null;
   stayRates: Rates; stay: { totalMinor: number; serviceMinor: number; taxes: Charges['taxes'] };
   nights: { night: string; rateMinor: number; totalMinor: number; charged: boolean }[];
-  entries: { id: string; kind: string; description: string; amountMinor: number; method: 'cash' | 'card' | 'bank' | null; orderId: string | null; at: number }[];
+  entries: { id: string; kind: string; description: string; amountMinor: number; method: 'cash' | 'card' | 'bank' | null; orderId: string | null; at: number; undone: boolean; undoes: boolean }[];
   balanceMinor: number; toComeMinor: number; dueMinor: number; refundableMinor: number;
 }
 export interface FreeType { roomTypeId: string; name: string; sleeps: number; totalMinor: number; nights: { night: string; rateMinor: number }[]; rooms: { id: string; number: string; clean: boolean }[] }

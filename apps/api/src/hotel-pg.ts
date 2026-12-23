@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { chargesOn, type Charges, type Rates } from './charges.ts';
+import { addCash, undoCash } from './corrections-pg.ts';
 import { MINE, overlapAs, withPlatform, withTenant, type Db } from './db.ts';
 import { autoPost } from './finance.ts';
 import * as F from './foundation.ts';
@@ -28,11 +29,11 @@ export interface Booking {
   nights: { night: string; rateMinor: number; totalMinor: number; charged: boolean }[];
   // What rooms and extras come to for the whole stay, less what was taken off, and the charges inside it.
   stay: Part & { totalMinor: number };
-  entries: { id: string; kind: string; description: string; amountMinor: number; method: Method | null; orderId: string | null; by: string; at: number }[];
+  entries: { id: string; kind: string; description: string; amountMinor: number; method: Method | null; orderId: string | null; by: string; at: number; undone: boolean; undoes: boolean }[];
   // What is on the bill now, the nights still to be added to it, and the two together: what the
   // guest has left to pay for the whole stay (negative when they have paid too much).
   balanceMinor: number; toComeMinor: number; dueMinor: number;
-  // How much can be paid back now: never more than the guest has really paid.
+  // How much can be paid back now: never more than the guest has really paid, and after a cancellation what was kept.
   refundableMinor: number;
 }
 
@@ -58,7 +59,7 @@ async function viewsOf(client: pg.PoolClient, rows: any[]): Promise<Booking[]> {
     const own = (nights.get(r.id) ?? []).map(n => ({ night: n.night as string, rateMinor: Number(n.rate_minor), totalMinor: Number(n.total_minor), charged: n.charged as boolean }));
     const rows = entries.get(r.id) ?? [];
     const bill = rows.map(e => ({
-      id: e.id, kind: e.kind, description: e.description, amountMinor: Number(e.amount_minor), method: e.method, orderId: e.order_id, by: e.email, at: e.at.getTime(),
+      id: e.id, kind: e.kind, description: e.description, amountMinor: Number(e.amount_minor), method: e.method, orderId: e.order_id, by: e.email, at: e.at.getTime(), undone: rows.some(x => x.reverses === e.id), undoes: e.reverses !== null,
     }));
     const balanceMinor = bill.reduce((s, e) => s + e.amountMinor, 0);
     const toComeMinor = isLive(r.status) ? own.reduce((s, n) => (n.charged ? s : s + n.totalMinor), 0) : 0;
@@ -73,7 +74,7 @@ async function viewsOf(client: pg.PoolClient, rows: any[]): Promise<Booking[]> {
       guestsCount: r.guests_count, arrival: r.arrival, departure: r.departure, status: r.status, source: r.source, note: r.note,
       closedReason: r.closed_reason, createdAt: r.created_at.getTime(), stayRates, nights: own, stay, entries: bill,
       balanceMinor, toComeMinor, dueMinor,
-      refundableMinor: Math.max(0, isLive(r.status) ? Math.min(-dueMinor, paidMinor) : r.status === 'checked_out' ? paidMinor : 0),
+      refundableMinor: Math.max(0, isLive(r.status) ? Math.min(-dueMinor, paidMinor) : paidMinor),
     };
   });
 }
@@ -349,13 +350,13 @@ const occupied = async (client: pg.PoolClient, roomId: string) =>
 
 // ---------- The guest's bill ----------
 // `part` is what of the amount is service charge and tax.
-interface Entry { kind: string; description: string; amountMinor: number; part?: Part; night?: string; method?: Method; orderId?: string; idempotencyKey?: string }
+interface Entry { kind: string; description: string; amountMinor: number; part?: Part; night?: string; method?: Method; orderId?: string; idempotencyKey?: string; reverses?: string }
 
 async function addEntry(client: pg.PoolClient, ctx: Ctx, bookingId: string, e: Entry): Promise<string> {
   const { serviceMinor, taxes } = e.part ?? NONE;
   return (await client.query(
-    'INSERT INTO folio_entries (tenant_id, booking_id, kind, description, amount_minor, method, order_id, by, idempotency_key, night, service_minor, tax_minor, taxes) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id',
-    [ctx.tenantId, bookingId, e.kind, e.description, e.amountMinor, e.method ?? null, e.orderId ?? null, ctx.user.id, e.idempotencyKey ?? null, e.night ?? null, serviceMinor, taxOf(e.part), JSON.stringify(taxes)])).rows[0].id;
+    'INSERT INTO folio_entries (tenant_id, booking_id, kind, description, amount_minor, method, order_id, by, idempotency_key, night, service_minor, tax_minor, taxes, reverses) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id',
+    [ctx.tenantId, bookingId, e.kind, e.description, e.amountMinor, e.method ?? null, e.orderId ?? null, ctx.user.id, e.idempotencyKey ?? null, e.night ?? null, serviceMinor, taxOf(e.part), JSON.stringify(taxes), e.reverses ?? null])).rows[0].id;
 }
 
 const taxOf = (p: Part = NONE) => p.taxes.reduce((s, t) => s + t.minor, 0);
@@ -423,14 +424,35 @@ export const takePayment = (db: Db, ctx: Ctx, id: string, e: { method: Method; a
   });
 
 // During a stay this hands back what was paid over the price of the stay. After checkout the bill is
-// settled, so the same amount is taken off it.
+// settled, so the same amount is taken off it. After a cancellation it gives back what was kept.
 export const refund = (db: Db, ctx: Ctx, id: string, e: { method: Method; amountMinor: number; reason: string; idempotencyKey: string }) =>
   billChange(db, ctx, id, e.idempotencyKey, async (client, b) => {
-    if (b.status === 'cancelled' || b.status === 'no_show') return { error: 'booking_closed' };
     if (e.amountMinor > b.refundableMinor) return { error: 'exceeds_refundable' };
     await moveMoney(client, ctx, b, { kind: 'refund', method: e.method, description: `Refund (${e.method}): ${e.reason}`, amountMinor: e.amountMinor, idempotencyKey: e.idempotencyKey });
-    if (!isLive(b.status)) await post(client, ctx, b, takenOff(b, e.reason, e.amountMinor), '4100');
+    if (b.status === 'checked_out') await post(client, ctx, b, takenOff(b, e.reason, e.amountMinor), '4100');
+    else if (!isLive(b.status)) await post(client, ctx, b, { kind: 'cancellation', description: `Given back: ${e.reason}`, amountMinor: -e.amountMinor }, '4500');
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'folio.refund', entity: 'booking', entityId: id });
+  });
+
+// Takes back a line someone entered by mistake: a payment on the wrong booking, a charge that was not
+// theirs. With `method` it is entered again as paid that way, which is possible after checkout too since
+// the bill comes to the same.
+const INCOME: Record<string, string> = { extra: '4400', adjustment: '4100' };
+export const undoEntry = (db: Db, ctx: Ctx, id: string, e: { entryId: string; reason: string; method?: Method }) =>
+  billChange(db, ctx, id, `undo:${e.entryId}`, async (client, b) => {
+    const line = (await client.query('SELECT *, at::text AS exact_at FROM folio_entries WHERE id = $1 AND booking_id = $2', [e.entryId, id])).rows[0];
+    if (!line) return { error: 'not_found' };
+    const money = line.kind === 'payment' || line.kind === 'refund';
+    if (line.reverses || (!money && !INCOME[line.kind]) || (e.method && (!money || e.method === line.method))) return { error: 'cannot_be_undone' };
+    if (!isLive(b.status) && !e.method) return { error: 'booking_closed' };
+    if (!e.method && line.kind === 'payment' && b.entries.reduce((sum, x) => (x.kind === 'payment' || x.kind === 'refund' ? sum + x.amountMinor : sum), 0) > Number(line.amount_minor)) return { error: 'undo_refund_first' };
+    const amountMinor = Number(line.amount_minor), kind = line.kind === 'payment' ? 'guest_payment' : 'guest_refund';
+    if (line.method === 'cash') await undoCash(client, ctx, { kind, at: line.exact_at, amountMinor: -amountMinor }, `Undone: booking #${b.number}, ${e.reason}`);
+    const part = { serviceMinor: -Number(line.service_minor), taxes: line.taxes.map((t: Charges['taxes'][number]) => ({ ...t, minor: -t.minor })) };
+    await post(client, ctx, b, { kind: line.kind, description: `Undone: ${line.description} (${e.reason})`, amountMinor: -amountMinor, method: line.method ?? undefined, part, reverses: e.entryId, idempotencyKey: `undo:${e.entryId}` }, money ? HELD_IN[line.method as Method] : INCOME[line.kind]!);
+    if (e.method === 'cash') await addCash(client, ctx, { outletId: b.outletId, kind, at: line.exact_at, change: -amountMinor, reason: `Booking #${b.number}, paid in cash` });
+    if (e.method) await post(client, ctx, b, { kind: line.kind, method: e.method, description: line.description.replace(`(${line.method})`, `(${e.method})`), amountMinor }, HELD_IN[e.method]);
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: e.method ? 'folio.method' : 'folio.undo', entity: 'booking', entityId: id });
   });
 
 // A restaurant bill signed to a room, or (negative) taken back off it. The caller holds the order and
@@ -473,9 +495,25 @@ export async function checkIn(db: Db, ctx: Ctx, id: string): Promise<Booking | E
     if (room.housekeeping !== 'clean') return { error: 'room_not_clean' };
     await client.query(`UPDATE bookings SET status = 'in_house', checked_in_by = $2, checked_in_at = now() WHERE id = $1`, [id, ctx.user.id]);
     const deposit = -b.balanceMinor;
-    await autoPost(client, ctx.tenantId, `Deposit used at check-in, booking #${b.number}`, 'check_in', `check_in:${id}`, ctx.user.id, [['2300', 'dr', deposit], ['1150', 'cr', deposit]]);
+    await autoPost(client, ctx.tenantId, `Deposit used at check-in, booking #${b.number}`, 'check_in', `check_in:${id}:${randomUUID()}`, ctx.user.id, [['2300', 'dr', deposit], ['1150', 'cr', deposit]]);
     await chargeNights(client, ctx, { ...b, status: 'in_house' }, today);
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'booking.check_in', entity: 'booking', entityId: id });
+    return (await getBooking(client, ctx.tenantId, id))!;
+  });
+}
+
+// For the wrong guest checked in: only while nothing but payments has happened since.
+export async function undoCheckIn(db: Db, ctx: Ctx, id: string): Promise<Booking | Err> {
+  return withTenant(db, ctx.tenantId, async client => {
+    const b = await lockBooking(client, id);
+    if (!b) return { error: 'not_found' };
+    if (b.status === 'booked') return b;
+    if (b.status !== 'in_house') return { error: 'booking_closed' };
+    if (b.nights.some(n => n.charged) || b.entries.some(e => e.kind !== 'payment' && e.kind !== 'refund' && !e.undone && !e.undoes)) return { error: 'stay_has_charges' };
+    await client.query(`UPDATE bookings SET status = 'booked', checked_in_by = NULL, checked_in_at = NULL WHERE id = $1`, [id]);
+    const deposit = -b.balanceMinor;
+    await autoPost(client, ctx.tenantId, `Check-in undone, booking #${b.number}`, 'check_in', `check_in_undone:${id}:${randomUUID()}`, ctx.user.id, [['1150', 'dr', deposit], ['2300', 'cr', deposit]]);
+    await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'booking.check_in_undo', entity: 'booking', entityId: id });
     return (await getBooking(client, ctx.tenantId, id))!;
   });
 }

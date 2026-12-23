@@ -38,16 +38,17 @@ const CHECKS: Check[] = [
     WHERE m.amount_minor > 0 AND m.amount_minor IS DISTINCT FROM (SELECT SUM(debit_minor) FROM journal_lines WHERE journal_entry_id = e.id)` },
   { code: 'supplier_not_in_books', about: 'Every supplier invoice and payment is in the books for the right amount', sql: `
     WITH ${BOOKS}, due AS (
-      SELECT i.tenant_id, 'invoice:' || i.id AS key, i.total_minor AS amount, i.created_at AS at, i.invoice_number, 'invoice ' AS what FROM supplier_invoices i
-      UNION ALL SELECT p.tenant_id, 'supplier_payment:' || p.id, -p.amount_minor, p.at, i.invoice_number, 'payment of invoice ' FROM supplier_payments p JOIN supplier_invoices i ON i.id = p.invoice_id)
+      SELECT i.tenant_id, 'invoice:' || i.id AS key, '2000' AS account, i.total_minor AS amount, i.created_at AS at, i.invoice_number, 'invoice ' AS what FROM supplier_invoices i
+      UNION ALL SELECT i.tenant_id, 'invoice_cancelled:' || i.id, '2000', -i.total_minor, i.cancelled_at, i.invoice_number, 'cancelled invoice ' FROM supplier_invoices i WHERE i.cancelled_at IS NOT NULL
+      UNION ALL SELECT p.tenant_id, 'supplier_payment:' || p.id, CASE WHEN p.kind = 'money_back' THEN '5050' ELSE '2000' END, CASE WHEN p.kind = 'money_back' THEN p.amount_minor ELSE -p.amount_minor END, p.at, i.invoice_number, 'payment of invoice ' FROM supplier_payments p JOIN supplier_invoices i ON i.id = p.invoice_id)
     SELECT d.tenant_id, 'Supplier ' || d.what || d.invoice_number AS example FROM due d JOIN books k ON k.tenant_id = d.tenant_id AND d.at >= k.since
-    WHERE d.amount IS DISTINCT FROM (SELECT SUM(l.credit_minor - l.debit_minor) FROM journal_entries e JOIN journal_lines l ON l.journal_entry_id = e.id JOIN accounts a ON a.id = l.account_id AND a.code = '2000' WHERE e.tenant_id = d.tenant_id AND e.source_key = d.key)` },
+    WHERE d.amount IS DISTINCT FROM (SELECT SUM(l.credit_minor - l.debit_minor) FROM journal_entries e JOIN journal_lines l ON l.journal_entry_id = e.id JOIN accounts a ON a.id = l.account_id AND a.code = d.account WHERE e.tenant_id = d.tenant_id AND e.source_key = d.key)` },
   { code: 'cash_unexplained', about: 'Cash put in or taken out of a drawer matches the record it was for', sql: `
     WITH ${BOOKS} SELECT m.tenant_id, replace(m.kind, '_', ' ') || ' of ' || abs(m.amount_minor) AS example
     FROM cash_movements m LEFT JOIN books k ON k.tenant_id = m.tenant_id AND m.at >= k.since
     WHERE CASE
       WHEN m.kind IN ('bank','expense') THEN k.since IS NOT NULL AND abs(m.amount_minor) IS DISTINCT FROM (SELECT SUM(l.debit_minor) FROM journal_entries e JOIN journal_lines l ON l.journal_entry_id = e.id WHERE e.tenant_id = m.tenant_id AND e.source_key = 'cash:' || m.id)
-      WHEN m.kind = 'supplier' THEN NOT EXISTS (SELECT 1 FROM supplier_payments p WHERE p.tenant_id = m.tenant_id AND p.method = 'cash' AND p.at = m.at AND p.amount_minor = -m.amount_minor)
+      WHEN m.kind = 'supplier' THEN NOT EXISTS (SELECT 1 FROM supplier_payments p WHERE p.tenant_id = m.tenant_id AND p.method = 'cash' AND p.at = m.at AND p.amount_minor = CASE WHEN p.kind = 'money_back' THEN m.amount_minor ELSE -m.amount_minor END)
       WHEN m.kind = 'stock' THEN NOT EXISTS (SELECT 1 FROM movements s WHERE s.tenant_id = m.tenant_id AND s.type = 'receipt' AND s.at = m.at)
       WHEN m.kind IN ('guest_payment','guest_refund') THEN NOT EXISTS (SELECT 1 FROM folio_entries f WHERE f.tenant_id = m.tenant_id AND f.method = 'cash' AND f.at = m.at AND f.amount_minor = -m.amount_minor)
       ELSE false END` },
@@ -56,7 +57,7 @@ const CHECKS: Check[] = [
     FROM cash_shifts s JOIN books k ON k.tenant_id = s.tenant_id AND s.closed_at >= k.since
     WHERE s.counted_minor - s.expected_minor <> COALESCE((
       SELECT SUM(l.credit_minor - l.debit_minor) FROM journal_entries e JOIN journal_lines l ON l.journal_entry_id = e.id JOIN accounts a ON a.id = l.account_id AND a.code = '5200'
-      WHERE e.tenant_id = s.tenant_id AND e.source_key = ANY(ARRAY(SELECT 'late:' || p.id FROM payments p WHERE p.shift_id = s.id AND p.arrived_at IS NOT NULL) || ('shift:' || s.id))), 0)` },
+      WHERE e.tenant_id = s.tenant_id AND e.source_key = ANY(ARRAY(SELECT 'late:' || p.id FROM payments p WHERE p.shift_id = s.id AND p.arrived_at IS NOT NULL UNION ALL SELECT 'recount:' || c.id FROM cash_movements c WHERE c.shift_id = s.id UNION ALL SELECT 'counted:' || c.id FROM cash_recounts c WHERE c.shift_id = s.id) || ('shift:' || s.id))), 0)` },
   { code: 'order_total', about: 'Every order adds up: its lines, less the discount, with service charge and tax, make its total', sql: `
     SELECT o.tenant_id, 'Order #' || o.number AS example FROM orders o
     LEFT JOIN (SELECT order_id, SUM(qty * unit_price_minor) AS value FROM order_lines GROUP BY order_id) l ON l.order_id = o.id

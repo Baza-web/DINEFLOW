@@ -8,7 +8,7 @@ import { isMinor as minor, isPosInt as posInt } from './validate.ts';
 
 const MODULE = 'inventory';
 const UNITS = new Set(['g', 'ml', 'each']);
-const REASONS = new Set(['waste', 'damage', 'count_correction', 'staff_meal']);
+const REASONS = new Set(['waste', 'damage', 'count_correction', 'staff_meal', 'returned']);
 const PAID_FROM: Record<string, string> = { cash: '1000', bank: '1020' };
 
 // Deducts recipe ingredients for a kitchen-started order and snapshots its cost, all in the
@@ -42,7 +42,9 @@ export async function consumeOrder(db: Db, tenantId: string, orderId: string, us
 // Stock lost (or found) by waste, damage or a count moves value between inventory and expense.
 const postVariance = (db: Db, tenantId: string, m: IPG.MovementRow, name: string, by: string) => {
   const amount = Math.abs(m.valueMinor);
-  const [dr, cr] = m.valueMinor < 0 ? ['5100', '1200'] : ['1200', '5100'];
+  // Goods sent back are paid for by the supplier's credit, which goes to the same account.
+  const lost = m.reason === 'returned' ? '5050' : '5100';
+  const [dr, cr] = m.valueMinor < 0 ? [lost, '1200'] : ['1200', lost];
   return autoPost(db, tenantId, `Stock ${(m.reason ?? 'adjustment').replaceAll('_', ' ')}: ${name}`, 'stock_adjustment', `movement:${m.id}`, by, [[dr, 'dr', amount], [cr, 'cr', amount]]);
 };
 

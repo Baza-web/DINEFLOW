@@ -302,7 +302,7 @@ table { width: 100%; border-collapse: collapse; }
 .pays li + li { border-top: 1px solid #eef0f3; }
 .pays div { flex: 1; min-width: 0; }
 .pays span, .pays small { display: block; }
-.pays small, .history small { color: var(--muted); }
+.pays small, .history small, .pays s, .lines s { color: var(--muted); }
 .history li { display: flex; justify-content: space-between; padding: 4px 0; }
 
 .placed { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; margin-bottom: 14px; padding: 12px 14px; border: 1px solid var(--line-strong); border-radius: var(--radius-lg); background: var(--ok-bg); }

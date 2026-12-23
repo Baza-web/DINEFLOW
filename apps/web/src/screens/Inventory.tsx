@@ -4,7 +4,7 @@ import { api, can, hasModule, post } from '../lib/api';
 import { count, dateTime, money, parseMoney, parseWhole, percent, plural, words } from '../lib/format';
 import { useLoad, useOnceKey, useOutlets, useRoute } from '../lib/hooks';
 import type { FoodCost, Ingredient, Movement, Stock } from '../lib/types';
-import { Badge, check, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Stat, Table, Tabs, toast } from '../ui/ui';
+import { Badge, check, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Stat, Table, Tabs, toast, UndoDialog } from '../ui/ui';
 
 type Kind = 'receive' | 'waste' | 'count' | 'transfer';
 const UNITS: [string, string][] = [['g', 'grams'], ['ml', 'millilitres'], ['each', 'pieces']];
@@ -107,7 +107,7 @@ function StockDialog({ kind, row, ingredients, stock, onClose, onDone }: { kind:
         <Field label="Paid from"><select value={paidFrom} onChange={e => setPaidFrom(e.target.value)}><option value="bank">Bank</option><option value="drawer">Cash drawer</option><option value="cash">Other cash</option><option value="">Not paid yet</option></select></Field>
       </div>}
       {kind === 'receive' && hasModule('procurement') && <p className="muted">For a delivery you ordered, receive it from the purchase order instead.</p>}
-      {kind === 'waste' && <Field label="Reason"><select value={reason} onChange={e => setReason(e.target.value)}>{['waste', 'damage', 'staff_meal'].map(r => <option key={r} value={r}>{words(r)}</option>)}</select></Field>}
+      {kind === 'waste' && <Field label="Reason"><select value={reason} onChange={e => setReason(e.target.value)}>{['waste', 'damage', 'staff_meal', 'returned'].map(r => <option key={r} value={r}>{REASONS[r] ?? words(r)}</option>)}</select></Field>}
       {kind === 'count' && <p className="muted">Any difference is recorded as a stock variance.</p>}
     </FormDialog>
   );
@@ -138,9 +138,11 @@ function IngredientDialog({ onClose, onDone }: { onClose: () => void; onDone: ()
   );
 }
 
+const REASONS: Record<string, string> = { returned: 'Returned to supplier' };
 const MOVES: Record<string, string> = { receipt: 'Received', consumption: 'Used in orders', adjustment: 'Adjusted', transfer_out: 'Sent out', transfer_in: 'Transferred in', revaluation: 'Cost corrected' };
 function Movements() {
   const { outletId, outlets, nameOf } = useOutlets();
+  const [undoing, setUndoing] = useState<Movement | null>(null);
   const { data, error, reload } = useLoad(async () => {
     const [moves, ingredients] = await Promise.all([api<Movement[]>('GET', '/stock/movements'), api<Ingredient[]>('GET', '/ingredients')]);
     return { moves: moves.reverse(), ingredients: new Map(ingredients.map(i => [i.id, i])) };
@@ -153,10 +155,15 @@ function Movements() {
     <Table caption="Stock movements" rows={rows} rowKey={m => m.id} cols={[
       { head: 'When', cell: m => dateTime(m.at) }, { head: 'Ingredient', cell: m => data.ingredients.get(m.ingredientId)?.name ?? '–' },
       ...(!outletId && outlets.length > 1 ? [{ head: 'Outlet', cell: (m: Movement) => nameOf(m.outletId) }] : []),
-      { head: 'What happened', cell: m => (MOVES[m.type] ?? words(m.type)) + (m.reason ? `: ${words(m.reason).toLowerCase()}` : '') },
+      { head: 'What happened', cell: m => (m.undoes ? 'Receipt taken back' : (MOVES[m.type] ?? words(m.type)) + (m.reason ? `: ${(REASONS[m.reason] ?? words(m.reason)).toLowerCase()}` : '')) },
       { head: 'Quantity', num: true, cell: m => m.qty === 0 ? '–' : `${m.qty > 0 ? '+' : '−'}${amount(Math.abs(m.qty), data.ingredients.get(m.ingredientId)?.unit ?? '')}` },
       { head: 'Value', num: true, cell: m => money(m.valueMinor) },
+      { head: '', cell: m => m.undone ? <Badge>Undone</Badge> : m.type === 'receipt' && !m.ref && !m.undoes && can('inv.stock.receive') && <button className="ghost small" onClick={() => setUndoing(m)}>Undo</button> },
     ]} />
+    {undoing && <UndoDialog title="Undo this receipt?" done="Receipt taken back" onClose={() => setUndoing(null)} run={async reason => { await post(`/stock/receipts/${undoing.id}/undo`, { reason }); await reload(); }}>
+      <p><strong>{data.ingredients.get(undoing.ingredientId)?.name}, {amount(undoing.qty, data.ingredients.get(undoing.ingredientId)?.unit ?? '')} for {money(undoing.valueMinor)}</strong></p>
+      <p>The goods come out of stock, the payment is taken back, and what was cooked since is costed again without them. If you have counted this item since, count it again afterwards.</p>
+    </UndoDialog>}
   </>;
 }
 
