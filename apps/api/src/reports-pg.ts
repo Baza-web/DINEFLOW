@@ -39,9 +39,10 @@ export async function dashboard(db: Db, tenantId: string, days: number, outletId
 
     const inWindow = `(o.created_at AT TIME ZONE $2)::date > $1::date - $3::int AND o.status <> 'cancelled' AND ($4::uuid IS NULL OR o.outlet_id = $4)`;
     const topItems = (await client.query(
-      `SELECT l.item_id, MAX(m.name) AS name, SUM(l.qty) AS qty, SUM(l.qty * l.unit_price_minor) AS value
-       FROM order_lines l JOIN orders o ON o.id = l.order_id JOIN menu_items m ON m.id = l.item_id
-       WHERE ${inWindow} GROUP BY l.item_id ORDER BY value DESC, name LIMIT 6`,
+      // A combo counts as one thing sold, together with what its parts added to the price.
+      `SELECT m.id AS item_id, MAX(m.name) AS name, SUM(l.qty) FILTER (WHERE l.part_of IS NULL) AS qty, SUM(l.qty * l.unit_price_minor) AS value
+       FROM order_lines l JOIN orders o ON o.id = l.order_id LEFT JOIN order_lines c ON c.id = l.part_of JOIN menu_items m ON m.id = COALESCE(c.item_id, l.item_id)
+       WHERE ${inWindow} GROUP BY m.id ORDER BY value DESC, name LIMIT 6`,
       [today, tz, days, outletId],
     )).rows.map(r => ({ itemId: r.item_id, name: r.name, qty: num(r.qty), valueMinor: num(r.value) }));
 

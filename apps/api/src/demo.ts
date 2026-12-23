@@ -8,6 +8,7 @@ import { createApp } from './app.ts';
 import { createPool, withPlatform } from './db.ts';
 import * as F from './foundation.ts';
 import { chargePastNights } from './hotel-pg.ts';
+import type { Group, Part } from './menu-pg.ts';
 import { runMonitor } from './monitor.ts';
 import { seedPlatform } from './seed.ts';
 
@@ -67,7 +68,7 @@ async function endOfDay() {
 // ---------- Setting up ----------
 type Dish = [name: string, category: string, price: number, station: string, recipe: Record<string, number>];
 interface Outlet { id: string; name: string; perDay: number; float: number }
-interface Business { name: string; own: Call; outlets: Outlet[]; dishes: (Dish & { id?: string })[]; ids: string[]; stock: Record<string, { id: string; price: number }>; suppliers: { id: string; name: string; sells: string[] }[]; cashShare: number; dineIn: number; manager: Call }
+interface Business { name: string; own: Call; outlets: Outlet[]; dishes: (Dish & { id?: string })[]; ids: string[]; stock: Record<string, { id: string; price: number }>; suppliers: { id: string; name: string; sells: string[] }[]; cashShare: number; dineIn: number; manager: Call; asks: Group[]; combos: { id: string; parts: Part[] }[] }
 
 const PANTRY: Record<string, [unit: string, reorder: number, price: number, supplier: string]> = {
   Chicken: ['g', 8000, 1.35, 'Negombo Fish and Meat'], Prawns: ['g', 4000, 3.2, 'Negombo Fish and Meat'], Fish: ['g', 6000, 1.9, 'Negombo Fish and Meat'],
@@ -89,7 +90,7 @@ async function open(b: { name: string; plan: string; domain: string; outlets: [s
   await admin('POST', `/platform/tenants/${tenant.id}/status`, { status: 'active' });
   const own = await login(tenant.id, `owner@${b.domain}`, PASSWORD);
   const r: Business & { tenantId: string } = {
-    tenantId: tenant.id, name: b.name, own, outlets: [], dishes: b.dishes, ids: [], stock: {}, suppliers: [], cashShare: b.cashShare, dineIn: b.dineIn, manager: own,
+    tenantId: tenant.id, name: b.name, own, outlets: [], dishes: b.dishes, ids: [], stock: {}, suppliers: [], cashShare: b.cashShare, dineIn: b.dineIn, manager: own, asks: [], combos: [],
   };
   let brandId: string | undefined;
   if (b.outlets.length > 1) {
@@ -103,7 +104,28 @@ async function open(b: { name: string; plan: string; domain: string; outlets: [s
     for (const [i, d] of b.dishes.entries()) await own('POST', `/menu/items/${r.ids[i]}/recipe`, { lines: Object.entries(d[4]).map(([n, qty]) => ({ ingredientId: r.stock[n]!.id, qty })) });
     for (const name of new Set(Object.values(PANTRY).map(p => p[3]))) r.suppliers.push({ id: (await own('POST', '/suppliers', { name, contact: 'orders@supplier.example' })).id, name, sells: Object.keys(PANTRY).filter(k => PANTRY[k]![3] === name) });
   }
+  await addOptions(r);
   return r;
+}
+type Ask = [name: string, min: number, max: number, items: string[], choices: [name: string, price: number, uses?: Record<string, number>][]];
+const HOT: Ask[4] = [['Medium', 0], ['Mild', 0], ['Extra hot', 0]];
+const CART_ASKS: Ask[] = [['Spice', 1, 1, ['Chicken Kottu', 'Cheese Kottu', 'Egg Kottu', 'Vegetable Kottu'], HOT], ['Extras', 0, 3, ['Chicken Kottu', 'Egg Kottu', 'Vegetable Kottu'], [['Cheese', 250], ['Extra egg', 100], ['Extra chicken', 300]]]];
+const ASKS: Ask[] = [
+  ['Spice', 1, 1, ['Chicken Kottu', 'Rice and Curry', 'Devilled Prawns'], HOT],
+  ['Burger extras', 0, 2, ['Grilled Chicken Burger'], [['Fried egg', 150, { Egg: 1 }], ['Double chicken', 650, { Chicken: 180 }], ['No bun', 0, { Flour: -90 }]]],
+  ['Milk', 1, 1, ['Masala Tea', 'Iced Coffee'], [['Fresh milk', 0], ['Coconut milk', 120, { 'Fresh milk': -150, 'Coconut milk': 120 }], ['No milk', 0, { 'Fresh milk': -150 }]]],
+];
+async function addOptions(b: Business) {
+  const idOf = (dish: string) => b.ids[b.dishes.findIndex(d => d[0] === dish)]!;
+  const stocked = Object.keys(b.stock).length > 0;
+  for (const [name, min, max, items, choices] of stocked ? ASKS : CART_ASKS) {
+    b.asks.push(await b.own('POST', '/menu/options', { name, min, max, itemIds: items.map(idOf), choices: choices.map(([choice, price, uses = {}]) => ({ name: choice, priceMinor: price * 100, ...(stocked && { uses: Object.entries(uses).map(([n, qty]) => ({ ingredientId: b.stock[n]!.id, qty })) }) })) }));
+  }
+  const part = (name: string, ...items: [string, number][]) => ({ name, items: items.map(([dish, extra]) => ({ itemId: idOf(dish), extraMinor: extra * 100 })) });
+  const [name, price, parts] = stocked
+    ? ['Burger Meal', 2100, [part('Burger', ['Grilled Chicken Burger', 0]), part('Drink', ['Lime Soda', 0], ['Masala Tea', 0], ['Iced Coffee', 200])]] as const
+    : ['Kottu and Drink', 850, [part('Kottu', ['Chicken Kottu', 100], ['Egg Kottu', 0], ['Cheese Kottu', 300]), part('Drink', ['Milk Tea', 0], ['Ginger Beer', 120])]] as const;
+  b.combos.push(await b.own('POST', '/menu/items', { name, category: 'Combos', priceMinor: price * 100, parts }));
 }
 async function hire(b: Business, domain: string, people: [name: string, role: string, allows: (permission: string) => boolean][]) {
   const all = (await b.own('GET', '/roles')).flatMap((r: { permissions: string[] }) => r.permissions) as string[];
@@ -122,11 +144,18 @@ const MANAGER = (p: string) => !p.startsWith('franchise') && !p.startsWith('org.
 // ---------- Trading ----------
 // Cheaper, quicker things sell more often.
 const popular = (b: Business) => b.dishes.flatMap((d, i) => Array.from({ length: d[2] < 500 ? 3 : d[2] < 1500 ? 4 : 1 }, () => i));
+const COMBOS = .15;
+const answers = (b: Business, itemId: string) => b.asks.filter(g => g.itemIds.includes(itemId)).flatMap(g => (g.min ? [rnd() < .6 ? g.choices[0]! : pick(g.choices)] : rnd() < .3 ? [pick(g.choices)] : [])).map(c => c.id);
 async function order(b: Business, outlet: Outlet, extra: object = {}) {
   const list = popular(b), chosen = new Map<number, number>();
   for (let i = int(1, 4); i--;) { const k = pick(list); chosen.set(k, (chosen.get(k) ?? 0) + int(1, 2)); }
+  const items: object[] = [...chosen].map(([k, qty]) => ({ itemId: b.ids[k], qty, choices: answers(b, b.ids[k]!), ...(rnd() < .04 && { note: pick(['No onions', 'Sauce on the side', 'Allergic to nuts']) }) }));
+  if (rnd() < COMBOS) {
+    const combo = pick(b.combos);
+    items.push({ itemId: combo.id, qty: 1, parts: combo.parts.map(p => { const { itemId } = pick(p.items); return { partId: p.id, itemId, choices: answers(b, itemId) }; }) });
+  }
   const dineIn = rnd() < b.dineIn;
-  return b.own('POST', '/orders', { ...key(), outletId: outlet.id, type: dineIn ? 'dine_in' : pick(['takeaway', 'takeaway', 'delivery']), ...(dineIn && !('reservationId' in extra) && { tableLabel: String(int(1, 12)) }), items: [...chosen].map(([k, qty]) => ({ itemId: b.ids[k], qty })), ...extra });
+  return b.own('POST', '/orders', { ...key(), outletId: outlet.id, type: dineIn ? 'dine_in' : pick(['takeaway', 'takeaway', 'delivery']), ...(dineIn && !('reservationId' in extra) && { tableLabel: String(int(1, 12)) }), items, ...extra });
 }
 async function pay(b: Business, o: { id: string; totalMinor: number }, how?: object) {
   const method = how ?? { method: rnd() < b.cashShare ? 'cash' : 'card' };
@@ -149,7 +178,7 @@ async function restock(b: Business, daysLeft: number) {
   const list = popular(b);
   for (const outlet of b.outlets) {
     const held = new Map<string, number>((await b.own('GET', `/stock?outletId=${outlet.id}`)).map((s: { ingredientId: string; qty: number }) => [s.ingredientId, s.qty]));
-    const wanted = (name: string) => outlet.perDay * 3.75 * 9.5 * list.reduce((s, i) => s + (b.dishes[i]![4][name] ?? 0), 0) / list.length;
+    const wanted = (name: string) => outlet.perDay * 3.75 * 9.5 * list.reduce((s, i) => s + (b.dishes[i]![4][name] ?? 0), 0) / list.length + outlet.perDay * 9.5 * COMBOS * (b.dishes.find(d => d[0] === 'Grilled Chicken Burger')![4][name] ?? 0);
     for (const s of b.suppliers) {
       const lines = s.sells.map(name => { const { id, price } = b.stock[name]!, step = PANTRY[name]![0] === 'each' ? 10 : 100; const qty = Math.ceil((wanted(name) - (held.get(id) ?? 0)) / step) * step; return { ingredientId: id, qty, totalMinor: Math.round(qty * price * (.96 + rnd() * .1)) * 100 }; }).filter(l => l.qty > 0);
       if (!lines.length) continue;

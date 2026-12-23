@@ -1,29 +1,51 @@
 import { useState } from 'react';
-import { BookOpen, Plus, Trash2, UtensilsCrossed } from 'lucide-react';
+import { BookOpen, Layers, Plus, Trash2, UtensilsCrossed } from 'lucide-react';
 import { api, can, hasModule, post } from '../lib/api';
 import { errorText, money, moneyInput, parseMoney, parseWhole, percent, words } from '../lib/format';
 import { useLoad } from '../lib/hooks';
+import { loadMenu, type MenuCard } from '../lib/menu';
 import type { Ingredient, MenuItem, RecipeVersion, Stock } from '../lib/types';
-import { check, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Table, toast } from '../ui/ui';
+import { readUses, Uses, type UseLine } from '../ui/dish';
+import { check, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Table, Tabs, toast } from '../ui/ui';
+import { Options } from './MenuOptions';
 
-export function Menu() {
-  const { data, error, reload } = useLoad(() => api<MenuItem[]>('GET', '/menu/items'), []);
+export const showsRecipes = () => hasModule('inventory') && can('inv.ingredient.view');
+const Sections = ({ at }: { at: string }) => <Tabs base="menu" current={at} items={[['items', 'Items'], ['options', 'Options']]} />;
+
+export function Menu({ parts }: { parts: string[] }) {
+  const { data: card, error, reload } = useLoad(loadMenu, []);
+  if (!card) return <Page title="Menu"><Loading error={error} retry={reload} /></Page>;
+  return parts[0] === 'options' ? <Options card={card} reload={reload} tabs={<Sections at="options" />} /> : <Items card={card} reload={reload} />;
+}
+
+function Items({ card, reload }: { card: MenuCard; reload: () => Promise<void> }) {
+  const data = card.items;
   const [search, setSearch] = useState('');
-  const [editing, setEditing] = useState<MenuItem | 'new' | null>(null);
+  const [editing, setEditing] = useState<MenuItem | 'item' | 'combo' | null>(null);
   const [recipe, setRecipe] = useState<MenuItem | null>(null);
   const [switching, setSwitching] = useState('');
-  const addButton = can('menu.item.create') && <button onClick={() => setEditing('new')}><Plus aria-hidden /> Add item</button>;
-  if (!data) return <Page title="Menu"><Loading error={error} retry={reload} /></Page>;
+  const canAdd = can('menu.item.create');
+  const addButton = canAdd && <button onClick={() => setEditing('item')}><Plus aria-hidden /> Add item</button>;
 
   const rows = data.filter(i => `${i.name} ${i.category}`.toLowerCase().includes(search.trim().toLowerCase()));
   const canEdit = can('menu.item.update');
-  const recipes = hasModule('inventory') && can('inv.ingredient.view');
+  const recipes = showsRecipes();
   async function toggle(i: MenuItem) {
     setSwitching(i.id);
     try { await post(`/menu/items/${i.id}`, { available: !i.available }); await reload(); toast(`${i.name} is ${i.available ? 'off sale' : 'back on sale'}`); } catch (e) { toast(errorText(e), true); } finally { setSwitching(''); }
   }
+  const about = (i: MenuItem) => {
+    const asked = card.groups.filter(g => g.itemIds.includes(i.id)).map(g => g.name).join(', ');
+    const blocked = i.available && card.blocked(i.id);
+    return <>
+      {i.parts.length > 0 && <small>{i.parts.map(p => p.name).join(' + ')}</small>}
+      {asked && <small>Asks for {asked}</small>}
+      {blocked && <small className="bad">Not on the till: {blocked}</small>}
+    </>;
+  };
   return (
-    <Page title="Menu" sub="What you sell, and where each item is made" actions={addButton}>
+    <Page title="Menu" sub="What you sell, and where each item is made" actions={data.length > 0 && canAdd && <><button className="ghost" onClick={() => setEditing('combo')}><Layers aria-hidden /> Add combo</button>{addButton}</>}>
+      <Sections at="items" />
       {data.length === 0 ? <Empty icon={UtensilsCrossed} title="Your menu is empty" action={addButton}>Add the items you sell and they appear on the till straight away.</Empty> : <>
         <div className="toolbar"><SearchBox label="Search the menu" value={search} onChange={setSearch} /></div>
         {rows.length === 0 && <p className="muted">Nothing matches “{search}”.</p>}
@@ -31,18 +53,88 @@ export function Menu() {
           <section key={cat} className="group">
             <h2>{cat}</h2>
             <Table caption={cat} rows={rows.filter(r => r.category === cat)} rowKey={i => i.id} onOpen={canEdit || can('menu.item.price') ? setEditing : undefined} cols={[
-              { head: 'Item', cell: i => i.name },
-              { head: 'Made at', cell: i => words(i.station) },
+              { head: 'Item', cell: i => i.name, under: about },
+              { head: 'Made at', cell: i => (i.parts.length ? 'Combo' : words(i.station)) },
               { head: 'Price', num: true, cell: i => money(i.priceMinor) },
               { head: 'On sale', cell: i => <label className="switch"><input type="checkbox" role="switch" aria-label={`${i.name} on sale`} checked={i.available} disabled={!canEdit || switching === i.id} onChange={() => toggle(i)} /><i /></label> },
-              ...(recipes ? [{ head: '', cell: (i: MenuItem) => <button className="ghost small" onClick={() => setRecipe(i)}><BookOpen aria-hidden /> Recipe</button> }] : []),
+              ...(recipes ? [{ head: '', cell: (i: MenuItem) => i.parts.length === 0 && <button className="ghost small" onClick={() => setRecipe(i)}><BookOpen aria-hidden /> Recipe</button> }] : []),
             ]} />
           </section>
         ))}
       </>}
-      {editing && <ItemDialog item={editing === 'new' ? null : editing} menu={data} onClose={() => setEditing(null)} onDone={reload} />}
+      {editing && (editing === 'combo' || (editing !== 'item' && editing.parts.length > 0)
+        ? <ComboDialog combo={editing === 'combo' ? null : editing as MenuItem} card={card} onClose={() => setEditing(null)} onDone={reload} />
+        : <ItemDialog item={editing === 'item' ? null : editing as MenuItem} menu={data} onClose={() => setEditing(null)} onDone={reload} />)}
       {recipe && <RecipeDialog item={recipe} onClose={() => setRecipe(null)} />}
     </Page>
+  );
+}
+
+const Categories = ({ menu }: { menu: MenuItem[] }) => <datalist id="categories">{[...new Set(menu.map(i => i.category))].map(c => <option key={c} value={c} />)}</datalist>;
+
+type PartForm = { id?: string; name: string; items: { itemId: string; extra: string }[] };
+const EMPTY_PART: PartForm = { name: '', items: [{ itemId: '', extra: '' }] };
+function ComboDialog({ combo, card, onClose, onDone }: { combo: MenuItem | null; card: MenuCard; onClose: () => void; onDone: () => Promise<void> }) {
+  const [name, setName] = useState(combo?.name ?? '');
+  const [category, setCategory] = useState(combo?.category ?? 'Combos');
+  const [price, setPrice] = useState(combo ? moneyInput(combo.priceMinor) : '');
+  const [parts, setParts] = useState<PartForm[]>(combo?.parts.map(p => ({ id: p.id, name: p.name, items: p.items.map(i => ({ itemId: i.itemId, extra: i.extraMinor ? moneyInput(i.extraMinor) : '' })) })) ?? [EMPTY_PART, EMPTY_PART]);
+  const canEdit = !combo || can('menu.item.update'), canPrice = !combo || can('menu.item.price');
+  const setPart = (n: number, patch: Partial<PartForm>) => setParts(ps => ps.map((p, i) => (i === n ? { ...p, ...patch } : p)));
+  const single = card.items.filter(i => i.parts.length === 0);
+  const cheapest = parts.map(p => Math.min(...p.items.map(i => card.item(i.itemId)?.priceMinor ?? Infinity)));
+  const separately = cheapest.reduce((s, n) => s + n, 0);
+  return (
+    <FormDialog title={combo ? combo.name : 'Add a combo'} submit={combo ? 'Save changes' : 'Add combo'} onClose={onClose} onSubmit={async () => {
+      const priceMinor = check(parseMoney(price), 'Enter a price, for example 950.00.');
+      const details = {
+        name: check(name.trim(), 'Enter a name.'), category: category.trim() || 'Combos',
+        parts: check(parts.length > 0 && parts, 'Add at least one part.').map(p => {
+          const part = check(p.name.trim(), 'Give every part a name, for example Drink.');
+          const items = p.items.map(i => ({ itemId: check(i.itemId, `Choose an item for ${part}.`), extraMinor: i.extra.trim() ? check(parseMoney(i.extra), `Check the extra prices for ${part}.`) : 0 }));
+          check(new Set(items.map(i => i.itemId)).size === items.length, `${part} has the same item twice.`);
+          return { id: p.id, name: part, items: check(items.length > 0 && items, `Choose an item for ${part}.`) };
+        }),
+      };
+      if (!combo) await post('/menu/items', { ...details, priceMinor });
+      else {
+        if (canEdit) await post(`/menu/items/${combo.id}`, details);
+        if (canPrice && priceMinor !== combo.priceMinor) await post(`/menu/items/${combo.id}/price`, { priceMinor });
+      }
+      await onDone(); toast(combo ? 'Changes saved' : `${details.name} added`);
+    }}>
+      <Field label="Name"><input data-autofocus value={name} disabled={!canEdit} onChange={e => setName(e.target.value)} placeholder="e.g. Burger meal" /></Field>
+      <div className="pair">
+        <Field label="Category" hint="Groups items on the till"><input list="categories" value={category} maxLength={40} disabled={!canEdit} onChange={e => setCategory(e.target.value)} /></Field>
+        <Field label="Price for the whole combo" hint={Number.isFinite(separately) && separately > 0 && `Bought separately, from ${money(separately)}`}><input inputMode="decimal" value={price} disabled={!canPrice} onChange={e => setPrice(e.target.value)} /></Field>
+      </div>
+      <Categories menu={card.items} />
+      <p className="muted">The customer gets one item from each part. The kitchen, stock and recipes treat them like items sold on their own.</p>
+      {parts.map((p, n) => (
+        <fieldset className="box" key={n} disabled={!canEdit}>
+          <legend className="sr-only">Part {n + 1}</legend>
+          <div className="box-head">
+            <Field label={`Part ${n + 1}`}><input value={p.name} maxLength={40} onChange={e => setPart(n, { name: e.target.value })} placeholder={n ? 'e.g. Drink' : 'e.g. Main'} /></Field>
+            {parts.length > 1 && <button type="button" className="icon" aria-label={`Remove ${p.name || `part ${n + 1}`}`} onClick={() => setParts(ps => ps.filter((_, i) => i !== n))}><Trash2 aria-hidden /></button>}
+          </div>
+          {p.items.map((i, k) => {
+            const set = (patch: Partial<typeof i>) => setPart(n, { items: p.items.map((x, j) => (j === k ? { ...x, ...patch } : x)) });
+            return (
+              <div className="priced-line" key={k}>
+                <select aria-label={`Item ${k + 1} for ${p.name || `part ${n + 1}`}`} value={i.itemId} onChange={e => set({ itemId: e.target.value })}>
+                  <option value="">Choose an item…</option>
+                  {[...new Set(single.map(x => x.category))].map(c => <optgroup key={c} label={c}>{single.filter(x => x.category === c).map(x => <option key={x.id} value={x.id}>{x.name}</option>)}</optgroup>)}
+                </select>
+                <input aria-label="Extra price" inputMode="decimal" value={i.extra} disabled={!canPrice} onChange={e => set({ extra: e.target.value })} placeholder="Extra price" />
+                <button type="button" className="icon" aria-label="Remove this item" disabled={p.items.length === 1} onClick={() => setPart(n, { items: p.items.filter((_, j) => j !== k) })}><Trash2 aria-hidden /></button>
+              </div>
+            );
+          })}
+          <button type="button" className="link" onClick={() => setPart(n, { items: [...p.items, { itemId: '', extra: '' }] })}><Plus aria-hidden /> Let them choose something else</button>
+        </fieldset>
+      ))}
+      {canEdit && parts.length < 10 && <button type="button" className="link" onClick={() => setParts(ps => [...ps, EMPTY_PART])}><Plus aria-hidden /> Add a part</button>}
+    </FormDialog>
   );
 }
 
@@ -69,7 +161,7 @@ function ItemDialog({ item, menu, onClose, onDone }: { item: MenuItem | null; me
         <Field label="Price" hint={item && 'Past orders keep their old price'}><input inputMode="decimal" value={price} disabled={!canPrice} onChange={e => setPrice(e.target.value)} /></Field>
       </div>
       <Field label="Made at" hint="Orders split into one kitchen ticket for each place"><input list="stations" value={station} disabled={!canEdit} onChange={e => setStation(e.target.value)} /></Field>
-      <datalist id="categories">{[...new Set(menu.map(i => i.category))].map(c => <option key={c} value={c} />)}</datalist>
+      <Categories menu={menu} />
       <datalist id="stations">{[...new Set(['kitchen', 'grill', 'bar', ...menu.map(i => i.station)])].map(c => <option key={c} value={c} />)}</datalist>
     </FormDialog>
   );
@@ -84,9 +176,8 @@ function RecipeDialog({ item, onClose }: { item: MenuItem; onClose: () => void }
     setLines((versions.at(-1)?.lines ?? []).map(l => ({ ingredientId: l.ingredientId, qty: String(l.qty) })));
     return { ingredients, version: versions.at(-1)?.version, stock };
   }, [item.id]);
-  const [lines, setLines] = useState<{ ingredientId: string; qty: string }[]>([]);
+  const [lines, setLines] = useState<UseLine[]>([]);
   const edit = can('inv.recipe.set');
-  const set = (i: number, patch: Partial<{ ingredientId: string; qty: string }>) => setLines(ls => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
 
   const unitCost = (id: string) => {
     const held = data?.stock.filter(s => s.ingredientId === id) ?? [];
@@ -99,22 +190,12 @@ function RecipeDialog({ item, onClose }: { item: MenuItem; onClose: () => void }
   return (
     <FormDialog title={`Recipe for ${item.name}`} submit="Save recipe" disabled={!data || !edit} onClose={onClose} onSubmit={async () => {
       check(lines.length > 0, 'Add at least one ingredient.');
-      const body = lines.map(l => ({ ingredientId: check(l.ingredientId, 'Choose an ingredient on every line.'), qty: check(parseWhole(l.qty) || undefined, 'Enter each quantity as a whole number.') }));
-      check(new Set(body.map(l => l.ingredientId)).size === body.length, 'An ingredient is listed twice. Combine the two lines.');
-      await post(`/menu/items/${item.id}/recipe`, { lines: body });
+      await post(`/menu/items/${item.id}/recipe`, { lines: readUses(lines) });
       toast('Recipe saved. New orders use it from now on');
     }}>
       {!data ? <Loading error={error} retry={reload} /> : data.ingredients.length === 0 ? <Notice tone="info">Add ingredients in <a href="#/inventory/ingredients">Inventory</a> first.</Notice> : <>
         <p className="muted">What one portion uses. It is taken from stock when the kitchen starts an order.</p>
-        {lines.map((l, i) => (
-          <div className="recipe-line" key={i}>
-            <select aria-label="Ingredient" value={l.ingredientId} disabled={!edit} onChange={e => set(i, { ingredientId: e.target.value })}><option value="">Choose…</option>{data.ingredients.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}</select>
-            <input aria-label="Quantity for one portion" inputMode="numeric" value={l.qty} disabled={!edit} onChange={e => set(i, { qty: e.target.value })} />
-            <span>{data.ingredients.find(g => g.id === l.ingredientId)?.unit}</span>
-            {edit && <button type="button" className="icon" aria-label="Remove this ingredient" onClick={() => setLines(ls => ls.filter((_, j) => j !== i))}><Trash2 aria-hidden /></button>}
-          </div>
-        ))}
-        {edit && <button type="button" className="link" onClick={() => setLines(ls => [...ls, { ingredientId: '', qty: '' }])}><Plus aria-hidden /> Add ingredient</button>}
+        <Uses lines={lines} ingredients={data.ingredients} edit={edit} onChange={setLines} />
         {lines.length > 0 && <dl className="totals">
           <dt>Ingredient cost</dt><dd>{cost === undefined ? 'Needs stock prices' : money(cost)}</dd>
           <dt>Selling price</dt><dd>{money(item.priceMinor)}</dd>

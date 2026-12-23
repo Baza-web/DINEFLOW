@@ -51,6 +51,10 @@ const CHECKS: Check[] = [
       WHEN m.kind = 'stock' THEN NOT EXISTS (SELECT 1 FROM movements s WHERE s.tenant_id = m.tenant_id AND s.type = 'receipt' AND s.at = m.at)
       WHEN m.kind IN ('guest_payment','guest_refund') THEN NOT EXISTS (SELECT 1 FROM folio_entries f WHERE f.tenant_id = m.tenant_id AND f.method = 'cash' AND f.at = m.at AND f.amount_minor = -m.amount_minor)
       ELSE false END` },
+  { code: 'order_total', about: 'Every order adds up: its lines, less the discount, make its total', sql: `
+    SELECT o.tenant_id, 'Order #' || o.number AS example FROM orders o
+    LEFT JOIN (SELECT order_id, SUM(qty * unit_price_minor) AS value FROM order_lines GROUP BY order_id) l ON l.order_id = o.id
+    WHERE o.subtotal_minor <> COALESCE(l.value, 0) OR o.total_minor <> o.subtotal_minor - o.discount_minor` },
   { code: 'order_overpaid', about: 'No order has more money taken than its total, or more refunded than paid', sql: `
     SELECT o.tenant_id, 'Order #' || o.number AS example FROM orders o
     JOIN LATERAL (SELECT COALESCE(SUM(amount_minor), 0) AS paid FROM payments WHERE order_id = o.id AND status = 'captured') p ON true

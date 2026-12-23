@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import { Minus, Plus, ShoppingBasket, Tag, UtensilsCrossed, X } from 'lucide-react';
+import { ShoppingBasket, Tag, UtensilsCrossed, X } from 'lucide-react';
 import { api, can, getSession, post } from '../lib/api';
 import { errorText, money, moneyInput, orderType, parseMoney, plural } from '../lib/format';
 import { chooseOutlet, go, useLoad, useOnceKey, useOutlets } from '../lib/hooks';
-import type { MenuItem, Order } from '../lib/types';
+import { loadMenu, putLine, type CartLine } from '../lib/menu';
+import type { Order } from '../lib/types';
+import { DishDialog, Stepper } from '../ui/dish';
 import { check, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, toast, useAct } from '../ui/ui';
 import { PayDialog } from './Orders';
 
@@ -13,7 +15,7 @@ const TYPES: [string, string][] = ['dine_in', 'takeaway', 'pickup', 'delivery'].
 // that arrives while the cashier is elsewhere still clears it.
 export interface Seated { reservationId: string; outletId: string; table: string; name: string }
 type Discount = { percent?: number; minor: number; reason: string } | null;
-const EMPTY = { cart: {} as Record<string, number>, type: 'dine_in', table: '', note: '', discount: null as Discount, seated: null as Seated | null };
+const EMPTY = { cart: [] as CartLine[], type: 'dine_in', table: '', note: '', discount: null as Discount, seated: null as Seated | null };
 type Draft = typeof EMPTY;
 let draft: Draft = EMPTY;
 let draftOwner = '';
@@ -26,7 +28,7 @@ type Target = { outletId: string; table: string; seated?: Seated };
 export function useStartOrder() {
   const [next, setNext] = useState<Target | null>(null);
   const me = getSession()?.userId ?? '';
-  const unsent = draftOwner === me ? Object.values(draft.cart).reduce((s, n) => s + n, 0) : 0;
+  const unsent = draftOwner === me ? draft.cart.reduce((s, l) => s + l.qty, 0) : 0;
   const begin = (t: Target) => { draftOwner = me; chooseOutlet(t.outletId); setDraft({ ...EMPTY, ...(t.seated ? { seated: t.seated } : { table: t.table }) }); go('pos'); };
   const start = (t: Target) => {
     if (!unsent) begin(t);
@@ -46,7 +48,7 @@ export function Pos() {
   const me = getSession()?.userId ?? '';
   if (draftOwner !== me) { draftOwner = me; draft = EMPTY; }
   const { cart, type, table, note, discount, seated } = useDraft();
-  const { data: menu, error, reload } = useLoad(() => api<MenuItem[]>('GET', '/menu/items'), [], 60_000);
+  const { data: menu, error, reload } = useLoad(loadMenu, [], 60_000);
   const { outlets, outletId } = useOutlets();
   const outlet = outletId || (outlets.length === 1 ? outlets[0]!.id : '');
   const [search, setSearch] = useState('');
@@ -56,19 +58,21 @@ export function Pos() {
   const [paying, setPaying] = useState(false);
   const [placed, setPlaced] = useState<{ order: Order; change?: number; paid: boolean } | null>(null);
   const [problem, setProblem] = useState('');
+  const [asking, setAsking] = useState<{ line: Omit<CartLine, 'id'>; id?: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const { busy: handing, act } = useAct();
 
-  const onSale = useMemo(() => (menu ?? []).filter(i => i.available), [menu]);
+  const onSale = useMemo(() => (menu?.items ?? []).filter(i => menu!.canSell(i.id)), [menu]);
   const categories = [...new Set(onSale.map(i => i.category))];
   const shown = onSale.filter(i => (!category || i.category === category) && i.name.toLowerCase().includes(search.trim().toLowerCase()));
-  const lines = onSale.filter(i => cart[i.id]);
-  const subtotal = lines.reduce((s, i) => s + i.priceMinor * cart[i.id]!, 0);
+  const lines = menu ? cart : [];
+  const subtotal = lines.reduce((s, l) => s + menu!.each(l) * l.qty, 0);
   const off = !discount ? 0 : discount.percent !== undefined ? Math.round((subtotal * discount.percent) / 100) : Math.min(discount.minor, subtotal);
   const total = subtotal - off;
-  const pieces = lines.reduce((s, i) => s + cart[i.id]!, 0);
+  const pieces = lines.reduce((s, l) => s + l.qty, 0);
+  const inCart = (itemId: string) => cart.reduce((s, l) => (l.itemId === itemId ? s + l.qty : s), 0);
   const body = {
-    outletId: outlet, type: seated ? 'dine_in' : type, items: lines.map(i => ({ itemId: i.id, qty: cart[i.id] })),
+    outletId: outlet, type: seated ? 'dine_in' : type, items: lines.map(({ id: _, note: own, ...l }) => ({ ...l, note: own || undefined })),
     tableLabel: !seated && type === 'dine_in' ? table.trim() || undefined : undefined, note: note.trim() || undefined, reservationId: seated?.reservationId,
     ...(off > 0 ? { discountMinor: off, discountReason: discount!.reason } : {}),
   };
@@ -77,22 +81,23 @@ export function Pos() {
   // The price already quoted has changed, so an item going off sale has to be said out loud.
   useEffect(() => {
     if (!menu) return;
-    const gone = Object.keys(cart).filter(id => !onSale.some(i => i.id === id));
+    const gone = cart.filter(l => menu.unanswered(l));
     if (!gone.length) return;
-    setDraft({ cart: Object.fromEntries(Object.entries(cart).filter(([id]) => !gone.includes(id))) });
-    const names = gone.map(id => menu.find(i => i.id === id)?.name ?? 'An item').join(', ');
-    setProblem(`Just taken off sale and removed from this order: ${names}. Check the new total with the customer.`);
-    toast(`Taken off sale: ${names}`, true);
-  }, [menu, cart, onSale]);
+    setDraft({ cart: cart.filter(l => !gone.includes(l)) });
+    const names = [...new Set(gone.map(l => menu.item(l.itemId)?.name ?? 'An item'))].join(', ');
+    setProblem(`No longer sold the way it was ordered, and removed from this order: ${names}. Add it again if you can, and check the new total with the customer.`);
+    toast(`Removed from the order: ${names}`, true);
+  }, [menu, cart]);
 
   const clear = () => { setDraft(EMPTY); setProblem(''); setOpen(false); };
-  const add = (id: string, by: number) => {
+  const setCart = (next: CartLine[]) => {
     setProblem(''); setPlaced(null);
-    const { [id]: had = 0, ...rest } = draft.cart;
-    const qty = Math.min(99, had + by);
-    const next = qty > 0 ? { ...rest, [id]: qty } : rest;
     // An emptied cart is a finished customer: their discount, table and note must not reach the next.
-    if (Object.keys(next).length) setDraft({ cart: next }); else setDraft({ ...EMPTY, type: draft.type, seated: draft.seated });
+    if (next.length) setDraft({ cart: next }); else setDraft({ ...EMPTY, type: draft.type, seated: draft.seated });
+  };
+  const tap = (itemId: string) => {
+    const line = menu!.line(itemId);
+    if (menu!.asks(itemId)) setAsking({ line }); else setCart(putLine(draft.cart, line));
   };
   const place = () => post<Order>('/orders', { ...body, idempotencyKey: once.key() });
 
@@ -134,8 +139,8 @@ export function Pos() {
           {shown.length === 0 && <p className="muted">Nothing matches “{search}”.</p>}
           <div className="tiles">
             {shown.map(i => (
-              <button key={i.id} className={cart[i.id] ? 'tile picked' : 'tile'} disabled={busy} onClick={() => add(i.id, 1)}>
-                <span>{i.name}</span><small>{money(i.priceMinor)}</small>{cart[i.id] && <b aria-label={`${cart[i.id]} in this order`}>{cart[i.id]}</b>}
+              <button key={i.id} className={inCart(i.id) ? 'tile picked' : 'tile'} disabled={busy} onClick={() => tap(i.id)}>
+                <span>{i.name}</span><small>{money(i.priceMinor)}</small>{inCart(i.id) > 0 && <b aria-label={`${inCart(i.id)} in this order`}>{inCart(i.id)}</b>}
               </button>
             ))}
           </div>
@@ -148,18 +153,29 @@ export function Pos() {
             {!seated && <Segmented label="Order type" value={type} options={TYPES} onChange={t => setDraft({ type: t })} />}
             {lines.length === 0 ? <p className="cart-empty"><ShoppingBasket aria-hidden />Tap items to add them</p> : (
               <ul className="lines">
-                {lines.map(i => (
-                  <li key={i.id}>
-                    <div><span>{i.name}</span><small>{money(i.priceMinor)} each</small></div>
-                    <div className="stepper"><button disabled={busy} aria-label={`One less ${i.name}`} onClick={() => add(i.id, -1)}><Minus aria-hidden /></button><output>{cart[i.id]}</output><button disabled={busy || cart[i.id]! >= 99} aria-label={`One more ${i.name}`} onClick={() => add(i.id, 1)}><Plus aria-hidden /></button></div>
-                    <strong>{money(i.priceMinor * cart[i.id]!)}</strong>
-                  </li>
-                ))}
+                {lines.map(l => {
+                  const name = menu.item(l.itemId)!.name;
+                  const chosen = (p: { itemId: string; choices: string[] }) => menu.chosen(p).map(c => c.name);
+                  return (
+                    <li key={l.id}>
+                      <div>
+                        <span>{name}</span>
+                        {l.parts.map(p => <small key={p.partId}>{[menu.item(p.itemId)!.name, ...chosen(p)].join(', ')}</small>)}
+                        {chosen(l).length > 0 && <small>{chosen(l).join(', ')}</small>}
+                        {l.note && <small className="line-note">{l.note}</small>}
+                        <small>{money(menu.each(l))} each</small>
+                        <button className="link" disabled={busy} aria-label={menu.asks(l.itemId) || l.note ? `Change ${name}` : `Add a note to ${name}`} onClick={() => setAsking({ line: l, id: l.id })}>{menu.asks(l.itemId) || l.note ? 'Change' : 'Add note'}</button>
+                      </div>
+                      <Stepper name={name} qty={l.qty} disabled={busy} onChange={qty => setCart(qty ? cart.map(x => (x.id === l.id ? { ...x, qty } : x)) : cart.filter(x => x.id !== l.id))} />
+                      <strong>{money(menu.each(l) * l.qty)}</strong>
+                    </li>
+                  );
+                })}
               </ul>
             )}
             {lines.length > 0 && <div className="pair">
               {type === 'dine_in' && !seated && <Field label="Table"><input value={table} maxLength={20} onChange={e => setDraft({ table: e.target.value })} placeholder="e.g. 4" /></Field>}
-              <Field label="Kitchen note"><input value={note} maxLength={200} onChange={e => setDraft({ note: e.target.value })} placeholder="e.g. no onions" /></Field>
+              <Field label="Order note"><input value={note} maxLength={200} onChange={e => setDraft({ note: e.target.value })} placeholder="e.g. serve together" /></Field>
             </div>}
           </div>
           <footer>
@@ -175,6 +191,7 @@ export function Pos() {
         </aside>
       </div>
       {pieces > 0 && !open && <button className="cart-bar only-phone" onClick={() => setOpen(true)}><span>{plural(pieces, 'item')}</span><span>View order · {money(total)}</span></button>}
+      {asking && <DishDialog card={menu} start={asking.line} editing={asking.id !== undefined} onClose={() => setAsking(null)} onDone={line => setCart(putLine(draft.cart, line, asking.id))} />}
       {discounting && <DiscountDialog subtotalMinor={subtotal} onClose={() => setDiscounting(false)} onApply={async d => setDraft({ discount: d })} />}
       {paying && <PayDialog title="Take payment" due={total} order={place} onClose={sent => {
         setPaying(false);

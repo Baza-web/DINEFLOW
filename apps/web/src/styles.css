@@ -283,6 +283,9 @@ table { width: 100%; border-collapse: collapse; }
 .lines span, .lines small { display: block; }
 .lines span { font-weight: 600; line-height: 1.35; }
 .lines small { color: var(--muted); }
+.lines .link { min-height: 28px; font-size: 13.5px; }
+.line-note::before { content: 'Note: '; font-weight: 650; }
+.lines .line-note { color: var(--text); }
 .lines strong { min-width: 78px; text-align: right; font-variant-numeric: tabular-nums; }
 .stepper { display: flex; align-items: center; border: 1px solid var(--line-strong); border-radius: var(--radius); }
 .stepper button { width: 34px; min-height: 34px; padding: 0; background: none; border: 0; }
@@ -315,6 +318,8 @@ table { width: 100%; border-collapse: collapse; }
 .ticket ul { display: grid; gap: 7px; font-size: 17px; font-weight: 600; }
 .ticket li { display: flex; gap: 12px; line-height: 1.35; }
 .ticket li b { min-width: 1.4em; font-weight: 800; }
+.ticket li small { display: block; font-size: 15px; font-weight: 500; }
+.ticket li .line-note { font-weight: 700; }
 
 /* ---------- Rooms and tables ---------- */
 .lead { margin-bottom: 14px; }
@@ -390,6 +395,31 @@ dialog.side > .dialog-body { height: 100%; }
 .stack .row-buttons button { flex: 1; }
 .form-body h3 { margin-bottom: 4px; }
 .form-body > .link { justify-self: start; }
+.data td > small { display: block; color: var(--muted); font-size: 13px; font-weight: 500; }
+.data td > small.bad { color: var(--bad); font-weight: 600; }
+.group-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.group-head h2 { margin-bottom: 2px; }
+
+/* ---------- Choosing options for a dish ---------- */
+.question legend { margin-bottom: 8px; }
+.question legend small { margin-left: 6px; color: var(--muted); font-weight: 500; }
+.answers { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr)); gap: 8px; }
+.answer { display: flex; align-items: center; gap: 10px; min-height: 46px; padding: 6px 12px; border: 1px solid var(--line-strong); border-radius: var(--radius); cursor: pointer; }
+.answer span { flex: 1; min-width: 0; overflow-wrap: anywhere; line-height: 1.3; }
+.answer b { font-size: 13.5px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.answer:has(:checked) { border-color: var(--accent-strong); box-shadow: inset 0 0 0 1px var(--accent-strong); background: var(--accent-soft); }
+.answer:has(:disabled) { color: var(--muted); cursor: not-allowed; }
+.part { display: grid; gap: 14px; }
+.part + * { padding-top: 16px; border-top: 1px solid var(--line); }
+.how-many { display: flex; align-items: center; justify-content: space-between; font-weight: 650; }
+.box { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-lg); }
+.box > .link { justify-self: start; }
+.box-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+.priced-line { display: grid; grid-template-columns: minmax(0, 1fr) 110px var(--control-h); gap: 8px; align-items: center; }
+.priced-line.movable { grid-template-columns: minmax(0, 1fr) 110px var(--control-h) var(--control-h); }
+.stack-lines { display: grid; gap: 10px; justify-items: stretch; }
+.stack-lines > .link { justify-self: start; }
+.stack-lines h4 { margin: 0 0 2px; color: var(--muted); font-size: 13.5px; }
 .recipe-line { display: grid; grid-template-columns: minmax(0, 1fr) 90px 40px var(--control-h); gap: 8px; align-items: center; }
 .po-line { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) var(--control-h); gap: 8px; align-items: end; }
 .po-line .icon { grid-column: 4; margin-bottom: 1px; }
@@ -474,6 +504,9 @@ dialog.side > .dialog-body { height: 100%; }
   .cart { display: none; }
   .cart.open { position: fixed; z-index: 20; inset: 0; display: flex; max-height: none; border: 0; border-radius: 0; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
   .stepper button { width: 44px; min-height: 44px; }
+  .lines .link { min-height: 44px; }
+  .priced-line.movable { grid-template-columns: 1fr var(--control-h) var(--control-h); }
+  .priced-line.movable > :first-child { grid-column: 1 / -1; }
   .cart-bar { position: fixed; z-index: 9; left: 16px; right: 16px; bottom: calc(var(--bottombar) + 10px + env(safe-area-inset-bottom)); min-height: 52px; justify-content: space-between; border-radius: 14px; box-shadow: var(--shadow-lg); font-size: 16px; }
 
   dialog:not(.side) { width: 100vw; max-height: 92dvh; margin: auto 0 0; border-radius: 16px 16px 0 0; }
@@ -496,6 +529,7 @@ dialog.side > .dialog-body { height: 100%; }
   .receipt h1 { font-size: 17px; }
   .receipt p { margin: 8px 0; }
   .receipt td { padding: 3px 0; text-align: left; vertical-align: top; }
+  .receipt td small { display: block; padding-left: 10px; font-size: 11px; }
   .receipt td:last-child { text-align: right; white-space: nowrap; }
   .receipt .sum td { border-top: 1px dashed #000; font-weight: 700; font-size: 14px; }
   @page { margin: 6mm; }

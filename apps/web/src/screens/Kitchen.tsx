@@ -4,6 +4,7 @@ import { api, can, post } from '../lib/api';
 import { orderType, words } from '../lib/format';
 import { useLoad, useNow, useOutlets } from '../lib/hooks';
 import type { Ticket } from '../lib/types';
+import { Details } from '../ui/dish';
 import { Badge, Empty, Loading, Notice, Page, Segmented, useAct } from '../ui/ui';
 
 export function Kitchen() {
@@ -34,7 +35,7 @@ export function Kitchen() {
                   <Badge tone={min >= 20 ? 'bad' : min >= 10 ? 'warn' : 'neutral'}><Clock aria-hidden /> {min} min{min >= 20 && ', late'}</Badge>
                 </header>
                 <p className="muted">{t.tableLabel ? `Table ${t.tableLabel}` : orderType(t.orderType)} · {words(t.station)}{!outletId && outlets.length > 1 && ` · ${nameOf(t.outletId)}`}</p>
-                <ul>{t.lines.map(l => <li key={l.itemId}><b>{l.qty}</b> {l.name}</li>)}</ul>
+                <ul>{t.lines.map(l => <li key={l.id}><b>{l.qty}</b><div>{l.name}{l.comboName && <small className="muted">part of {l.comboName}</small>}<Details choices={l.choices} note={l.note} each /></div></li>)}</ul>
                 {t.note && <Notice tone="info">{t.note}</Notice>}
                 {can('kds.ticket.update') && <button className={t.status === 'new' ? 'ghost big' : 'big'} disabled={busy} onClick={() => move(t)}>{t.status === 'new' ? 'Start cooking' : 'Ready'}</button>}
               </article>

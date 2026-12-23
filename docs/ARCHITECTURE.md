@@ -321,3 +321,12 @@ Migrations `0009_operations.sql` and `0010_books_agree.sql`.
 **Demo** (`npm run demo`, `demo.ts`). Builds four businesses through the real API, one day at a time, then runs the monitor. It refuses a database that already has restaurants, and shifts dates in ways only a throwaway database should see.
 
 **Website** (`apps/web/src/site/`). `/restaurants` and `/hotels` are turned into plain HTML at build time and need no JavaScript; `/` stays the app. The pictures are the product showing demo data. Set `SITE_URL` when building to add canonical addresses and link previews. Every claim there must be true of the product today.
+
+## 27. Options and combos
+`menu.ts`, `menu-pg.ts`, migration 0013; part of module `pos`, so on every plan.
+
+- **Option groups** ("Size", "Extras") are asked by any number of items, with a smallest and largest number of choices. A choice can add to the price, be off sale, and change what the recipe takes from stock; a negative quantity leaves some out, never below zero.
+- **Combos** are menu items with parts. One item is picked per part, and its own options are asked too. A combo cannot hold a combo.
+- **Order lines** copy the choices, like the price, so a menu change never alters a past order. A combo is one line with its price and no ticket. Each part is a line of its own (`part_of`) that holds only what it adds, goes to its own station and uses its own recipe. What is asked of the combo itself is shown to every cook who makes a part, and its stock use is applied to what the parts use together. The lines of an order always add up to its subtotal; the monitor checks this (`order_total`).
+- Prices come from `priceLines` on the server. `lib/menu.ts` works them out the same way for the till; change both together.
+- Changing an extra price needs `menu.item.price`; changing stock use needs `inv.recipe.set`. Anyone else can still save the rest, and what they may not see is kept.

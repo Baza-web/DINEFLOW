@@ -31,7 +31,7 @@ const SCREENS: Screen[] = [
   { id: 'kitchen', label: 'Kitchen', icon: ChefHat, group: 'Sell', module: 'pos', needs: ['kds.ticket.view'], show: () => <Kitchen /> },
   { id: 'tables', label: 'Tables', icon: Armchair, group: 'Guests', module: 'dining', needs: ['dining.reservation.view'], show: p => <Tables parts={p} /> },
   { id: 'cash', label: 'Cash drawer', short: 'Cash', icon: Banknote, group: 'Sell', module: 'pos', needs: ['pos.shift.view'], show: () => <Cash /> },
-  { id: 'menu', label: 'Menu', icon: BookOpen, group: 'Manage', module: 'pos', needs: ['menu.item.view'], show: () => <Menu /> },
+  { id: 'menu', label: 'Menu', icon: BookOpen, group: 'Manage', module: 'pos', needs: ['menu.item.view'], show: p => <Menu parts={p} /> },
   { id: 'inventory', label: 'Inventory', icon: Package, group: 'Manage', module: 'inventory', needs: ['inv.stock.view', 'inv.ingredient.view'], show: p => <Inventory parts={p} /> },
   { id: 'purchasing', label: 'Purchasing', icon: Truck, group: 'Manage', module: 'procurement', needs: ['proc.po.view'], show: p => <Purchasing parts={p} /> },
   { id: 'finance', label: 'Finance', icon: Landmark, group: 'Manage', module: 'finance', needs: ['fin.report.view'], or: ['fin.journal.view', 'fin.account.view'], show: p => <Finance parts={p} /> },

@@ -5,6 +5,8 @@ import { consumeOrder } from './inventory.ts';
 import { addToRoomBill } from './hotel-pg.ts';
 import * as F from './foundation.ts';
 import type { PgUser } from './foundation.ts';
+import { readLine, readParts } from './menu.ts';
+import type { LineInput } from './menu-pg.ts';
 import * as RPG from './restaurant-pg.ts';
 import { withTenant, type Db } from './db.ts';
 import { isMinor, isPosInt } from './validate.ts';
@@ -72,9 +74,10 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     const name = str(b.name);
     if (!name || !isMinor(b.priceMinor)) { send(res, 400, { error: 'invalid_input' }); return true; }
     const category = str(b.category);
-    if (category && category.length > 40) { send(res, 400, { error: 'invalid_input' }); return true; }
-    const item = await RPG.createMenuItem(pool, c, { name, category, station: str(b.station) ?? 'kitchen', priceMinor: b.priceMinor });
-    send(res, 201, item);
+    const parts = b.parts === undefined ? undefined : readParts(b.parts, str);
+    if ((category && category.length > 40) || (b.parts !== undefined && !parts)) { send(res, 400, { error: 'invalid_input' }); return true; }
+    const item = await RPG.createMenuItem(pool, c, { name, category, station: str(b.station) ?? 'kitchen', priceMinor: b.priceMinor, parts });
+    send(res, 'error' in item ? 400 : 201, item);
     return true;
   }
 
@@ -96,11 +99,14 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     if ('error' in c) return deny(c);
     const b = await readJson(req);
     const [name, category, station] = [str(b.name), str(b.category), str(b.station)];
-    if ((category && category.length > 40) || (b.available !== undefined && typeof b.available !== 'boolean') || (!name && !category && !station && b.available === undefined)) {
+    const parts = b.parts === undefined ? undefined : readParts(b.parts, str);
+    if ((category && category.length > 40) || (b.available !== undefined && typeof b.available !== 'boolean') || (b.parts !== undefined && !parts) || (!name && !category && !station && !parts && b.available === undefined)) {
       send(res, 400, { error: 'invalid_input' }); return true;
     }
-    const ok = await RPG.updateMenuItem(pool, c, edit[1], { name, category, station, available: b.available as boolean | undefined });
-    send(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'not_found' });
+    const mayPrice = !('error' in await authorize(req, MODULE, 'menu.item.price'));
+    const r = await RPG.updateMenuItem(pool, c, edit[1], { name, category, station, available: b.available as boolean | undefined, parts }, mayPrice);
+    if ('error' in r) send(res, r.error === 'menu_price_needs_permission' ? 403 : 400, r);
+    else send(res, r.ok ? 200 : 404, r.ok ? r : { error: 'not_found' });
     return true;
   }
 
@@ -117,11 +123,13 @@ export async function restaurantRoutes(d: Deps, req: IncomingMessage, res: Serve
     const existing = await RPG.findOrderByIdempotencyKey(pool, c.tenantId, key);
     if (existing) { send(res, 200, existing); return true; }
 
-    const items: { itemId: string; qty: number }[] = [];
-    for (const raw of b.items as { itemId?: unknown; qty?: unknown }[]) {
+    const items: LineInput[] = [];
+    for (const raw of b.items as Record<string, unknown>[]) {
       const qty = raw?.qty;
       if (typeof qty !== 'number' || !Number.isInteger(qty) || qty < 1 || qty > 99) { send(res, 400, { error: 'invalid_quantity' }); return true; }
-      items.push({ itemId: String(raw?.itemId), qty });
+      const line = readLine(raw, str);
+      if (!line) { send(res, 400, { error: 'invalid_input' }); return true; }
+      items.push({ ...line, qty });
     }
     const tableLabel = str(b.tableLabel), note = str(b.note);
     if ((tableLabel && tableLabel.length > 20) || (note && note.length > 200)) { send(res, 400, { error: 'invalid_input' }); return true; }

@@ -6,9 +6,11 @@
 import type pg from 'pg';
 import { withTenant, type Db } from './db.ts';
 import * as F from './foundation.ts';
+import { checkParts, partsOf, priceLines, writeParts, type LineInput, type Part, type PartInput, type TakenChoice, type Use } from './menu-pg.ts';
 
-export interface MenuItemRow { id: string; tenantId: string; name: string; category: string; station: string; available: boolean; priceMinor: number; prices: { priceMinor: number; at: number }[] }
-export interface OrderLineRow { itemId: string; name: string; unitPriceMinor: number; qty: number; station: string }
+export interface MenuItemRow { id: string; tenantId: string; name: string; category: string; station: string; available: boolean; priceMinor: number; prices: { priceMinor: number; at: number }[]; parts: Part[] }
+// A combo is one line with its price, then a line for each part with only what that part adds.
+export interface OrderLineRow { id: string; itemId: string; name: string; unitPriceMinor: number; qty: number; station: string; choices: Omit<TakenChoice, 'uses'>[]; note: string | null; partOf: string | null; comboName?: string }
 export interface OrderRow {
   id: string; tenantId: string; number: number; outletId: string; type: string; idempotencyKey: string;
   tableLabel: string | null; note: string | null; createdAt: number;
@@ -23,8 +25,9 @@ export interface OrderPayment { id: string; method: string; amountMinor: number;
 export interface TicketRow { id: string; tenantId: string; orderId: string; outletId: string; station: string; status: string; lines: OrderLineRow[]; orderNumber: number; orderType: string; tableLabel: string | null; note: string | null; createdAt: number }
 export interface PaymentRow { id: string; tenantId: string; orderId: string; method: string; amountMinor: number; status: 'pending' | 'captured' | 'voided'; idempotencyKey: string }
 
-const toLine = (r: { item_id: string; name: string; unit_price_minor: string; qty: number; station: string }): OrderLineRow =>
-  ({ itemId: r.item_id, name: r.name, unitPriceMinor: Number(r.unit_price_minor), qty: r.qty, station: r.station });
+const LINE = 'l.id, l.order_id, l.ticket_id, l.item_id, l.name, l.unit_price_minor, l.qty, l.station, l.choices, l.note, l.part_of';
+const toLine = (r: { id: string; item_id: string; name: string; unit_price_minor: string; qty: number; station: string; choices: TakenChoice[]; note: string | null; part_of: string | null }): OrderLineRow =>
+  ({ id: r.id, itemId: r.item_id, name: r.name, unitPriceMinor: Number(r.unit_price_minor), qty: r.qty, station: r.station, choices: r.choices.map(({ uses: _, ...c }) => c), note: r.note, partOf: r.part_of });
 
 // ---------- Menu ----------
 export async function listMenuItems(pool: Db, tenantId: string): Promise<MenuItemRow[]> {
@@ -38,20 +41,25 @@ export async function listMenuItems(pool: Db, tenantId: string): Promise<MenuIte
        FROM menu_items m LEFT JOIN menu_item_prices p ON p.menu_item_id = m.id
        GROUP BY m.id ORDER BY m.category, m.name`,
     );
-    return r.rows.map(row => ({ ...row, priceMinor: row.prices.at(-1)!.priceMinor }));
+    const parts = await partsOf(client, null);
+    return r.rows.map(row => ({ ...row, priceMinor: row.prices.at(-1)!.priceMinor, parts: parts.get(row.id) ?? [] }));
   });
 }
 
-export async function createMenuItem(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { name: string; category?: string; station: string; priceMinor: number }): Promise<MenuItemRow> {
+type Refused = { error: 'invalid_input' | 'combo_in_combo' | 'menu_price_needs_permission' };
+export async function createMenuItem(pool: Db, ctx: { user: F.PgUser; tenantId: string }, input: { name: string; category?: string; station: string; priceMinor: number; parts?: PartInput[] }): Promise<MenuItemRow | Refused> {
   return withTenant(pool, ctx.tenantId, async client => {
+    const refused = input.parts && await checkParts(client, null, input.parts, true);
+    if (refused) return { error: refused };
     const m = await client.query(
       'INSERT INTO menu_items (tenant_id, name, station, category) VALUES ($1,$2,$3,$4) RETURNING id, tenant_id AS "tenantId", name, category, station, available',
       [ctx.tenantId, input.name, input.station, input.category ?? 'General'],
     );
     const p = await client.query('INSERT INTO menu_item_prices (menu_item_id, price_minor) VALUES ($1,$2) RETURNING price_minor, floor(extract(epoch FROM at) * 1000) AS at', [m.rows[0].id, input.priceMinor]);
+    if (input.parts) await writeParts(client, ctx.tenantId, m.rows[0].id, input.parts);
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'menu.item.create', entity: 'menu_item', entityId: m.rows[0].id });
     const prices = [{ priceMinor: Number(p.rows[0].price_minor), at: Number(p.rows[0].at) }];
-    return { ...m.rows[0], prices, priceMinor: prices[0].priceMinor };
+    return { ...m.rows[0], prices, priceMinor: prices[0].priceMinor, parts: (await partsOf(client, [m.rows[0].id])).get(m.rows[0].id) ?? [] };
   });
 }
 
@@ -63,32 +71,24 @@ export async function setMenuItemPrice(pool: Db, ctx: { user: F.PgUser; tenantId
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'menu.item.price', entity: 'menu_item', entityId: itemId });
     const p = await client.query('SELECT price_minor, floor(extract(epoch FROM at) * 1000) AS at FROM menu_item_prices WHERE menu_item_id = $1 ORDER BY at, id', [itemId]);
     const prices = p.rows.map((row: { price_minor: string; at: string }) => ({ priceMinor: Number(row.price_minor), at: Number(row.at) }));
-    return { ...m.rows[0], prices, priceMinor: prices.at(-1)!.priceMinor };
+    return { ...m.rows[0], prices, priceMinor: prices.at(-1)!.priceMinor, parts: (await partsOf(client, [itemId])).get(itemId) ?? [] };
   });
 }
 
-export async function updateMenuItem(pool: Db, ctx: { user: F.PgUser; tenantId: string }, itemId: string, patch: { name?: string; category?: string; station?: string; available?: boolean }): Promise<boolean> {
+export async function updateMenuItem(pool: Db, ctx: { user: F.PgUser; tenantId: string }, itemId: string, patch: { name?: string; category?: string; station?: string; available?: boolean; parts?: PartInput[] }, mayPrice: boolean): Promise<{ ok: boolean } | Refused> {
   return withTenant(pool, ctx.tenantId, async client => {
+    const refused = patch.parts && await checkParts(client, itemId, patch.parts, mayPrice);
+    if (refused) return { error: refused };
     const r = await client.query(
       `UPDATE menu_items SET name = COALESCE($2, name), category = COALESCE($3, category), station = COALESCE($4, station), available = COALESCE($5, available)
        WHERE id = $1`,
       [itemId, patch.name ?? null, patch.category ?? null, patch.station ?? null, patch.available ?? null],
     );
-    if (!r.rowCount) return false;
+    if (!r.rowCount) return { ok: false };
+    if (patch.parts) await writeParts(client, ctx.tenantId, itemId, patch.parts);
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'menu.item.update', entity: 'menu_item', entityId: itemId });
-    return true;
+    return { ok: true };
   });
-}
-
-// Internal: current price/station/availability for one item, read inside an open transaction.
-async function currentMenuItem(client: pg.PoolClient, id: string): Promise<{ id: string; name: string; station: string; available: boolean; priceMinor: number } | undefined> {
-  const r = await client.query(
-    `SELECT m.id, m.name, m.station, m.available, p.price_minor
-     FROM menu_items m JOIN menu_item_prices p ON p.menu_item_id = m.id
-     WHERE m.id = $1 ORDER BY p.at DESC, p.id DESC LIMIT 1`,
-    [id],
-  );
-  return r.rows[0] && { ...r.rows[0], priceMinor: Number(r.rows[0].price_minor) };
 }
 
 // Existence check only (ignores availability/price) - used by inventory.ts's recipe routes.
@@ -102,7 +102,7 @@ const ms = (d: Date) => d.getTime();
 // Builds full order views with a fixed number of queries however many orders are passed.
 async function viewsOf(client: pg.PoolClient, orders: any[]): Promise<OrderRow[]> {
   const ids = [orders.map(o => o.id)];
-  const lines = Map.groupBy((await client.query('SELECT order_id, item_id, name, unit_price_minor, qty, station FROM order_lines WHERE order_id = ANY($1) ORDER BY id', ids)).rows, r => r.order_id as string);
+  const lines = Map.groupBy((await client.query(`SELECT ${LINE} FROM order_lines l WHERE l.order_id = ANY($1) ORDER BY l.id`, ids)).rows, r => r.order_id as string);
   const history = Map.groupBy((await client.query('SELECT order_id, status, by, at FROM order_status_history WHERE order_id = ANY($1) ORDER BY id', ids)).rows, r => r.order_id as string);
   const payments = Map.groupBy((await client.query(
     `SELECT p.order_id, p.id, p.method, p.amount_minor, p.status, p.booking_id, p.created_at,
@@ -123,11 +123,6 @@ async function viewsOf(client: pg.PoolClient, orders: any[]): Promise<OrderRow[]
       payments: own, paidMinor: total('captured'), pendingMinor: total('pending'),
     };
   });
-}
-
-async function linesFor(client: pg.PoolClient, orderId: string): Promise<OrderLineRow[]> {
-  const r = await client.query('SELECT item_id, name, unit_price_minor, qty, station FROM order_lines WHERE order_id = $1 ORDER BY id', [orderId]);
-  return r.rows.map(toLine);
 }
 
 export async function findOrderByIdempotencyKey(pool: Db, tenantId: string, key: string): Promise<OrderRow | undefined> {
@@ -161,8 +156,8 @@ export async function listOrders(pool: Db, tenantId: string, opts: { open: boole
 export async function createOrder(
   pool: Db,
   ctx: { user: F.PgUser; tenantId: string },
-  input: { idempotencyKey: string; outletId: string; type: string; items: { itemId: string; qty: number }[]; tableLabel?: string; note?: string; reservationId?: string; discount?: { amountMinor: number; reason: string } },
-): Promise<OrderRow | { error: 'invalid_outlet' | 'invalid_reservation' | 'invalid_item' | 'discount_exceeds_total' }> {
+  input: { idempotencyKey: string; outletId: string; type: string; items: LineInput[]; tableLabel?: string; note?: string; reservationId?: string; discount?: { amountMinor: number; reason: string } },
+): Promise<OrderRow | { error: 'invalid_outlet' | 'invalid_reservation' | 'invalid_item' | 'invalid_choice' | 'discount_exceeds_total' }> {
   return withTenant(pool, ctx.tenantId, async client => {
     const outlet = await client.query('SELECT id FROM outlets WHERE id = $1', [input.outletId]);
     if (!outlet.rows[0]) return { error: 'invalid_outlet' as const };
@@ -174,13 +169,9 @@ export async function createOrder(
       tableLabel = (await client.query('SELECT label FROM dining_tables WHERE id = $1', [seated.rows[0].table_id])).rows[0].label;
     }
 
-    const lines: OrderLineRow[] = [];
-    for (const raw of input.items) {
-      const item = await currentMenuItem(client, raw.itemId);
-      if (!item || !item.available) return { error: 'invalid_item' as const };
-      lines.push({ itemId: item.id, name: item.name, unitPriceMinor: item.priceMinor, qty: raw.qty, station: item.station });
-    }
-    const subtotalMinor = lines.reduce((s, l) => s + l.unitPriceMinor * l.qty, 0);
+    const lines = await priceLines(client, input.items);
+    if ('error' in lines) return lines;
+    const subtotalMinor = lines.reduce((s, l) => s + l.qty * l.parts.reduce((t, p) => t + p.unitPriceMinor, l.unitPriceMinor), 0);
     const discountMinor = input.discount?.amountMinor ?? 0;
     if (discountMinor > subtotalMinor) return { error: 'discount_exceeds_total' as const };
 
@@ -199,18 +190,19 @@ export async function createOrder(
     );
     const orderId = o.rows[0].id;
 
-    // Group lines by station, preserving first-seen order (matches the in-memory
-    // `new Set(lines.map(l => l.station))` iteration order) - one ticket per station.
-    const byStation = new Map<string, OrderLineRow[]>();
-    for (const l of lines) { const g = byStation.get(l.station) ?? []; g.push(l); byStation.set(l.station, g); }
-    for (const [station, group] of byStation) {
-      const t = await client.query(`INSERT INTO kds_tickets (tenant_id, order_id, station, status) VALUES ($1,$2,$3,'new') RETURNING id`, [ctx.tenantId, orderId, station]);
-      for (const l of group) {
-        await client.query(
-          'INSERT INTO order_lines (order_id, ticket_id, item_id, name, unit_price_minor, qty, station) VALUES ($1,$2,$3,$4,$5,$6,$7)',
-          [orderId, t.rows[0].id, l.itemId, l.name, l.unitPriceMinor, l.qty, l.station],
-        );
-      }
+    // One ticket for each place something is made. A combo itself is not made anywhere, its parts are.
+    const tickets = new Map<string, string>();
+    for (const { station } of lines.flatMap(l => (l.parts.length ? l.parts : [l]))) {
+      if (!tickets.has(station)) tickets.set(station, (await client.query(`INSERT INTO kds_tickets (tenant_id, order_id, station, status) VALUES ($1,$2,$3,'new') RETURNING id`, [ctx.tenantId, orderId, station])).rows[0].id);
+    }
+    const add = async (l: (typeof lines)[number], partOf: string | null, note: string | null): Promise<string> => (await client.query(
+      'INSERT INTO order_lines (order_id, ticket_id, item_id, name, unit_price_minor, qty, station, choices, note, part_of) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id',
+      [orderId, l.parts.length ? null : tickets.get(l.station), l.itemId, l.name, l.unitPriceMinor, l.qty, l.station, JSON.stringify(l.choices), note, partOf],
+    )).rows[0].id;
+    for (const l of lines) {
+      const id = await add(l, null, l.note);
+      // Every cook who makes a part needs to see the note.
+      for (const p of l.parts) await add(p, id, l.note);
     }
     await client.query('INSERT INTO order_status_history (order_id, status, by) VALUES ($1,$2,$3)', [orderId, 'new', ctx.user.id]);
     await F.log(client, { tenantId: ctx.tenantId, userId: ctx.user.id, action: 'order.create', entity: 'order', entityId: orderId });
@@ -225,11 +217,15 @@ export async function createOrder(
 // route can both trigger a new->preparing transition) can never both deduct stock for
 // the same order. Mirrors the in-memory version's `order.consumed = true` being set
 // synchronously before any `await`, which made it effectively atomic for free.
-export async function tryClaimConsumption(pool: Db, tenantId: string, orderId: string): Promise<{ outletId: string; number: number; lines: OrderLineRow[] } | undefined> {
+export async function tryClaimConsumption(pool: Db, tenantId: string, orderId: string): Promise<{ outletId: string; number: number; lines: { id: string; partOf: string | null; itemId: string; qty: number; uses: Use[] }[] } | undefined> {
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(`UPDATE orders SET consumed = true WHERE id = $1 AND NOT consumed RETURNING outlet_id, number`, [orderId]);
     if (!r.rows[0]) return undefined;
-    return { outletId: r.rows[0].outlet_id, number: Number(r.rows[0].number), lines: await linesFor(client, orderId) };
+    const lines = await client.query('SELECT id, part_of, item_id, qty, choices FROM order_lines WHERE order_id = $1', [orderId]);
+    return {
+      outletId: r.rows[0].outlet_id, number: Number(r.rows[0].number),
+      lines: lines.rows.map(l => ({ id: l.id, partOf: l.part_of, itemId: l.item_id, qty: l.qty, uses: (l.choices as TakenChoice[]).flatMap(c => c.uses) })),
+    };
   });
 }
 
@@ -256,7 +252,7 @@ export async function consumedOrdersForFoodCost(pool: Db, tenantId: string): Pro
   return withTenant(pool, tenantId, async client => {
     const r = await client.query(`SELECT o.id, o.total_minor - COALESCE((SELECT SUM(r.amount_minor) FROM refunds r WHERE r.order_id = o.id), 0) AS net_minor, o.cost_minor
        FROM orders o WHERE o.consumed AND o.status <> 'cancelled'`);
-    const lines = Map.groupBy((await client.query('SELECT order_id, item_id, name FROM order_lines WHERE order_id = ANY($1)', [r.rows.map(o => o.id)])).rows, l => l.order_id as string);
+    const lines = Map.groupBy((await client.query('SELECT order_id, item_id, name FROM order_lines l WHERE order_id = ANY($1) AND NOT EXISTS (SELECT 1 FROM order_lines p WHERE p.part_of = l.id)', [r.rows.map(o => o.id)])).rows, l => l.order_id as string);
     return r.rows.map(o => ({
       netMinor: Number(o.net_minor), costMinor: Number(o.cost_minor ?? 0),
       lines: (lines.get(o.id) ?? []).map(l => ({ itemId: l.item_id, name: l.name })),
@@ -466,8 +462,9 @@ const TICKET_SELECT = `
   FROM kds_tickets t JOIN orders o ON o.id = t.order_id`;
 
 async function ticketViews(client: pg.PoolClient, rows: any[]): Promise<TicketRow[]> {
-  const lines = Map.groupBy((await client.query('SELECT ticket_id, item_id, name, unit_price_minor, qty, station FROM order_lines WHERE ticket_id = ANY($1) ORDER BY id', [rows.map(t => t.id)])).rows, l => l.ticket_id as string);
-  return rows.map(t => ({ ...t, orderNumber: Number(t.orderNumber), createdAt: ms(t.createdAt), lines: (lines.get(t.id) ?? []).map(toLine) }));
+  const lines = Map.groupBy((await client.query(`SELECT ${LINE}, c.name AS combo_name, c.choices AS combo_choices FROM order_lines l LEFT JOIN order_lines c ON c.id = l.part_of WHERE l.ticket_id = ANY($1) ORDER BY l.id`, [rows.map(t => t.id)])).rows, l => l.ticket_id as string);
+  // What was asked of the whole combo goes to every cook who makes a part of it.
+  return rows.map(t => ({ ...t, orderNumber: Number(t.orderNumber), createdAt: ms(t.createdAt), lines: (lines.get(t.id) ?? []).map(l => ({ ...toLine({ ...l, choices: [...(l.combo_choices ?? []), ...l.choices] }), comboName: l.combo_name ?? undefined })) }));
 }
 
 // What the kitchen still has to do, oldest order first.

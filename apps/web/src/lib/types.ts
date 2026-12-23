@@ -1,6 +1,9 @@
 export interface Outlet { id: string; name: string; brandId: string | null; companyId: string | null }
-export interface MenuItem { id: string; name: string; category: string; station: string; available: boolean; priceMinor: number }
-export interface OrderLine { itemId: string; name: string; unitPriceMinor: number; qty: number; station: string }
+export interface MenuItem { id: string; name: string; category: string; station: string; available: boolean; priceMinor: number; parts: ComboPart[] }
+export interface ComboPart { id: string; name: string; items: { itemId: string; extraMinor: number }[] }
+export interface Choice { id: string; name: string; priceMinor: number; available: boolean; uses?: { ingredientId: string; qty: number }[] }
+export interface OptionGroup { id: string; name: string; min: number; max: number; choices: Choice[]; itemIds: string[] }
+export interface OrderLine { id: string; itemId: string; name: string; unitPriceMinor: number; qty: number; station: string; choices: { group: string; name: string; priceMinor: number }[]; note: string | null; partOf: string | null; comboName?: string }
 export interface OrderPayment { id: string; method: string; amountMinor: number; refundedMinor: number; status: 'pending' | 'captured' | 'voided'; createdAt: number }
 export type OrderStatus = 'new' | 'preparing' | 'ready' | 'completed' | 'cancelled';
 export interface Order {

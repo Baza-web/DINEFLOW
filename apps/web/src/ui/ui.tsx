@@ -100,7 +100,7 @@ export function Loading({ error, retry }: { error?: string; retry: () => void })
 }
 
 // ---------- Table ----------
-export interface Col<T> { head: string; cell: (row: T) => ReactNode; num?: boolean; bare?: boolean }
+export interface Col<T> { head: string; cell: (row: T) => ReactNode; under?: (row: T) => ReactNode; num?: boolean; bare?: boolean }
 export function Table<T>({ caption, cols, rows, rowKey, onOpen, foot }: { caption: string; cols: Col<T>[]; rows: T[]; rowKey: (row: T) => string; onOpen?: (row: T) => void; foot?: ReactNode }) {
   return (
     <div className="table-wrap">
@@ -112,7 +112,7 @@ export function Table<T>({ caption, cols, rows, rowKey, onOpen, foot }: { captio
             <tr key={rowKey(r)} onClick={onOpen && (e => { if (!(e.target as HTMLElement).closest('button, a, input, select, label')) onOpen(r); })}>
               {cols.map((c, i) => (
                 <td key={i} data-label={c.bare || !c.head ? undefined : c.head} className={c.num ? 'num' : c.head ? undefined : 'row-actions'}>
-                  {i === 0 && onOpen ? <button className="link" onClick={() => onOpen(r)}>{c.cell(r)}</button> : c.cell(r)}
+                  {i === 0 && onOpen ? <button className="link" onClick={() => onOpen(r)}>{c.cell(r)}</button> : c.cell(r)}{c.under?.(r)}
                 </td>
               ))}
             </tr>

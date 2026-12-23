@@ -20,8 +20,16 @@ export async function consumeOrder(db: Db, tenantId: string, orderId: string, us
   if (!order) return;
   const recipes = await IPG.latestRecipes(db, tenantId, order.lines.map(l => l.itemId));
   const needed = new Map<string, number>();
-  for (const line of order.lines) {
-    for (const r of recipes.get(line.itemId) ?? []) needed.set(r.ingredientId, (needed.get(r.ingredientId) ?? 0) + r.qty * line.qty);
+  // "No cheese" cannot take out more than the recipe puts in.
+  const portion = (line: (typeof order.lines)[number], from = new Map<string, number>()) => {
+    for (const r of [...(recipes.get(line.itemId) ?? []), ...line.uses]) from.set(r.ingredientId, (from.get(r.ingredientId) ?? 0) + r.qty);
+    return new Map([...from].filter(([, qty]) => qty > 0));
+  };
+  for (const line of order.lines.filter(l => !l.partOf)) {
+    // A choice about a whole combo adds to, or leaves out of, what its parts use together.
+    const parts = new Map<string, number>();
+    for (const p of order.lines.filter(l => l.partOf === line.id)) for (const [id, qty] of portion(p)) parts.set(id, (parts.get(id) ?? 0) + qty);
+    for (const [id, qty] of portion(line, parts)) needed.set(id, (needed.get(id) ?? 0) + qty * line.qty);
   }
   let total = 0;
   for (const [ingredientId, use] of [...needed].sort(([a], [b]) => (a < b ? -1 : 1))) {

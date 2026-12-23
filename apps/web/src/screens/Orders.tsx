@@ -4,7 +4,9 @@ import { Plus, Printer, ReceiptText } from 'lucide-react';
 import { api, can, getSession, hasModule, post } from '../lib/api';
 import { ago, dateTime, minorPerUnit, money, moneyInput, orderType, parseMoney, timeOnly, words } from '../lib/format';
 import { go, goBackTo, onceKey, useLoad, useOnceKey, useOutlets } from '../lib/hooks';
+import { nest } from '../lib/menu';
 import type { Order, OrderPayment, OrderStatus } from '../lib/types';
+import { Sold } from '../ui/dish';
 import { Badge, check, Dialog, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, Table, Tabs, toast, useAct } from '../ui/ui';
 import { DiscountDialog } from './Pos';
 
@@ -40,7 +42,7 @@ export function Orders({ parts }: { parts: string[] }) {
             { head: 'Order', cell: o => `#${o.number}` },
             { head: 'Placed', cell: o => (view === 'open' ? ago(o.createdAt) : dateTime(o.createdAt)) },
             { head: 'Type', cell: o => orderType(o.type) + (o.tableLabel ? `, table ${o.tableLabel}` : '') },
-            { head: 'Items', cell: o => <span className="clip">{o.lines.map(l => `${l.qty} × ${l.name}`).join(', ')}</span> },
+            { head: 'Items', cell: o => <span className="clip">{nest(o.lines).map(l => `${l.qty} × ${l.name}`).join(', ')}</span> },
             { head: 'Status', cell: o => <Badge tone={TONE[o.status]}>{words(o.status)}</Badge> },
             { head: 'Payment', cell: o => <PaidBadge o={o} /> },
             { head: 'Total', num: true, cell: o => money(o.totalMinor) },
@@ -70,7 +72,7 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
         <p className="badges"><Badge tone={TONE[o.status]}>{words(o.status)}</Badge> <PaidBadge o={o} /></p>
         <p className="muted">{orderType(o.type)}{o.tableLabel && `, table ${o.tableLabel}`} · {nameOf(o.outletId)} · {dateTime(o.createdAt)}</p>
         {o.note && <Notice tone="info">{o.note}</Notice>}
-        <ul className="lines plain">{o.lines.map(l => <li key={l.itemId}><div><span>{l.qty} × {l.name}</span></div><strong>{money(l.unitPriceMinor * l.qty)}</strong></li>)}</ul>
+        <ul className="lines plain">{nest(o.lines).map(l => <li key={l.id}><div><span>{l.qty} × {l.name}</span><Sold line={l} /></div><strong>{money(l.totalMinor)}</strong></li>)}</ul>
         <dl className="totals">
           {o.discountMinor > 0 && <><dt>Subtotal</dt><dd>{money(o.subtotalMinor)}</dd><dt>Discount ({o.discountReason})</dt><dd>−{money(o.discountMinor)}</dd></>}
           <dt className="big">Total</dt><dd className="big">{money(o.totalMinor)}</dd>
@@ -192,7 +194,7 @@ function Receipt({ o, outlet }: { o: Order; outlet: string }) {
       <h1>{getSession()?.tenantName}</h1>
       <p>{outlet}<br />Order #{o.number} · {orderType(o.type)}{o.tableLabel && ` · Table ${o.tableLabel}`}<br />{dateTime(o.createdAt)}</p>
       <table><tbody>
-        {o.lines.map(l => <tr key={l.itemId}><td>{l.qty} × {l.name}</td><td>{money(l.unitPriceMinor * l.qty)}</td></tr>)}
+        {nest(o.lines).map(l => <tr key={l.id}><td>{l.qty} × {l.name}<Sold line={l} /></td><td>{money(l.totalMinor)}</td></tr>)}
         {o.discountMinor > 0 && <tr><td>Discount</td><td>−{money(o.discountMinor)}</td></tr>}
         <tr className="sum"><td>Total</td><td>{money(o.totalMinor)}</td></tr>
         {o.payments.filter(p => p.status === 'captured').map(p => <tr key={p.id}><td>{p.method === 'room' ? 'Signed to room' : `Paid, ${p.method}`}</td><td>{money(p.amountMinor)}</td></tr>)}

@@ -57,6 +57,7 @@ const Restaurants = () => (
 
     <Feature plan="On every plan, from Street" title="A cart needs a phone, not a computer" picture={<Screen name="cart-home" phone alt="A kottu cart's dashboard on a phone, with today's sales and the last seven days" />}>
       <p>Tap what was ordered, take the cash, and the change is worked out for you. At closing time, count the drawer and see at once whether anything is missing.</p>
+      <p>The till asks what you would ask: which size, how spicy, any extras. It adds the price, and the kitchen sees every choice.</p>
       <p>You see only what a cart needs: the till, orders, the kitchen, the cash drawer and your menu. Stock, suppliers and accounts appear when your plan includes them.</p>
     </Feature>
     <Feature plan="Stock and recipes from the Restaurant plan. Purchasing from Pro." flip title="Know what every plate costs" picture={<Screen name="stock" alt="Stock list for three outlets with quantities, values and low-stock marks" />}>
