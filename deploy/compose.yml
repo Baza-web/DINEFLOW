@@ -1,0 +1,62 @@
+# DINEFLOW on one server: database, API and web app. See docs/DEPLOYMENT.md.
+#   cp .env.example .env, fill it in, then: docker compose up -d --build
+# Beside other sites: point the server's own web server at WEB_PORT and API_PORT.
+# On an empty server: add `--profile https` and the certificates are taken care of.
+name: dineflow
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?}
+      DB_PASSWORD: ${DB_PASSWORD:?}
+    volumes:
+      - data:/var/lib/postgresql/data
+      - ./create-role.sh:/docker-entrypoint-initdb.d/create-role.sh:ro
+    healthcheck:
+      # Over the network, which only opens once the first set-up has finished.
+      test: pg_isready -h 127.0.0.1 -U dineflow -d dineflow
+      interval: 5s
+      retries: 20
+  api:
+    build: ..
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgresql://dineflow:${DB_PASSWORD}@db:5432/dineflow
+      JWT_SECRET: ${JWT_SECRET:?}
+      PLATFORM_ADMIN_EMAIL: ${PLATFORM_ADMIN_EMAIL:?}
+      PLATFORM_ADMIN_PASSWORD: ${PLATFORM_ADMIN_PASSWORD:?}
+      CORS_ORIGIN: https://${WEB_HOST:?}
+      # One web server stands in front, whichever of the two ways is used.
+      TRUSTED_PROXIES: "1"
+    ports: ["127.0.0.1:${API_PORT:-8080}:8080"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      retries: 12
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/web.Dockerfile
+      args:
+        VITE_API_URL: https://${API_HOST:?}
+        SITE_URL: https://${WEB_HOST}
+    restart: unless-stopped
+    environment:
+      API_ORIGIN: https://${API_HOST}
+    ports: ["127.0.0.1:${WEB_PORT:-8081}:80"]
+  https:
+    profiles: [https]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [api, web]
+    environment: { WEB_HOST: "${WEB_HOST}", API_HOST: "${API_HOST}" }
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./https.Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+volumes:
+  data:
+  certificates:

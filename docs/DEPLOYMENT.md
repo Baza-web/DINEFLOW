@@ -1,9 +1,24 @@
 # Deployment
 
-- Web app: `https://dineflow.baza-boutique.com` (Vercel, `apps/web`)
-- API: `https://erpdineflow.baza-boutique.com` (Render, Docker, `render.yaml`)
+- Web app: `https://dineflow.baza-boutique.com`
+- API: `https://erpdineflow.baza-boutique.com`
 
-Both need your own accounts. Nothing has been deployed from this repository yet.
+Two ways to host it: everything on one server of your own (next section), or the API on Render and the web app on Vercel (sections 1 and 2).
+
+## On one server
+Needs Docker with Compose, about 2 GB of memory, and DNS records of type A for both addresses that point to the server. The files are in `deploy/`.
+```
+cd deploy && cp .env.example .env     # then fill it in
+docker compose up -d --build --wait
+```
+- **Beside other sites**: the web app listens on `127.0.0.1:8081` and the API on `127.0.0.1:8080` (`WEB_PORT`, `API_PORT`). Point the server's own web server at them, one address each. With Caddy: `dineflow.example.com { reverse_proxy 127.0.0.1:8081 }` and the same for the API.
+- **On an empty server**: `docker compose --profile https up -d --build --wait` also serves both addresses on ports 80 and 443 and gets the certificates.
+- Exactly one web server must stand in front (`TRUSTED_PROXIES` is 1). With a CDN such as Cloudflare in front as well, set it to 2 in `compose.yml`.
+- **To show clients**: fill the new, empty database with the demo businesses. Choose your own password; anyone who has it can use the demo.
+  `docker compose exec -e DEMO_PASSWORD=... api node apps/api/src/demo.ts 35`
+  Do not take real orders on that database. To start clean, `docker compose down -v` deletes the database for good.
+- **New version**: `git pull`, take a backup, then the same `up` command.
+- **Backup**: `docker compose exec -T -e PGOPTIONS="-c app.tenant_id=platform" db pg_dump -U dineflow --enable-row-security --no-owner --no-privileges -Fc dineflow > dineflow.dump`, then check that it holds your businesses (see Backups below) and keep it on another machine.
 
 ## What it costs a month
 Compared on 2026-12-23 for one small API container, one small PostgreSQL database and the web app. Only Vercel's figure was read on its live page; check the others at sign-up.

@@ -15,7 +15,7 @@ One platform, tiered by plan, not by separate products:
 
 This is implemented as plan data (`apps/api/src/seed.ts`'s `DEFAULT_PLANS`), not separate code paths — see `docs/ARCHITECTURE.md` §19 and §26. The website's copy of the plans is `apps/web/src/site/plans.ts`; a test keeps the two equal.
 
-**Hosting (set 2026-12-23)**: Basith does not want DINEFLOW hosted anywhere yet. Build it to a ready-to-host level, keep having agents recheck it, and say plainly when it is 100% ready. Do not ask about hosting again before then. The checklist is "Ready to host" in `docs/DEV_REGISTER.md`.
+**Hosting (set 2026-12-24, replaces the earlier "do not host yet")**: Basith asked to put the latest version online at baza-boutique.com, with DNS at Hostinger, to show clients. That is a demonstration with fictional businesses; it does not mean the system is ready for real orders. The files are in `deploy/`, the steps in `docs/DEPLOYMENT.md`. Keep rechecking, and say plainly when it is 100% ready for real business.
 
 **Open question for Basith**: asked to "get the logic from gem SaaS" for this tiering — never clarified what that refers to (possibly "gym SaaS," unconfirmed). The tier structure built so far comes from this project's own SaaS-pricing research, not that reference. Ask again if it resurfaces.
 
