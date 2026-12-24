@@ -160,6 +160,11 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
     return F.checkAccess(pool, session.user, module, permission);
   }
 
+  async function signedIn(req: IncomingMessage) {
+    const user = (await authenticate(req))?.user;
+    return user?.tenantId ? { user, tenantId: user.tenantId, permissions: await F.permissionsForUser(pool, user) } : undefined;
+  }
+
   async function authorizePlatform(req: IncomingMessage, permission: string): Promise<F.PgUser | Denied> {
     const user = (await authenticate(req))?.user;
     if (!user || user.tenantId !== null) return { status: 401, error: 'unauthenticated' };
@@ -427,7 +432,7 @@ export function createApp(pool: pg.Pool, secret: string, opts: AppOptions = {}):
         return send(res, 200, rows.reverse().map(r => ({ id: Number(r.id), email: r.email, action: r.action, entity: r.entity, entityId: r.entity_id, at: r.at.getTime() })));
       }
 
-      const deps = { pool, authorize, authorizePlatform, send, readJson, str, tooMany: tooManyAttempts };
+      const deps = { pool, authorize, signedIn, authorizePlatform, send, readJson, str, tooMany: tooManyAttempts };
       if (await qrRoutes(deps, req, res, url)) return;
       if (await correctionRoutes(deps, req, res, url.pathname)) return;
       if (await menuRoutes(deps, req, res, url.pathname)) return;

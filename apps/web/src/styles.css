@@ -486,6 +486,26 @@ dialog.side > .dialog-body { height: 100%; }
 .qr-codes .row-buttons { margin-top: auto; }
 .qr { display: block; width: 100%; height: auto; }
 .qr-sheet { display: none; }
+.code-card { justify-items: center; text-align: center; }
+.code-card .qr { width: min(240px, 64vw); }
+.code-card input { text-align: center; font-size: 13px; }
+.scan-view { position: relative; overflow: hidden; aspect-ratio: 1; max-height: 46dvh; margin: 0 auto; border-radius: var(--radius-lg); background: #000; }
+.scan-view video { width: 100%; height: 100%; object-fit: cover; }
+.scan-view::after { content: ''; position: absolute; inset: 16%; border: 3px solid #fff; border-radius: var(--radius-lg); opacity: .85; pointer-events: none; }
+.scan-type { display: flex; align-items: flex-end; gap: 8px; }
+.scan-type .field { flex: 1; }
+.scan-button { justify-content: flex-start; flex: none; }
+.topbar-buttons { display: flex; }
+.other-device summary { cursor: pointer; padding-block: 8px; font-weight: 600; }
+.other-device .qr { width: 180px; margin: 8px auto; }
+.pickup { display: grid; justify-items: center; gap: 4px; text-align: center; }
+.pickup .qr { width: 176px; }
+.room-asks { display: grid; gap: 12px; margin-bottom: 18px; }
+.room-asks h2 { font-size: 18px; }
+.ask-other { display: flex; align-items: flex-end; gap: 8px; }
+.ask-other .field { flex: 1; }
+.asks { background: var(--surface); }
+.room.scanned { outline: 3px solid var(--accent); outline-offset: 2px; }
 
 @media (max-width: 1120px) {
   .split { grid-template-columns: minmax(0, 1fr) 280px; }
@@ -584,6 +604,10 @@ dialog.side > .dialog-body { height: 100%; }
   .qr-sheet article { padding: 6mm; border: 1px dashed #999; text-align: center; break-inside: avoid; }
   .qr-sheet .qr { width: 58mm; margin: 2mm auto; }
   .qr-sheet h2 { font-size: 24px; }
+  .qr-sheet .label { padding: 4mm; }
+  .qr-sheet .label .qr { width: 34mm; }
+  .qr-sheet .label h2 { font-size: 17px; }
+  .receipt .qr { width: 30mm; margin: 8px auto 0; }
   .receipt h1 { font-size: 17px; }
   .receipt p { margin: 8px 0; }
   .receipt td { padding: 3px 0; text-align: left; vertical-align: top; }

@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Plus, Printer, ReceiptText } from 'lucide-react';
+import { Plus, Printer, QrCode, ReceiptText } from 'lucide-react';
 import { api, can, getSession, hasModule, isCutOff, lostConnection, post, serverNow } from '../lib/api';
 import { ago, dateTime, minorPerUnit, money, moneyInput, orderType, parseMoney, timeOnly, words } from '../lib/format';
 import { go, goBackTo, onceKey, useLoad, useOnceKey, useOutlets } from '../lib/hooks';
@@ -10,6 +10,7 @@ import type { Order, OrderPayment, OrderStatus } from '../lib/types';
 import { PrintedTotals, Totals } from '../ui/bill';
 import { Sold } from '../ui/dish';
 import { GuestOrders } from '../ui/guests';
+import { CodeDialog, guestLink, Qr } from '../ui/qr';
 import { Badge, check, Dialog, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, Table, Tabs, toast, useAct } from '../ui/ui';
 import { DiscountDialog } from './Pos';
 
@@ -62,7 +63,7 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
   const { data: o, error, reload } = useLoad(() => api<Order>('GET', `/orders/${id}`), [id], 8000);
   const { nameOf } = useOutlets();
   const { busy, act } = useAct();
-  const [sub, setSub] = useState<'pay' | 'discount' | 'service' | 'cancel' | null>(null);
+  const [sub, setSub] = useState<'pay' | 'discount' | 'service' | 'cancel' | 'code' | null>(null);
   const [refunding, setRefunding] = useState<OrderPayment | null>(null);
   const refresh = async () => { await reload(); onChange(); };
   const move = (status: OrderStatus, done: string) => act(async () => { try { await post(`/orders/${id}/status`, { status }); } finally { await refresh(); } }, done);
@@ -99,6 +100,7 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
         {next && canMove && !(next[0] === 'completed' && o.paidMinor < o.totalMinor) && <button className={owed(o) > 0 ? 'ghost' : 'big'} disabled={busy} onClick={() => move(next[0] as OrderStatus, `Order #${o.number}: ${words(next[0]!).toLowerCase()}`)}>{next[1]}</button>}
         <div className="row-buttons">
           <button className="ghost" onClick={() => window.print()}><Printer aria-hidden /> Print</button>
+          {o.code && <button className="ghost" onClick={() => setSub('code')}><QrCode aria-hidden /> Code</button>}
           {isOpen(o) && can('pos.order.discount') && <button className="ghost" onClick={() => setSub('discount')}>{o.discountMinor ? 'Change discount' : 'Discount'}</button>}
           {isOpen(o) && o.serviceBp > 0 && can('pos.order.discount') && <button className="ghost" onClick={() => setSub('service')}>No service charge</button>}
           {isOpen(o) && canMove && (o.status === 'new' || can('pos.order.void')) && <button className="ghost bad" onClick={() => setSub('cancel')}>Cancel order</button>}
@@ -107,6 +109,7 @@ function OrderPanel({ id, onClose, onChange }: { id: string; onClose: () => void
       {sub === 'pay' && <PayDialog title={`Payment for order #${o.number}`} due={owed(o)} order={o} onClose={() => setSub(null)} onPaid={() => { setSub(null); void refresh(); }} />}
       {sub === 'discount' && <DiscountDialog subtotalMinor={o.subtotalMinor} onClose={() => setSub(null)} onApply={async d => { await post(`/orders/${id}/discount`, { amountMinor: d.minor, reason: d.reason }); await refresh(); toast('Discount applied'); }} />}
       {sub === 'service' && <FormDialog title={`Take the service charge off order #${o.number}?`} submit="Take it off" onClose={() => setSub(null)} onSubmit={async () => { await post(`/orders/${id}/service`); await refresh(); toast('Service charge taken off'); }}><p>{money(o.serviceMinor)} comes off this bill, with any tax on it. It cannot be put back on this order.</p></FormDialog>}
+      {sub === 'code' && o.code && <CodeDialog title={`Order #${o.number}`} link={guestLink(o.code)} onClose={() => setSub(null)}><p>The customer scans this to follow the order on their own phone and keep the receipt. Scan it yourself to find this order again.</p></CodeDialog>}
       {sub === 'cancel' && <CancelDialog o={o} onClose={() => setSub(null)} onDone={refresh} />}
       {refunding && <RefundDialog order={o} payment={refunding} onClose={() => setRefunding(null)} onDone={refresh} />}
       <Receipt o={o} outlet={nameOf(o.outletId)} />
@@ -231,5 +234,6 @@ export function Receipt({ o, outlet }: { o: Order; outlet: string }) {
       </tbody></table>
       {taxNumber && <p>Tax no. {taxNumber}</p>}
       <p>{o.status === 'cancelled' ? 'CANCELLED' : 'Thank you'}</p>
+      {o.code && o.status !== 'cancelled' && <><Qr text={guestLink(o.code)} label="" /><p>Scan to follow your order</p></>}
     </article>, document.body);
 }

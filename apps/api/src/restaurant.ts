@@ -16,6 +16,8 @@ export interface Deps {
   // Only `.id` is ever read off `user` by the business modules - the real identity/
   // permission resolution lives in foundation.ts (real Postgres) now, not in-memory.
   authorize: (req: IncomingMessage, module: string, permission: string) => Promise<{ user: PgUser; tenantId: string } | { status: number; error: string }>;
+  // Anyone signed in to a business, whatever their role.
+  signedIn: (req: IncomingMessage) => Promise<{ user: PgUser; tenantId: string; permissions: Set<string> } | undefined>;
   // Platform-admin auth, distinct from `authorize` - no tenant, just a platform permission.
   // Only franchise.ts uses this today (franchise-agreement creation, same precedent as
   // /platform/tenants in app.ts), but it is shared on Deps rather than threaded through a

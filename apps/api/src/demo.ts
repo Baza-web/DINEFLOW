@@ -323,6 +323,20 @@ for (const [b, o, name, table, dishes] of [[cart, cart.outlets[0]!, 'Kasun', nul
   const { totalMinor } = chargesOn(dishes.reduce((s, [dish, qty]) => s + qty * b.dishes.find(d => d[0] === dish)![2] * 100, 0), CHARGES.get(b) ?? NO_CHARGES);
   await b.own('POST', `/guest/${codes.find((c: { table: string | null }) => c.table === table).code}/orders`, { ...key(), items, totalMinor, guestName: name });
 }
+// A code in every hotel room: two guests have asked for something, and one has ordered to the room.
+{
+  const [rooms, grill] = hotel.outlets as [Outlet, Outlet];
+  const { codes } = await hotel.own('POST', `/qr/rooms/${rooms.id}`, { on: true, serviceOutletId: grill.id });
+  const inHouse = new Set((await hotel.own('GET', `/hotel/bookings?outletId=${rooms.id}&from=${today()}&to=${today()}`)).filter((b: { status: string }) => b.status === 'in_house').map((b: { roomId: string }) => b.roomId));
+  const [one, two, three] = codes.filter((c: { roomId: string }) => inHouse.has(c.roomId)) as { code: string }[];
+  if (one) await hotel.own('POST', `/guest/${one.code}/requests`, { ...key(), kind: 'towels' });
+  if (two) await hotel.own('POST', `/guest/${two.code}/requests`, { ...key(), kind: 'other', note: 'An extra pillow, please' });
+  if (three) {
+    const dishes: [string, number][] = [['Lamprais', 1], ['King Coconut', 2]];
+    const { totalMinor } = chargesOn(dishes.reduce((t, [dish, qty]) => t + qty * hotel.dishes.find(d => d[0] === dish)![2] * 100, 0), CHARGES.get(hotel)!);
+    await hotel.own('POST', `/guest/${three.code}/orders`, { ...key(), items: dishes.map(([dish, qty]) => ({ itemId: hotel.ids[hotel.dishes.findIndex(d => d[0] === dish)], qty })), totalMinor });
+  }
+}
 await urban.manager('POST', '/purchase-orders', { supplierId: urban.suppliers[2]!.id, outletId: urban.outlets[1]!.id, lines: [{ ingredientId: urban.stock['Fresh milk']!.id, qty: 20000, totalMinor: 920000 }] });
 
 const agreement = await admin('POST', '/franchise/agreements', { franchisorTenantId: urban.tenantId, franchiseeTenantId: partner.tenantId, royaltyModel: 'flat', flatRateBp: 600, minimumGuaranteedMinor: 2_500_000, startsOn: plus(-DAYS) });

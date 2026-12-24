@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { BedDouble, ChevronLeft, ChevronRight, Plus, Printer, Sparkles, Trash2 } from 'lucide-react';
+import { BedDouble, ChevronLeft, ChevronRight, Plus, Printer, QrCode, Sparkles, Trash2 } from 'lucide-react';
 import { api, can, getSession, hasModule, post } from '../lib/api';
 import { chargesOn, NO_CHARGES } from '../lib/charges';
 import { addDays, count, dateTime, day, errorText, money, moneyInput, parseMoney, parseWhole, percent, plural } from '../lib/format';
@@ -8,6 +8,8 @@ import { chooseOutlet, go, goBackTo, loadOutlets, useLoad, useOnceKey, useOutlet
 import type { Booking, FreeType, HotelSetup, Ingredient, Occupancy, Room, RoomType } from '../lib/types';
 import { DailySales } from '../ui/charts';
 import { GuestFields, guestBody, NEW_GUEST } from '../ui/guest';
+import { RoomAsks } from '../ui/guests';
+import { CodeDialog, guestLink, PrintSheet, Qr } from '../ui/qr';
 import { ChargesDialog, chargesText } from './Charges';
 import { Badge, check, Dialog, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Segmented, Stat, Table, Tabs, toast, UndoDialog, useAct } from '../ui/ui';
 
@@ -55,13 +57,14 @@ export function Rooms({ parts }: { parts: string[] }) {
       <Tabs base="rooms" current={tab} items={tabs} />
       {error && <Notice>{error}</Notice>}
       {!s.rooms.length && tab !== 'prices' ? <Empty icon={BedDouble} title="No room numbers yet" action={manage && <a className="button" href="#/rooms/prices">Add room numbers</a>}>Each room needs a number before it can be booked.</Empty> : <>
+        {(tab === 'today' || tab === 'cleaning') && <RoomAsks hotel={hotel} />}
         {tab === 'today' && <Today version={version} hotel={hotel} s={s} open={open} />}
         {tab === 'calendar' && <Calendar version={version} hotel={hotel} s={s} open={open} onBook={book ? setBooking : undefined} />}
-        {tab === 'cleaning' && <Cleaning s={s} onChange={refresh} />}
+        {tab === 'cleaning' && <Cleaning s={s} scanned={parts[1] === 'room' ? parts[2] : undefined} onChange={refresh} />}
         {tab === 'prices' && <Prices hotel={hotel} s={s} onChange={refresh} />}
         {tab === 'report' && <Report hotel={hotel} today={s.today} />}
       </>}
-      {view && parts[1] && <BookingPanel key={parts[1]} id={parts[1]} s={s} onClose={() => goBackTo(`rooms/${tab}`)} onChange={refresh} />}
+      {view && parts[1] && parts[1] !== 'room' && <BookingPanel key={parts[1]} id={parts[1]} s={s} onClose={() => goBackTo(`rooms/${tab}`)} onChange={refresh} />}
       {booking && <NewBooking hotel={hotel} s={s} start={booking} onClose={() => setBooking(null)} onDone={async b => { setBooking(null); await refresh(); open(b.id); }} />}
     </Page>
   );
@@ -143,17 +146,18 @@ function Calendar({ hotel, s, version, open, onBook }: { hotel: string; s: Hotel
 }
 
 // ---------- Housekeeping ----------
-function Cleaning({ s, onChange }: { s: HotelSetup; onChange: () => Promise<void> }) {
+function Cleaning({ s, scanned, onChange }: { s: HotelSetup; scanned?: string; onChange: () => Promise<void> }) {
   const { busy, act } = useAct();
   const may = can('hotel.housekeeping.update');
   const rank = (r: Room) => (r.housekeeping === 'clean' ? 2 : r.occupied ? 1 : 0);
-  const rooms = s.rooms.filter(r => r.inService).sort((a, b) => rank(a) - rank(b));
+  // The room whose code was just scanned comes first.
+  const rooms = s.rooms.filter(r => r.inService).sort((a, b) => Number(b.id === scanned) - Number(a.id === scanned) || rank(a) - rank(b));
   const dirty = rooms.filter(r => r.housekeeping === 'dirty').length;
   const set = (r: Room, status: 'clean' | 'dirty') => act(async () => { try { await post(`/hotel/rooms/${r.id}/housekeeping`, { status }); } finally { await onChange(); } }, `Room ${r.number} is ${status === 'clean' ? 'clean' : 'marked for cleaning'}`);
   return <>
     <p className="muted lead">{dirty ? `${plural(dirty, 'room')} to clean. Empty rooms come first, so the next guest can go in.` : 'Every room is clean.'}</p>
     <div className="rooms">{rooms.map(r => (
-      <article key={r.id} className={`room ${r.housekeeping}`}>
+      <article key={r.id} className={`room ${r.housekeeping}${r.id === scanned ? ' scanned' : ''}`} aria-current={r.id === scanned ? 'true' : undefined}>
         <header><h2>{r.number}</h2><Badge tone={r.housekeeping === 'clean' ? 'ok' : 'warn'}>{r.housekeeping === 'clean' ? 'Clean' : 'To clean'}</Badge></header>
         <p className="muted">{s.types.find(t => t.id === r.roomTypeId)?.name} · {r.occupied ? 'Guest staying' : 'Empty'}</p>
         {may && (r.housekeeping === 'dirty' ? <button disabled={busy} onClick={() => set(r, 'clean')}><Sparkles aria-hidden /> Mark clean</button> : <button className="ghost" disabled={busy} onClick={() => set(r, 'dirty')}>Needs cleaning</button>)}
@@ -164,13 +168,14 @@ function Cleaning({ s, onChange }: { s: HotelSetup; onChange: () => Promise<void
 
 // ---------- Rooms and prices ----------
 function Prices({ hotel, s, onChange }: { hotel: string; s: HotelSetup; onChange: () => Promise<void> }) {
-  const [doing, setDoing] = useState<{ what: 'type' | 'rooms' | 'rate' | 'charges'; type?: RoomType } | null>(null);
+  const [doing, setDoing] = useState<{ what: 'type' | 'rooms' | 'rate' | 'charges' | 'codes'; type?: RoomType } | null>(null);
   const { busy, act } = useAct();
   const outlet = useOutlets().outlets.find(o => o.id === hotel), added = outlet && chargesText(outlet.stayRates);
   const close = () => setDoing(null);
   return <>
     <div className="toolbar"><button className="ghost" onClick={() => setDoing({ what: 'type' })}><Plus aria-hidden /> Add a room type</button>
-      {outlet && can('org.outlet.update') && <button className="ghost" onClick={() => setDoing({ what: 'charges' })}>Service charge and tax</button>}</div>
+      {outlet && can('org.outlet.update') && <button className="ghost" onClick={() => setDoing({ what: 'charges' })}>Service charge and tax</button>}
+      {s.rooms.length > 0 && <button className="ghost" onClick={() => setDoing({ what: 'codes' })}><QrCode aria-hidden /> Codes in the rooms</button>}</div>
     <p className="muted">{!added ? 'No service charge or tax is added to these prices.' : outlet.stayRates.taxIncluded && !outlet.stayRates.serviceBp ? `Prices include ${added.replaceAll(' in the price', '')}.` : `Added to these prices: ${added}.`}</p>
     <div className="cards">{s.types.map(t => {
       const rooms = s.rooms.filter(r => r.roomTypeId === t.id);
@@ -188,9 +193,46 @@ function Prices({ hotel, s, onChange }: { hotel: string; s: HotelSetup; onChange
     })}</div>
     {doing?.what === 'type' && <TypeDialog outletId={hotel} type={doing.type} onClose={close} onDone={onChange} />}
     {doing?.what === 'charges' && outlet && <ChargesDialog rooms outlet={outlet} onClose={close} onDone={loadOutlets} />}
+    {doing?.what === 'codes' && <RoomCodes hotel={hotel} onClose={close} />}
     {doing?.what === 'rooms' && <RoomsDialog type={doing.type!} onClose={close} onDone={onChange} />}
     {doing?.what === 'rate' && <RateDialog type={doing.type!} today={s.today} onClose={close} onDone={onChange} />}
   </>;
+}
+
+interface RoomCode { id: string; code: string; roomId: string; room: string; type: string }
+function RoomCodes({ hotel, onClose }: { hotel: string; onClose: () => void }) {
+  const { outlets } = useOutlets();
+  const { data, error, reload } = useLoad(() => api<{ on: boolean; serviceOutletId: string | null; codes: RoomCode[] }>('GET', `/qr/rooms/${hotel}`), [hotel]);
+  const { busy, act } = useAct();
+  const [printing, setPrinting] = useState<RoomCode[] | null>(null);
+  const [renewing, setRenewing] = useState<RoomCode | null>(null);
+  const save = (to: { on: boolean; serviceOutletId: string | null }, done: string) => act(async () => { await post(`/qr/rooms/${hotel}`, to); await reload(); }, done);
+  return (
+    <Dialog side title="Codes in the rooms" onClose={onClose}>
+      <div className="form-body">
+        {!data ? <Loading error={error} retry={reload} /> : <>
+          <p>A code in each room lets the guest staying there ask for housekeeping and order to the room, from their own phone. Nothing is made until your staff accept it, and the code does nothing while the room is empty.</p>
+          <fieldset disabled={busy}>
+            <Segmented label="Codes in the rooms" value={data.on ? 'on' : 'off'} options={[['off', 'Off'], ['on', 'On']]} onChange={v => (v === 'on') !== data.on && void save({ on: v === 'on', serviceOutletId: data.serviceOutletId }, v === 'on' ? 'Room codes switched on' : 'Room codes switched off')} />
+            {data.on && <Field label="Food and drink come from" hint="Orders from rooms go to this outlet’s kitchen, at its prices, service charge and tax."><select value={data.serviceOutletId ?? ''} onChange={e => void save({ on: true, serviceOutletId: e.target.value || null }, 'Saved')}><option value="">Nowhere: requests only</option>{outlets.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}</select></Field>}
+          </fieldset>
+          {data.on && <ul className="pays">{data.codes.map(c => (
+            <li key={c.id}><div><span>Room {c.room}</span><small>{c.type}</small></div>
+              <a className="button ghost small" href={guestLink(c.code)} target="_blank" rel="noreferrer">Try it<span className="sr-only"> as a guest, room {c.room}</span></a>
+              <button className="ghost small" aria-label={`Print room ${c.room}`} onClick={() => setPrinting([c])}>Print</button>
+              <button className="ghost small" aria-label={`New code for room ${c.room}`} onClick={() => setRenewing(c)}>New code</button>
+            </li>))}</ul>}
+        </>}
+      </div>
+      {data?.on && data.codes.length > 0 && <footer><button className="big" onClick={() => setPrinting(data.codes)}><Printer aria-hidden /> Print all</button></footer>}
+      {renewing && <FormDialog danger title={`New code for room ${renewing.room}?`} submit="Make a new code" onClose={() => setRenewing(null)} onSubmit={async () => { await post(`/qr/codes/${renewing.id}/renew`); await reload(); toast('New code made. Print it and replace the old one.'); }}>
+        <p>Do this if someone is misusing a photo of it. The printed code stops working at once.</p>
+      </FormDialog>}
+      {printing && <PrintSheet onDone={() => setPrinting(null)}>{printing.map(c => (
+        <article key={c.id}><h1>{getSession()?.tenantName}</h1><Qr text={guestLink(c.code)} label="" /><h2>Room {c.room}</h2><p>{data?.serviceOutletId ? 'Scan to order to your room or ask housekeeping' : 'Scan to ask housekeeping'}</p></article>
+      ))}</PrintSheet>}
+    </Dialog>
+  );
 }
 
 function TypeDialog({ outletId, type, onClose, onDone }: { outletId: string; type?: RoomType; onClose: () => void; onDone: () => Promise<void> }) {
@@ -336,7 +378,7 @@ function NewBooking({ hotel, s, start, onClose, onDone }: { hotel: string; s: Ho
 }
 
 // ---------- One booking ----------
-type Sub = 'undo-check-in' | 'pay' | 'settle' | 'charge' | 'off' | 'back' | 'change' | 'early' | 'late' | 'cancel' | 'no-show' | null;
+type Sub = 'link' | 'undo-check-in' | 'pay' | 'settle' | 'charge' | 'off' | 'back' | 'change' | 'early' | 'late' | 'cancel' | 'no-show' | null;
 function BookingPanel({ id, s, onClose, onChange }: { id: string; s: HotelSetup; onClose: () => void; onChange: () => Promise<void> }) {
   const { data: b, error, reload } = useLoad(() => api<Booking>('GET', `/hotel/bookings/${id}`), [id], 15_000);
   const { busy, act } = useAct();
@@ -387,6 +429,7 @@ function BookingPanel({ id, s, onClose, onChange }: { id: string; s: HotelSetup;
           {inHouse && adjust && b.dueMinor > 0 && <button className="ghost" onClick={() => setSub('off')}>Take something off</button>}
           {adjust && b.refundableMinor > 0 && <button className="ghost" onClick={() => setSub('back')}>Pay back</button>}
           <button className="ghost" onClick={() => window.print()}><Printer aria-hidden /> Print bill</button>
+          {live && <button className="ghost" onClick={() => setSub('link')}><QrCode aria-hidden /> Guest’s link</button>}
           {inHouse && manage && !b.nights.some(n => n.charged) && !b.entries.some(e => !e.method && !e.undone && !e.undoes) && <button className="ghost bad" onClick={() => setSub('undo-check-in')}>Undo check-in</button>}
           {booked && manage && s.today >= b.arrival && <button className="ghost bad" onClick={() => setSub('no-show')}>Did not arrive</button>}
           {booked && manage && <button className="ghost bad" onClick={() => setSub('cancel')}>Cancel booking</button>}
@@ -407,6 +450,7 @@ function BookingPanel({ id, s, onClose, onChange }: { id: string; s: HotelSetup;
         <p>{b.guest.name} was due to leave on {day(b.departure)}. If they stayed longer, change the leaving date so the extra nights are charged.</p>
         <button type="button" className="ghost" onClick={() => setSub('change')}>No, they stayed longer</button>
       </FormDialog>}
+      {sub === 'link' && <CodeDialog title={`Booking #${b.number}`} link={guestLink(b.code)} onClose={close}><p>Send this to {b.guest.name}. It shows their booking and what is left to pay, and a code to show at reception: scan it to open this booking.</p></CodeDialog>}
       {(sub === 'cancel' || sub === 'no-show') && <CloseDialog b={b} kind={sub} onClose={close} onDone={refresh} />}
       <Bill b={b} hotel={nameOf(b.outletId)} taxNumber={outlets.find(o => o.id === b.outletId)?.taxNumber} />
     </Dialog>

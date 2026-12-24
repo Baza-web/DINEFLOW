@@ -11,7 +11,7 @@ export const USUAL_MINUTES = 120;
 
 const LOCAL_START = `(($1::date + $2::time) AT TIME ZONE (SELECT timezone FROM tenants WHERE id = $3))`;
 const SELECT = `
-  SELECT r.id, r.outlet_id AS "outletId", r.table_id AS "tableId", t.label AS "table", t.seats, r.party, r.status, r.note,
+  SELECT r.code, r.id, r.outlet_id AS "outletId", r.table_id AS "tableId", t.label AS "table", t.seats, r.party, r.status, r.note,
          json_build_object('id', g.id, 'name', g.name, 'phone', g.phone, 'email', g.email) AS guest,
          to_char(r.starts_at AT TIME ZONE z.timezone, 'YYYY-MM-DD') AS date, to_char(r.starts_at AT TIME ZONE z.timezone, 'HH24:MI') AS time,
          (extract(epoch FROM r.ends_at - r.starts_at) / 60)::int AS minutes,
@@ -20,11 +20,12 @@ const SELECT = `
   FROM reservations r JOIN dining_tables t ON t.id = r.table_id JOIN guests g ON g.id = r.guest_id JOIN tenants z ON z.id = r.tenant_id`;
 
 export interface Reservation {
-  id: string; outletId: string; tableId: string; table: string; seats: number; party: number; status: 'booked' | 'seated' | 'done' | 'cancelled' | 'no_show'; note: string | null;
+  code: string; id: string; outletId: string; tableId: string; table: string; seats: number; party: number; status: 'booked' | 'seated' | 'done' | 'cancelled' | 'no_show'; note: string | null;
   guest: { id: string; name: string; phone: string | null; email: string | null }; date: string; time: string; minutes: number;
   orders: { id: string; number: number; status: string; totalMinor: number }[];
 }
 const get = async (client: pg.PoolClient, id: string): Promise<Reservation> => (await client.query(`${SELECT} WHERE r.id = $1`, [id])).rows[0];
+export const getReservation = (db: Db, tenantId: string, id: string) => withTenant(db, tenantId, client => get(client, id));
 
 export async function outletsWithTables(db: Db, tenantId: string): Promise<string[]> {
   return withTenant(db, tenantId, async client => (await client.query('SELECT DISTINCT outlet_id FROM dining_tables WHERE active')).rows.map(r => r.outlet_id));

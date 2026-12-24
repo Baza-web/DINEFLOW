@@ -1,19 +1,42 @@
 import { useState } from 'react';
-import { Smartphone } from 'lucide-react';
-import { post } from '../lib/api';
+import { BellRing, Smartphone } from 'lucide-react';
+import { can, post } from '../lib/api';
 import { ago, money, plural } from '../lib/format';
-import { loadGuests, useGuests, type GuestOrder } from '../lib/guests';
+import { ASK_NAMES, loadAsks, loadGuests, useAsks, useGuests, type GuestOrder } from '../lib/guests';
 import { useNow, useOutlets } from '../lib/hooks';
 import type { Order } from '../lib/types';
 import { Asks } from './dish';
 import { Badge, Field, FormDialog, Notice, toast, useAct } from './ui';
 
-const from = (g: GuestOrder) => (g.tableLabel ? `Table ${g.tableLabel}` : `Counter: ${g.guestName}`);
+const from = (g: GuestOrder) => (g.tableLabel ? `Table ${g.tableLabel}` : g.room ? `${g.guestName}, to the room` : `Counter: ${g.guestName}`);
 
 // On every screen but Orders, which shows them in full.
 export function GuestNotice() {
   const n = useGuests().length;
   return <div role="status">{n > 0 && <a className="guest-notice" href="#/orders/open"><Smartphone aria-hidden /><span><strong>{plural(n, 'guest order')}</strong> waiting for you to accept</span><span className="go">Open</span></a>}</div>;
+}
+
+export function RoomNotice() {
+  const n = useAsks().length;
+  return <div role="status">{n > 0 && <a className="guest-notice" href="#/rooms/cleaning"><BellRing aria-hidden /><span><strong>{plural(n, 'request')}</strong> from guests in their rooms</span><span className="go">Open</span></a>}</div>;
+}
+
+export function RoomAsks({ hotel }: { hotel: string }) {
+  const asks = useAsks().filter(a => a.outletId === hotel);
+  const now = useNow(30_000);
+  const { busy, act } = useAct();
+  const may = can('hotel.housekeeping.update') || can('hotel.booking.manage');
+  if (!asks.length) return null;
+  return (
+    <section className="group" aria-label="What guests are asking for">
+      <h2>Guests are asking</h2>
+      <ul className="pays box asks">{asks.map(a => (
+        <li key={a.id}>
+          <div><span>Room {a.room}: {a.kind === 'other' ? a.note : ASK_NAMES[a.kind]}</span><small>{a.guestName}, {ago(a.createdAt, now)}{a.kind !== 'other' && a.note ? `. “${a.note}”` : ''}</small></div>
+          {may && <button className="small" disabled={busy} onClick={() => act(async () => { try { await post(`/qr/requests/${a.id}/done`); } finally { await loadAsks(true).catch(() => { /* the next poll does it */ }); } }, `Room ${a.room}: done`)}>Done</button>}
+        </li>))}</ul>
+    </section>
+  );
 }
 
 export function GuestOrders({ onAccepted }: { onAccepted: () => Promise<void> }) {

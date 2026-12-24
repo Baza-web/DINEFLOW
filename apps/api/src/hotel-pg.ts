@@ -20,7 +20,7 @@ export type Method = 'cash' | 'card' | 'bank';
 const HELD_IN: Record<Method, string> = { cash: '1000', card: '1010', bank: '1020' };
 
 export interface Booking {
-  id: string; number: number; outletId: string; roomId: string; roomNumber: string; roomTypeId: string; roomTypeName: string;
+  code: string; id: string; number: number; outletId: string; roomId: string; roomNumber: string; roomTypeId: string; roomTypeName: string;
   guest: { id: string; name: string; phone: string | null; email: string | null };
   guestsCount: number; arrival: string; departure: string; status: 'booked' | 'in_house' | 'checked_out' | 'cancelled' | 'no_show';
   source: string; note: string | null; closedReason: string | null; createdAt: number;
@@ -69,7 +69,7 @@ async function viewsOf(client: pg.PoolClient, rows: any[]): Promise<Booking[]> {
     const stay = { totalMinor: onStay.reduce((s, e) => s + Number(e.amount_minor), toComeMinor), ...parts.reduce(plusPart, NONE) };
     const paidMinor = -bill.reduce((s, e) => (e.kind === 'payment' || e.kind === 'refund' ? s + e.amountMinor : s), 0);
     return {
-      id: r.id, number: Number(r.number), outletId: r.outlet_id, roomId: r.room_id, roomNumber: r.room_number, roomTypeId: r.room_type_id, roomTypeName: r.room_type_name,
+      code: r.code, id: r.id, number: Number(r.number), outletId: r.outlet_id, roomId: r.room_id, roomNumber: r.room_number, roomTypeId: r.room_type_id, roomTypeName: r.room_type_name,
       guest: { id: r.guest_id, name: r.guest_name, phone: r.guest_phone, email: r.guest_email },
       guestsCount: r.guests_count, arrival: r.arrival, departure: r.departure, status: r.status, source: r.source, note: r.note,
       closedReason: r.closed_reason, createdAt: r.created_at.getTime(), stayRates, nights: own, stay, entries: bill,

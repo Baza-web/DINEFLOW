@@ -1,29 +1,15 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
+import { useState, type ReactNode } from 'react';
 import { Printer, QrCode as QrIcon, RefreshCw } from 'lucide-react';
-import qrcode from 'qrcode-generator';
 import { api, can, getSession, post } from '../lib/api';
 import { loadOutlets, useLoad, useOutlets } from '../lib/hooks';
 import type { Outlet } from '../lib/types';
+import { guestLink, PrintSheet, Qr } from '../ui/qr';
 import { Empty, Field, FormDialog, Loading, Page, Segmented, toast, useAct } from '../ui/ui';
 
 type Mode = Outlet['qrMode'];
 interface Code { id: string; code: string; tableId: string | null; table: string | null; area: string | null }
-const linkOf = (c: Code) => `${location.origin}/order.html#${c.code}`;
+const linkOf = (c: Code) => guestLink(c.code);
 const nameOfCode = (c: Code) => (c.table ? `Table ${c.table}` : 'Counter');
-
-function Qr({ text, label }: { text: string; label: string }) {
-  const { n, path } = useMemo(() => {
-    const q = qrcode(0, 'M');
-    q.addData(text);
-    q.make();
-    const size = q.getModuleCount();
-    let d = '';
-    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (q.isDark(y, x)) d += `M${x + 4} ${y + 4}h1v1h-1z`;
-    return { n: size + 8, path: d };
-  }, [text]);
-  return <svg className="qr" viewBox={`0 0 ${n} ${n}`} role="img" aria-label={label} shapeRendering="crispEdges"><path fill="#fff" d={`M0 0h${n}v${n}H0z`} /><path fill="#000" d={path} /></svg>;
-}
 
 export function QrCodes({ tabs }: { tabs: ReactNode }) {
   const { outlets, outletId } = useOutlets();
@@ -34,13 +20,6 @@ export function QrCodes({ tabs }: { tabs: ReactNode }) {
   const [renewing, setRenewing] = useState<Code | null>(null);
   const { busy, act } = useAct();
   const edit = can('menu.item.update');
-  useEffect(() => {
-    if (!printing) return;
-    const off = () => setPrinting(null);
-    window.addEventListener('afterprint', off, { once: true });
-    window.print();
-    return () => window.removeEventListener('afterprint', off);
-  }, [printing]);
   const setMode = (mode: Mode) => act(async () => {
     await post(`/qr/outlets/${outlet}`, { mode });
     await Promise.all([reload(), loadOutlets()]);
@@ -79,9 +58,9 @@ export function QrCodes({ tabs }: { tabs: ReactNode }) {
       {renewing && <FormDialog danger title={`New code for ${nameOfCode(renewing)}?`} submit="Make a new code" onClose={() => setRenewing(null)} onSubmit={async () => { await post(`/qr/codes/${renewing.id}/renew`); await reload(); toast('New code made. Print it and replace the old one.'); }}>
         <p>Do this if someone is misusing a photo of it. The printed code stops working at once.</p>
       </FormDialog>}
-      {printing && createPortal(<div className="qr-sheet">{printing.map(c => (
+      {printing && <PrintSheet onDone={() => setPrinting(null)}>{printing.map(c => (
         <article key={c.id}><h1>{getSession()?.tenantName}</h1><Qr text={linkOf(c)} label="" /><h2>{nameOfCode(c)}</h2><p>{data?.mode === 'order' ? 'Scan to see the menu and order' : 'Scan to see the menu'}</p></article>
-      ))}</div>, document.body)}
+      ))}</PrintSheet>}
     </Page>
   );
 }

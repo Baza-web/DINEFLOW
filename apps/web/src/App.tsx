@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Armchair, Banknote, BedDouble, BookOpen, Building2, ChefHat, CircleUserRound, Handshake, History, Landmark, LayoutDashboard, Menu as MenuIcon, Package, Plus, ReceiptText, Truck, Users, type LucideIcon } from 'lucide-react';
+import { Armchair, Banknote, BedDouble, BookOpen, Building2, ChefHat, CircleUserRound, Handshake, History, Landmark, LayoutDashboard, Menu as MenuIcon, Package, Plus, ReceiptText, ScanLine, Truck, Users, type LucideIcon } from 'lucide-react';
 import { can, getSession, hasModule, post, renewSession, setSession, useSession, type Session } from './lib/api';
 import { chooseOutlet, loadOutlets, useOutlets, useRoute } from './lib/hooks';
 import { errorText, plural, words } from './lib/format';
 import { useSales } from './lib/offline';
 import { useGuestPolling } from './lib/guests';
-import { GuestNotice } from './ui/guests';
+import { GuestNotice, RoomNotice } from './ui/guests';
+import { Qr } from './ui/qr';
 import { ConnectionNotice, useSender } from './ui/unsent';
 import { check, Dialog, Field, FormDialog, Guard, Loading, Notice, Page, Toasts, toast } from './ui/ui';
 import { Activity, Franchise, Organisation } from './screens/Business';
@@ -21,6 +22,7 @@ import { Platform } from './screens/Platform';
 import { Pos } from './screens/Pos';
 import { Purchasing } from './screens/Purchasing';
 import { Rooms } from './screens/Rooms';
+import { Scanner, useHandScanner, useScan } from './screens/Scan';
 import { Tables } from './screens/Tables';
 import { Team } from './screens/Team';
 
@@ -66,7 +68,9 @@ function Workspace({ session }: { session: Session }) {
   useGuestPolling();
   const [ready, setReady] = useState(false);
   const [problem, setProblem] = useState('');
-  const [sheet, setSheet] = useState<'more' | 'account' | null>(null);
+  const [sheet, setSheet] = useState<'more' | 'account' | 'scan' | null>(null);
+  const scan = useScan();
+  useHandScanner(text => void scan.open(text).then(said => { if (said) toast(said, true); }, e => toast(errorText(e), true)));
   const load = () => { setProblem(''); loadOutlets().then(() => setReady(true), e => setProblem(errorText(e))); };
   useEffect(load, []);
 
@@ -97,17 +101,19 @@ function Workspace({ session }: { session: Session }) {
       <aside className="sidebar">
         <Wordmark />
         {outlets.length > 1 && <OutletPicker />}
+        <button className="ghost scan-button" onClick={() => setSheet('scan')}><ScanLine aria-hidden /> Scan a code</button>
         <nav aria-label="Main">{groups}</nav>
         {account}
       </aside>
       <header className="topbar">
         <Wordmark />
         {outlets.length > 1 && <OutletPicker />}
-        <button className="icon" aria-label="Account" onClick={() => setSheet('account')}><CircleUserRound aria-hidden /></button>
+        <span className="topbar-buttons"><button className="icon" aria-label="Scan a code" onClick={() => setSheet('scan')}><ScanLine aria-hidden /></button><button className="icon" aria-label="Account" onClick={() => setSheet('account')}><CircleUserRound aria-hidden /></button></span>
       </header>
       <main ref={main} tabIndex={-1}>
         {ready && <ConnectionNotice />}
         {ready && !(screen?.id === 'orders' && parts[1] !== 'all') && <GuestNotice />}
+        {ready && screen?.id !== 'rooms' && <RoomNotice />}
         {problem ? <Notice>{problem} <button className="link" onClick={load}>Try again</button></Notice>
           : !ready ? <Loading retry={load} />
             : screen ? <Guard key={screen.id}>{screen.show(parts.slice(1))}</Guard>
@@ -120,6 +126,8 @@ function Workspace({ session }: { session: Session }) {
       </nav>
       {sheet === 'more' && <Dialog title="All screens" onClose={() => setSheet(null)}><nav className="form-body all-screens" aria-label="All screens" onClick={e => { if ((e.target as HTMLElement).closest('a')) setSheet(null); }}>{groups}</nav></Dialog>}
       {sheet === 'account' && <Account session={session} onClose={() => setSheet(null)} />}
+      {sheet === 'scan' && <Scanner open={scan.open} onClose={() => setSheet(null)} />}
+      {scan.ask}
     </div>
   );
 }
@@ -147,6 +155,7 @@ function Account({ session, onClose }: { session: Session; onClose: () => void }
     <Dialog title="Your account" onClose={onClose}>
       <div className="form-body">
         <dl className="totals"><dt>Signed in as</dt><dd>{session.email}</dd>{session.tenantName && <><dt>Restaurant group</dt><dd>{session.tenantName}</dd></>}{session.plan && <><dt>Plan</dt><dd>{words(session.plan)}</dd></>}</dl>
+        {session.tenantId && <details className="other-device"><summary>Open on another phone or tablet</summary><Qr text={`${location.origin}/`} label="The address of this app" /><p className="muted">Scan this with the other device’s camera, then sign in there with your own email and password.</p></details>}
         {unsent > 0 && <Notice tone="info">{plural(unsent, 'order')} on this device not sent yet. If you sign out, they are sent when someone from {session.tenantName} who can take orders and payments next signs in here.</Notice>}
       </div>
       <footer><button className="ghost" onClick={() => setChanging(true)}>Change password</button><button onClick={() => setSession(null)}>Sign out</button></footer>

@@ -9,7 +9,7 @@ export interface OrderLine { id: string; itemId: string; name: string; unitPrice
 export interface OrderPayment { id: string; method: string; amountMinor: number; refundedMinor: number; status: 'pending' | 'captured' | 'voided'; createdAt: number }
 export type OrderStatus = 'new' | 'preparing' | 'ready' | 'completed' | 'cancelled';
 export interface Order {
-  id: string; number: number; outletId: string; type: string; status: OrderStatus; tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null; guestName: string | null;
+  code?: string; id: string; number: number; outletId: string; type: string; status: OrderStatus; tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null; guestName: string | null;
   lines: OrderLine[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; cancelReason?: string | null; totalMinor: number;
   serviceBp: number; serviceMinor: number; taxes: Charges['taxes']; taxIncluded: boolean;
   history: { status: string; by: string; at: number }[]; payments: OrderPayment[]; paidMinor: number; pendingMinor: number;
@@ -85,7 +85,7 @@ export interface Room { id: string; outletId: string; roomTypeId: string; number
 export interface HotelSetup { today: string; types: RoomType[]; rooms: Room[] }
 export interface Guest { id?: string; name: string; phone?: string | null; email?: string | null }
 export interface Booking {
-  id: string; number: number; outletId: string; roomId: string; roomNumber: string; roomTypeId: string; roomTypeName: string; guest: Guest & { id: string }; guestsCount: number;
+  code: string; id: string; number: number; outletId: string; roomId: string; roomNumber: string; roomTypeId: string; roomTypeName: string; guest: Guest & { id: string }; guestsCount: number;
   arrival: string; departure: string; status: 'booked' | 'in_house' | 'checked_out' | 'cancelled' | 'no_show'; source: string; note: string | null; closedReason: string | null;
   stayRates: Rates; stay: { totalMinor: number; serviceMinor: number; taxes: Charges['taxes'] };
   nights: { night: string; rateMinor: number; totalMinor: number; charged: boolean }[];
@@ -98,7 +98,7 @@ export interface Occupancy { rooms: number; daily: { date: string; sold: number;
 // ---------- Tables ----------
 export interface DiningTable { id: string; label: string; area: string; seats: number; active: boolean; seatedId: string | null; openOrders: number }
 export interface Reservation {
-  id: string; outletId: string; tableId: string; table: string; seats: number; party: number; status: 'booked' | 'seated' | 'done' | 'cancelled' | 'no_show'; note: string | null;
+  code: string; id: string; outletId: string; tableId: string; table: string; seats: number; party: number; status: 'booked' | 'seated' | 'done' | 'cancelled' | 'no_show'; note: string | null;
   guest: Guest & { id: string }; date: string; time: string; minutes: number; orders: { id: string; number: number; status: string; totalMinor: number }[];
 }
 

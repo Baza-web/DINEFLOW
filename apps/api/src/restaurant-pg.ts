@@ -13,7 +13,7 @@ export interface MenuItemRow { id: string; tenantId: string; name: string; categ
 // A combo is one line with its price, then a line for each part with only what that part adds.
 export interface OrderLineRow { id: string; itemId: string; name: string; unitPriceMinor: number; qty: number; station: string; choices: Omit<TakenChoice, 'uses'>[]; note: string | null; partOf: string | null; comboName?: string }
 export interface OrderRow {
-  id: string; tenantId: string; number: number; outletId: string; type: string; idempotencyKey: string;
+  code: string; id: string; tenantId: string; number: number; outletId: string; type: string; idempotencyKey: string;
   tableLabel: string | null; note: string | null; createdAt: number; tillRef: string | null; guestName: string | null;
   lines: OrderLineRow[]; subtotalMinor: number; discountMinor: number; discountReason: string | null; cancelReason: string | null; totalMinor: number;
   // netMinor is the sale without tax and service charge. The two `taken` are what is in paidMinor.
@@ -119,7 +119,7 @@ async function viewsOf(client: pg.PoolClient, orders: any[]): Promise<OrderRow[]
     }));
     const total = (status: string) => own.reduce((s, p) => (p.status === status ? s + p.amountMinor - p.refundedMinor : s), 0);
     return {
-      id: o.id, tenantId: o.tenant_id, number: Number(o.number), outletId: o.outlet_id, type: o.type, idempotencyKey: o.idempotency_key,
+      code: o.code, id: o.id, tenantId: o.tenant_id, number: Number(o.number), outletId: o.outlet_id, type: o.type, idempotencyKey: o.idempotency_key,
       tableLabel: o.table_label, note: o.note, createdAt: ms(o.created_at), tillRef: o.till_ref, guestName: o.guest_name,
       subtotalMinor: Number(o.subtotal_minor), discountMinor: Number(o.discount_minor), discountReason: o.discount_reason, cancelReason: o.cancel_reason, totalMinor: Number(o.total_minor),
       serviceBp: o.service_bp, serviceMinor: Number(o.service_minor), taxes: o.taxes, taxMinor: Number(o.tax_minor), taxIncluded: o.tax_included, netMinor: Number(o.net_minor),

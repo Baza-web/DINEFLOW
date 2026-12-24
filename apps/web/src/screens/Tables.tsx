@@ -2,9 +2,10 @@ import { useEffect, useState } from 'react';
 import { Armchair, ChevronLeft, ChevronRight, Plus } from 'lucide-react';
 import { api, can, post } from '../lib/api';
 import { addDays, day, minuteOfDay, money, parseWhole, plural, today, words } from '../lib/format';
-import { chooseOutlet, go, goBackTo, useLoad, useNow, useOnceKey, useOutlets } from '../lib/hooks';
+import { chooseOutlet, go, goBackTo, useLoad, useNow, useOnceKey, useOutlets, useRoute } from '../lib/hooks';
 import type { DiningTable, Reservation } from '../lib/types';
 import { GuestFields, guestBody, NEW_GUEST } from '../ui/guest';
+import { CodeDialog, guestLink } from '../ui/qr';
 import { Badge, check, Dialog, Empty, Field, FormDialog, Loading, Notice, Page, Table, Tabs, toast, useAct } from '../ui/ui';
 import { useStartOrder } from './Pos';
 
@@ -34,14 +35,18 @@ export function Tables({ parts }: { parts: string[] }) {
   useNow(60_000); // notices midnight
   const now = today();
   const [date, setDate] = useState('');
-  const shown = tab === 'bookings' ? date || now : now;
+  // A scanned reservation says which day it is on.
+  const wanted = useRoute().query.get('day') ?? '';
+  const shown = tab === 'bookings' ? wanted || date || now : now;
+  const asked = `${outlet}|${shown}`;
+  const [got, setGot] = useState('');
   const { data: tables, error, reload } = useLoad(() => (outlet ? api<DiningTable[]>('GET', `/dining/tables?outletId=${outlet}`) : Promise.resolve([])), [outlet], 15_000);
-  const list = useLoad(() => (outlet ? api<Reservation[]>('GET', `/dining/reservations?outletId=${outlet}&date=${shown}`) : Promise.resolve([])), [outlet, shown], 15_000);
+  const list = useLoad(async () => { const r = outlet ? await api<Reservation[]>('GET', `/dining/reservations?outletId=${outlet}&date=${shown}`) : []; setGot(asked); return r; }, [outlet, shown], 15_000);
   const [booking, setBooking] = useState<Start | null>(null);
   const [editing, setEditing] = useState<DiningTable | 'new' | null>(null);
 
   // Moved to another day, or an old link: nothing to show, and it must not open by itself later.
-  const lost = !!parts[1] && !!list.data && !list.data.some(r => r.id === parts[1]);
+  const lost = !!parts[1] && got === asked && !!list.data && !list.data.some(r => r.id === parts[1]);
   useEffect(() => { if (lost) goBackTo(`tables/${tab}`); }, [lost]);
 
   if (!outlet) return <Page title="Which outlet?" sub="Tables belong to one outlet."><div className="tiles">{outlets.map(o => <button key={o.id} className="tile" onClick={() => chooseOutlet(o.id)}><span>{o.name}</span></button>)}</div></Page>;
@@ -56,9 +61,9 @@ export function Tables({ parts }: { parts: string[] }) {
       {!tables || !list.data ? <Loading error={error ?? list.error} retry={refresh} />
         : tables.length === 0 ? <Empty icon={Armchair} title="No tables yet" action={setUp && tab !== 'setup' ? <button onClick={() => setEditing('new')}><Plus aria-hidden /> Add a table</button> : undefined}>{setUp ? 'Add each table with its name and how many it seats. Reservations then pick the best fit.' : 'Ask a manager to add them.'}</Empty>
           : tab === 'floor' ? <Floor tables={active} list={list.data} outlet={outlet} open={open} onBook={manage ? id => setBooking({ tableId: id, date: now }) : undefined} onChange={refresh} />
-            : tab === 'bookings' ? <Day date={shown} setDate={setDate} list={list.data} open={open} />
+            : tab === 'bookings' ? <Day date={shown} setDate={d => { setDate(d); if (wanted) goBackTo('tables/bookings'); }} list={list.data} open={open} />
               : <Table caption="Tables" rows={tables} rowKey={t => t.id} onOpen={setEditing} cols={[{ head: 'Table', cell: t => t.label }, { head: 'Area', cell: t => t.area }, { head: 'Seats', num: true, cell: t => t.seats }, { head: 'In use', cell: t => (t.active ? <Badge tone="ok">Yes</Badge> : <Badge>Put away</Badge>) }]} />}
-      {picked && <ReservationPanel key={picked.id} r={picked} tables={active} onClose={() => goBackTo(`tables/${tab}`)} onChange={refresh} />}
+      {picked && got === asked && <ReservationPanel key={picked.id} r={picked} tables={active} onClose={() => { if (wanted) setDate(wanted); goBackTo(`tables/${tab}`); }} onChange={refresh} />}
       {booking && <NewReservation outlet={outlet} tables={active} start={booking} onClose={() => setBooking(null)} onDone={refresh} />}
       {editing && <EditTable outlet={outlet} t={editing === 'new' ? undefined : editing} areas={[...new Set((tables ?? []).map(t => t.area))]} onClose={() => setEditing(null)} onDone={refresh} />}
     </Page>
@@ -163,7 +168,7 @@ function ReservationPanel({ r, tables, onClose, onChange }: { r: Reservation; ta
   const { start, ask } = useStartOrder();
   const at = tables.find(t => t.id === r.tableId);
   const blocked = r.status !== 'booked' || !at ? '' : at.seatedId ? 'Another party is still at this table.' : at.openOrders ? 'Walk-in guests are still at this table. Finish their order first, or choose another table.' : '';
-  const [sub, setSub] = useState<'change' | 'cancel' | 'no-show' | null>(null);
+  const [sub, setSub] = useState<'change' | 'cancel' | 'no-show' | 'link' | null>(null);
   const manage = can('dining.reservation.manage');
   const step = (what: string, done: string) => act(async () => { try { await post(`/dining/reservations/${r.id}/${what}`); } finally { await onChange(); } }, done);
   const live = r.status === 'booked' || r.status === 'seated';
@@ -180,6 +185,7 @@ function ReservationPanel({ r, tables, onClose, onChange }: { r: Reservation; ta
         {r.status === 'booked' && manage && r.date === today() && <button className="big" disabled={busy || !!blocked} onClick={() => step('seat', `${r.guest.name} is at table ${r.table}`)}>Seat now</button>}
         {r.status === 'seated' && mayOrder() && <button className="big" onClick={() => start(forParty(r))}>Take order</button>}
         <div className="row-buttons">
+          {r.status === 'booked' && <button className="ghost" onClick={() => setSub('link')}>Guest’s link</button>}
           {r.status === 'seated' && manage && <button className="ghost" disabled={busy} onClick={() => step('finish', `Table ${r.table} is free`)}>They have left</button>}
           {live && manage && <button className="ghost" onClick={() => setSub('change')}>Change</button>}
           {r.status === 'booked' && manage && r.date <= today() && <button className="ghost bad" onClick={() => setSub('no-show')}>Did not come</button>}
@@ -187,6 +193,7 @@ function ReservationPanel({ r, tables, onClose, onChange }: { r: Reservation; ta
         </div>
       </footer>
       {ask}
+      {sub === 'link' && <CodeDialog title={`Table for ${r.guest.name}`} link={guestLink(r.code)} onClose={() => setSub(null)}><p>Send this to {r.guest.name}. It shows the day and time, and a code to show on arrival: scan it to open this reservation.</p></CodeDialog>}
       {sub === 'change' && <ChangeReservation r={r} tables={tables} onClose={() => setSub(null)} onDone={onChange} />}
       {(sub === 'cancel' || sub === 'no-show') && <FormDialog danger title={sub === 'cancel' ? 'Cancel this reservation?' : 'Did they not come?'} submit={sub === 'cancel' ? 'Cancel reservation' : 'Mark as not come'} dismiss="Keep it" onClose={() => setSub(null)} onSubmit={async () => { await post(`/dining/reservations/${r.id}/${sub}`); await onChange(); toast(`Table ${r.table} is free again`); }}>
         <p>Table {r.table} becomes free at {r.time}. This cannot be undone.</p>

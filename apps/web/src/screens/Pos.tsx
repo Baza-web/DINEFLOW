@@ -139,7 +139,7 @@ export function Pos() {
   if (onSale.length === 0) return <Page title="New order"><Empty icon={UtensilsCrossed} title="Nothing on sale" action={can('menu.item.create') && <a className="button" href="#/menu">Go to the menu</a>}>Add menu items, or put existing ones back on sale.</Empty></Page>;
 
   return (
-    <Page title="New order" sub={seated && <>For {seated.name}, table {seated.table}. <button className="link" onClick={() => setDraft({ seated: null })}>Not for them</button></>}>
+    <Page title="New order" sub={seated && <>For {seated.name}, table {seated.table}. <button className="link" onClick={() => setDraft({ seated: null })}>Not for them</button></> || (type === 'dine_in' && table.trim() && !lines.length ? `For table ${table.trim()}` : undefined)}>
       <div className="pos">
         <div>
           {placed && <div className="placed" role="status">

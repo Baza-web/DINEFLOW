@@ -1,10 +1,11 @@
-import { useState } from 'react';
-import { ArrowRightLeft, ClipboardList, History, PackageOpen, PackagePlus, Plus, Trash } from 'lucide-react';
+import { Fragment, useState } from 'react';
+import { ArrowRightLeft, ClipboardList, History, PackageOpen, PackagePlus, Plus, Printer, Trash } from 'lucide-react';
 import { api, can, hasModule, post } from '../lib/api';
 import { count, dateTime, money, parseMoney, parseWhole, percent, plural, words } from '../lib/format';
-import { useLoad, useOnceKey, useOutlets, useRoute } from '../lib/hooks';
+import { goBackTo, useLoad, useOnceKey, useOutlets, useRoute } from '../lib/hooks';
 import type { FoodCost, Ingredient, Movement, Stock } from '../lib/types';
-import { Badge, check, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Stat, Table, Tabs, toast, UndoDialog } from '../ui/ui';
+import { PrintSheet, Qr, staffLink } from '../ui/qr';
+import { Badge, check, Dialog, Empty, Field, FormDialog, Loading, Notice, Page, SearchBox, Stat, Table, Tabs, toast, UndoDialog } from '../ui/ui';
 
 type Kind = 'receive' | 'waste' | 'count' | 'transfer';
 const UNITS: [string, string][] = [['g', 'grams'], ['ml', 'millilitres'], ['each', 'pieces']];
@@ -18,7 +19,7 @@ export function Inventory({ parts }: { parts: string[] }) {
   return (
     <Page title="Inventory" actions={tab === 'ingredients' && can('inv.ingredient.create') && <button onClick={() => setAdding(true)}><Plus aria-hidden /> Add ingredient</button>}>
       <Tabs base="inventory" current={tab} items={tabs} />
-      {tab === 'stock' && <StockTab />}
+      {tab === 'stock' && <StockTab scanned={parts[1]} />}
       {tab === 'ingredients' && <Ingredients key={version} onAdd={() => setAdding(true)} />}
       {tab === 'movements' && <Movements />}
       {tab === 'food-cost' && <FoodCostTab />}
@@ -27,12 +28,12 @@ export function Inventory({ parts }: { parts: string[] }) {
   );
 }
 
-function StockTab() {
+function StockTab({ scanned }: { scanned?: string }) {
   const { query } = useRoute();
   const { outletId, outlets, nameOf } = useOutlets();
   const [search, setSearch] = useState('');
   const [lowOnly, setLowOnly] = useState(query.has('low'));
-  const [doing, setDoing] = useState<{ kind: Kind; row?: Stock } | null>(null);
+  const [doing, setDoing] = useState<{ kind: Kind; row?: Stock; ingredientId?: string } | null>(null);
   const { data, error, reload } = useLoad(async () => {
     const [stock, ingredients] = await Promise.all([api<Stock[]>('GET', '/stock'), api<Ingredient[]>('GET', '/ingredients')]);
     return { stock, ingredients };
@@ -41,6 +42,7 @@ function StockTab() {
   const here = data.stock.filter(s => !outletId || s.outletId === outletId);
   const rows = here.filter(s => (!lowOnly || s.low) && s.name.toLowerCase().includes(search.trim().toLowerCase()))
     .sort((a, b) => Number(b.negative) - Number(a.negative) || Number(b.low) - Number(a.low));
+  const item = scanned ? data.ingredients.find(i => i.id === scanned) : undefined;
   const actions: [Kind, string, typeof Plus, string][] = [['receive', 'Receive', PackagePlus, 'inv.stock.receive'], ['count', 'Count', ClipboardList, 'inv.stock.count'], ['waste', 'Waste', Trash, 'inv.stock.adjust'], ...(outlets.length > 1 ? [['transfer', 'Transfer', ArrowRightLeft, 'inv.stock.transfer'] as [Kind, string, typeof Plus, string]] : [])];
   return (
     <>
@@ -65,16 +67,25 @@ function StockTab() {
             { head: '', cell: s => can('inv.stock.count') && <button className="ghost small" onClick={() => setDoing({ kind: 'count', row: s })}>Count</button> },
           ]} />
         )}
+      {item && !doing && (
+        <Dialog title={item.name} onClose={() => goBackTo('inventory/stock')}>
+          <div className="form-body">
+            <dl className="totals">{data.stock.filter(s => s.ingredientId === item.id && (!outletId || s.outletId === outletId)).map(s => <Fragment key={s.outletId}><dt>{outlets.length > 1 ? nameOf(s.outletId) : 'On hand'}</dt><dd>{amount(s.qty, s.unit)}</dd></Fragment>)}</dl>
+            {!data.stock.some(s => s.ingredientId === item.id) && <p className="muted">None received yet.</p>}
+          </div>
+          <footer className="stack">{actions.filter(a => can(a[3]) && a[0] !== 'transfer').map(([kind, label, Icon], i) => <button key={kind} className={i ? 'ghost' : 'big'} onClick={() => { setDoing({ kind, ingredientId: item.id, row: kind === 'count' ? data.stock.find(s => s.ingredientId === item.id && (!outletId || s.outletId === outletId)) : undefined }); goBackTo('inventory/stock'); }}><Icon aria-hidden /> {label === 'Waste' ? 'Record waste' : label}</button>)}</footer>
+        </Dialog>
+      )}
       {doing && <StockDialog {...doing} ingredients={data.ingredients} stock={data.stock} onClose={() => setDoing(null)} onDone={reload} />}
     </>
   );
 }
 
-function StockDialog({ kind, row, ingredients, stock, onClose, onDone }: { kind: Kind; row?: Stock; ingredients: Ingredient[]; stock: Stock[]; onClose: () => void; onDone: () => Promise<void> }) {
+function StockDialog({ kind, row, ingredientId: scanned, ingredients, stock, onClose, onDone }: { kind: Kind; row?: Stock; ingredientId?: string; ingredients: Ingredient[]; stock: Stock[]; onClose: () => void; onDone: () => Promise<void> }) {
   const { outlets, outletId } = useOutlets();
   const [outlet, setOutlet] = useState(row?.outletId ?? (outletId || outlets[0]?.id || ''));
   const [to, setTo] = useState('');
-  const [ingredientId, setIngredient] = useState(row?.ingredientId ?? '');
+  const [ingredientId, setIngredient] = useState(row?.ingredientId ?? scanned ?? '');
   const [qty, setQty] = useState('');
   const [cost, setCost] = useState('');
   const [paidFrom, setPaidFrom] = useState('bank');
@@ -115,9 +126,14 @@ function StockDialog({ kind, row, ingredients, stock, onClose, onDone }: { kind:
 
 function Ingredients({ onAdd }: { onAdd: () => void }) {
   const { data, error, reload } = useLoad(() => api<Ingredient[]>('GET', '/ingredients'), []);
+  const [printing, setPrinting] = useState(false);
   if (!data) return <Loading error={error} retry={reload} />;
   if (!data.length) return <Empty icon={PackageOpen} title="No ingredients yet" action={can('inv.ingredient.create') && <button onClick={onAdd}>Add ingredient</button>}>Add what you buy, in the smallest unit you measure it in.</Empty>;
-  return <Table caption="Ingredients" rows={data} rowKey={i => i.id} cols={[{ head: 'Ingredient', cell: i => i.name }, { head: 'Measured in', cell: i => UNITS.find(u => u[0] === i.unit)?.[1] ?? i.unit }, { head: 'Low at', num: true, cell: i => amount(i.reorderLevel, i.unit) }]} />;
+  return <>
+    <div className="toolbar"><span className="muted">Stick a label on each shelf or bin. Scanning it opens that item, ready to count, receive or record waste.</span><span className="spacer" /><button className="ghost" onClick={() => setPrinting(true)}><Printer aria-hidden /> Print shelf labels</button></div>
+    <Table caption="Ingredients" rows={data} rowKey={i => i.id} cols={[{ head: 'Ingredient', cell: i => i.name }, { head: 'Measured in', cell: i => UNITS.find(u => u[0] === i.unit)?.[1] ?? i.unit }, { head: 'Low at', num: true, cell: i => amount(i.reorderLevel, i.unit) }]} />
+    {printing && <PrintSheet onDone={() => setPrinting(false)}>{data.map(i => <article key={i.id} className="label"><Qr text={staffLink(`inventory/stock/${i.id}`)} label="" /><h2>{i.name}</h2><p>Counted in {UNITS.find(u => u[0] === i.unit)?.[1] ?? i.unit}</p></article>)}</PrintSheet>}
+  </>;
 }
 
 function IngredientDialog({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
