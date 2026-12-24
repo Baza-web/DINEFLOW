@@ -417,3 +417,20 @@ API: `qr.ts`, `qr-pg.ts`, migration 0015. Web: `order.html`, `src/guest/`, `ui/g
 - **Checks before money moves:** nobody can take more out of a drawer than it should hold (`not_enough_in_drawer`), and closing a drawer more than 5% from what it should hold asks once more on screen.
 - **Monitor:** `supplier_not_in_books` covers cancelled invoices and credits, `drawer_in_books` the recounts, `cash_unexplained` money back from suppliers.
 - **Not correctable this way:** a completed sale (refund it), a checkout, a cancellation of a booking, a stock count (count again), a royalty payment.
+
+## 32. Codes for everything
+`qr-pg.ts`, `qr.ts`, migration 0022, `test/codes.test.ts`; `Scan.tsx`, `ui/qr.tsx`, `guest/Guest.tsx`. Every order, booking, reservation, table, counter and hotel room has a random 12-character code (60 bits, no letters or digits that look alike). The same QR is a link for the guest and a key for staff.
+
+| Who scans | What they get |
+|---|---|
+| A guest, order or receipt | `GET /guest/:code` → the order, its progress, total and whether it is paid. 90 days |
+| A guest, booking or reservation link | Dates, room once they are in it, what is left to pay; or day, time and party. A code to show on arrival |
+| A guest in a room | Housekeeping requests, and room service when an outlet cooks for the rooms (`outlets.room_service_outlet_id`) |
+| Staff, from the scan button | `GET /scan/:code` → what it is; the app opens the order, stay, reservation, room or a new order at that table |
+| Staff, shelf label | A plain link into the app (`#/inventory/stock/<id>`), so it needs no code |
+
+- **A code shows, it never acts.** With an order, booking or reservation code nothing can be changed, ordered or charged. The views leave out phone numbers, internal ids, staff and payments.
+- **Scanning gives no rights.** `/scan` answers any signed-in user of the same business with ids only; the screen it opens asks for the usual permission. The seated guest's name needs `dining.reservation.view`.
+- **Room codes work only while someone is checked in.** Requests and orders carry the booking, so once that guest leaves, housekeeping no longer sees the request and the order cannot be accepted (`guest_party_left`). They are off until the hotel switches them on.
+- **Room service is an ordinary guest order** (§29) at the outlet that cooks, with its prices and charges, named "Room 101"; staff put it on the room bill like any other.
+- **The scanner** uses the browser's own reader where there is one and `jsqr` otherwise, loaded only then. A hand scanner is recognised by its typing speed anywhere in the app. Order numbers can be typed.
