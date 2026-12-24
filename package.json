@@ -1,0 +1,10 @@
+{
+  "name": "dineflow-os",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "test": "node --test apps/api/test/*.test.ts"
+  }
+}
