@@ -1,3 +1,4 @@
+import { DishIcon } from '../ui/dishicon';
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { ShoppingBasket, Tag, UtensilsCrossed, X } from 'lucide-react';
 import { can, getSession, isCutOff, lostConnection, post } from '../lib/api';
@@ -165,7 +166,7 @@ export function Pos() {
           <div className="tiles">
             {shown.map(i => (
               <button key={i.id} className={inCart(i.id) ? 'tile picked' : 'tile'} disabled={busy} onClick={() => tap(i.id)}>
-                <span>{i.name}</span><small>{money(i.priceMinor)}</small>{inCart(i.id) > 0 && <b aria-label={`${inCart(i.id)} in this order`}>{inCart(i.id)}</b>}
+                <DishIcon name={i.name} category={i.category} /><span>{i.name}</span><small>{money(i.priceMinor)}</small>{inCart(i.id) > 0 && <b aria-label={`${inCart(i.id)} in this order`}>{inCart(i.id)}</b>}
               </button>
             ))}
           </div>

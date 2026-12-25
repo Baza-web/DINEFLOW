@@ -29,7 +29,7 @@ export function Kitchen() {
           {tickets.map(t => {
             const min = Math.max(0, Math.floor((now - t.createdAt) / 60_000));
             return (
-              <article key={t.id} className={`ticket ${t.status}`}>
+              <article key={t.id} className={`ticket ${t.status} ${min >= 20 ? 'late' : min >= 10 ? 'warm' : ''}`}>
                 <header>
                   <h2>#{t.orderNumber}</h2>
                   <Badge tone={min >= 20 ? 'bad' : min >= 10 ? 'warn' : 'neutral'}><Clock aria-hidden /> {min} min{min >= 20 && ', late'}</Badge>

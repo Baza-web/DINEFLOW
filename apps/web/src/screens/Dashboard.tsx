@@ -31,7 +31,7 @@ function Sales({ taxed, tabs }: { taxed: boolean; tabs: ReactNode }) {
     <Page title="Dashboard" sub={`${outlets.find(o => o.id === outletId)?.name ?? getSession()?.tenantName} · ${day(d.today, { weekday: 'long', day: 'numeric', month: 'long' })}`} actions={picker}>
       {tabs}
       {!started && <GetStarted />}
-      <div className="stats">
+      <div className="stats lead">
         <Stat label="Sales today" value={money(d.todaySalesMinor)} note={plural(d.todayOrders, 'order')} />
         <Stat label={`Sales, ${days} days`} value={money(d.current.salesMinor)} now={d.current.salesMinor} before={d.previous.salesMinor} />
         <Stat label={`Orders, ${days} days`} value={count(d.current.orders)} now={d.current.orders} before={d.previous.orders} />

@@ -25,11 +25,11 @@ export function DailySales({ days, unit = 'order' }: { unit?: string; days: { da
   const plotH = H - top - bottom;
   const y = (v: number) => top + ((max - v) / (max - min)) * plotH;
   const step = Math.max(0, w - left) / days.length;
-  const barW = Math.min(24, Math.max(1, step - 2));
+  const barW = Math.min(34, Math.max(1, step - 2));
   const labelEvery = Math.max(1, Math.ceil(56 / Math.max(1, step)));
   const at = active === null ? null : days[active]!;
   const bar = (x: number, v: number) => {
-    const h = Math.abs(y(v) - y(0)), r = Math.min(4, barW / 2, h), up = v >= 0 ? 1 : -1, end = y(v);
+    const h = Math.abs(y(v) - y(0)), r = Math.min(6, barW / 2, h), up = v >= 0 ? 1 : -1, end = y(v);
     return `M${x},${y(0)}V${end + up * r}Q${x},${end} ${x + r},${end}H${x + barW - r}Q${x + barW},${end} ${x + barW},${end + up * r}V${y(0)}Z`;
   };
 
@@ -44,7 +44,7 @@ export function DailySales({ days, unit = 'order' }: { unit?: string; days: { da
             const x = left + i * step + (step - barW) / 2;
             return (
               <g key={d.date}>
-                {d.salesMinor !== 0 && <path d={bar(x, d.salesMinor)} className={active === i ? 'bar on' : 'bar'} />}
+                {d.salesMinor !== 0 && <path d={bar(x, d.salesMinor)} className={active === i ? 'bar on' : i === days.length - 1 ? 'bar latest' : 'bar'} />}
                 {(days.length - 1 - i) % labelEvery === 0 && <text x={left + (i + .5) * step} y={H - 6} textAnchor="middle">{day(d.date, days.length <= 7 ? { weekday: 'short', day: 'numeric' } : { day: 'numeric', month: 'short' })}</text>}
                 <rect x={left + i * step} y={0} width={step} height={H - bottom} className="hit" tabIndex={i === (active ?? days.length - 1) ? 0 : -1}
                   role="img" aria-label={`${day(d.date)}: ${money(d.salesMinor)}, ${plural(d.orders, unit)}`}

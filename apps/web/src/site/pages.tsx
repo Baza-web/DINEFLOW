@@ -2,6 +2,7 @@
 // the web app is built, so they load without any JavaScript. Say only what the product does today:
 // every picture is the product itself, showing the demo businesses of apps/api/src/demo.ts.
 import type { ReactNode } from 'react';
+import { Mark } from '../ui/mark';
 import { PLANS } from './plans';
 
 const img = (name: string) => `/src/site/img/${name}.webp`;
@@ -21,9 +22,9 @@ function Shell({ page, children }: { page: 'restaurants' | 'hotels'; children: R
   const link = (id: string, label: string) => <a href={`/${id}`} aria-current={id === page ? 'page' : undefined}>{label}</a>;
   return <>
     <a className="skip" href="#content">Skip to content</a>
-    <header className="top"><a className="brand" href="/restaurants" aria-label="DINEFLOW">DINE<span>FLOW</span></a><nav aria-label="Main">{link('restaurants', 'Restaurants')}{link('hotels', 'Hotels')}<a href="/restaurants#prices">Prices</a></nav><a className="signin" href="/">Sign in</a></header>
+    <header className="top"><a className="brand" href="/restaurants" aria-label="DINEFLOW"><Mark /><span>DINE<b>FLOW</b></span></a><nav aria-label="Main">{link('restaurants', 'Restaurants')}{link('hotels', 'Hotels')}<a href="/restaurants#prices">Prices</a></nav><a className="signin" href="/">Sign in</a></header>
     <main id="content">{children}</main>
-    <footer><p className="brand">DINE<span>FLOW</span></p><p>Pictures show demo businesses, not customers.</p><nav aria-label="Footer">{link('restaurants', 'Restaurants')}{link('hotels', 'Hotels')}<a href="/">Sign in</a></nav></footer>
+    <footer><p className="brand"><Mark /><span>DINE<b>FLOW</b></span></p><p>Pictures show demo businesses, not customers.</p><nav aria-label="Footer">{link('restaurants', 'Restaurants')}{link('hotels', 'Hotels')}<a href="/">Sign in</a></nav></footer>
   </>;
 }
 

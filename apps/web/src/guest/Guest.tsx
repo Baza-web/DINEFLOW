@@ -1,4 +1,5 @@
 // What a guest sees after scanning a code: the menu, their order, and how far along it is.
+import { DishIcon } from '../ui/dishicon';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Check, ShoppingBasket, UtensilsCrossed } from 'lucide-react';
 import { api, ApiError, post, useCutOff } from '../lib/api';
@@ -160,7 +161,7 @@ function Menu({ code, place, reload, visit, onChange }: { code: string; place: P
             <h2>{c}</h2>
             <ul className="dishes">{shown.filter(i => i.category === c).map(i => {
               const n = ordering ? cart.filter(l => l.itemId === i.id).reduce((s, l) => s + l.qty, 0) : 0;
-              const about = <><span><strong>{i.name}</strong>{i.parts.length > 0 && <small>{i.parts.map(p => p.name).join(' + ')}</small>}</span><span className="price">{money(i.priceMinor)}</span></>;
+              const about = <><DishIcon name={i.name} category={i.category} /><span><strong>{i.name}</strong>{i.parts.length > 0 && <small>{i.parts.map(p => p.name).join(' + ')}</small>}</span><span className="price">{money(i.priceMinor)}</span></>;
               return <li key={i.id}>{ordering ? <button className={n ? 'picked' : ''} onClick={() => tap(i.id)}>{about}{n > 0 && <b aria-label={`${n} in your order`}>{n}</b>}</button> : <div>{about}</div>}</li>;
             })}</ul>
           </section>

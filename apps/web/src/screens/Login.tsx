@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { post, sessionWasEnded, setSession, type Session } from '../lib/api';
 import { errorText } from '../lib/format';
+import { Mark } from '../ui/mark';
 import { Field, Notice } from '../ui/ui';
 
 // The group name is remembered on this device, because it is the same every day.
@@ -12,7 +13,7 @@ const remembered = () => { try { return localStorage.getItem(GROUP_KEY) ?? ''; }
 const DEVICE_KEY = 'dineflow.devices';
 const devices = (): Record<string, string> => { try { return JSON.parse(localStorage.getItem(DEVICE_KEY) ?? '{}'); } catch { return {}; } };
 
-export const Wordmark = () => <span className="brand">DINE<span>FLOW</span></span>;
+export const Wordmark = () => <span className="brand"><Mark /><span>DINE<b>FLOW</b></span></span>;
 
 export function Login() {
   const [group, setGroup] = useState(remembered);
@@ -37,8 +38,8 @@ export function Login() {
 
   return (
     <main className="login">
+      <Wordmark />
       <form onSubmit={submit} noValidate>
-        <Wordmark />
         <h1>Sign in</h1>
         {sessionWasEnded() && !error && <Notice tone="info">Your session ended. Sign in to carry on.</Notice>}
         <Field label="Restaurant group" hint="The name your business was set up with"><input autoFocus={!group} autoComplete="organization" value={group} onChange={e => setGroup(e.target.value)} /></Field>
