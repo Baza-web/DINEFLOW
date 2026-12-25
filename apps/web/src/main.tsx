@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import '@fontsource-variable/manrope';
+import '@fontsource-variable/montserrat';
+import '@fontsource-variable/cormorant-garamond';
 import App from './App';
 import './styles.css';
 

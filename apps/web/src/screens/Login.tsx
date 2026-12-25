@@ -37,8 +37,11 @@ export function Login() {
 
   return (
     <main className="login">
-      <form onSubmit={submit} noValidate>
+      <div className="login-side">
         <Wordmark />
+        <div><h2>The whole house, at one table</h2><p>Orders, kitchen, tables, rooms, stock and accounts, in one system.</p></div>
+      </div>
+      <form onSubmit={submit} noValidate>
         <h1>Sign in</h1>
         {sessionWasEnded() && !error && <Notice tone="info">Your session ended. Sign in to carry on.</Notice>}
         <Field label="Restaurant group" hint="The name your business was set up with"><input autoFocus={!group} autoComplete="organization" value={group} onChange={e => setGroup(e.target.value)} /></Field>

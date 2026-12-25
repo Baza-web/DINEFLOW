@@ -110,7 +110,7 @@ const Hotels = () => (
       <p>Print a code for each table, and guests can read the menu or send their order from their own phone. Your staff accept it first.</p>
       <p>Guests who have been before are found by name, with how many bookings they have come for.</p>
     </Feature>
-    <Feature title="A bill the guest can follow" picture={<Screen name="bill" phone alt="A guest's bill on a phone: each night, restaurant order and payment with its date, then the total and what is left to pay" />}>
+    <Feature title="A bill the guest can follow" picture={<Screen name="bill" phone alt="A guest's bill on a phone: each night and each restaurant order with its date and amount, and a button to take the payment and check out" />}>
       <p>Each night is added after it passes. Meals, laundry and transfers join it as they happen. When a guest leaves early, stays longer or moves, change the stay and the bill follows.</p>
       <p>Deposits, room income and refunds are posted to your accounts as you go.</p>
     </Feature>
