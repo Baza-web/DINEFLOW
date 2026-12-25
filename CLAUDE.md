@@ -28,11 +28,11 @@ This is implemented as plan data (`apps/api/src/seed.ts`'s `DEFAULT_PLANS`), not
 - `.claude/agents/` (committed, unlike `.claude/skills/`) holds a curated subset of Claude Code subagent definitions vendored from `msitarzewski/agency-agents` (MIT, `LICENSE-agency-agents.md` kept alongside), picked to match this project's actual stack/domain rather than installing its full ~280-agent roster — see `docs/ARCHITECTURE.md` §23 for the full list and why each was chosen. Committed rather than gitignored because these are engineering tooling for anyone/any session working on DINEFLOW itself, not Basith's separate marketing work.
 
 ## UI/UX design direction (changed 2026-12-25 at the owner's request: "matching to our ERP")
-DINEFLOW looks like the group's own ERP. This replaces the light amber/Manrope look approved on 2026-12-03.
+DINEFLOW wears the look of the group's ERP (GemLog OS, `Baza-web/BazaWeb`: `tailwind.config.ts`, `src/app/globals.css`). This replaces the light amber/Manrope look approved on 2026-12-03.
 - **Colour**: near-black ink menu and phone top bar with a soft gold sheen, warm off-white page (`#faf8f5`), white cards, one gold family for every accent (`#a66316` for buttons and links; the lighter golds only on dark or as decoration). The tokens are at the top of `apps/web/src/styles.css`; use them, not new colours. Status colours (green, red, blue, orange) keep their meanings.
 - **Type**: Cormorant Garamond for headings and ticket or table numbers, Montserrat for everything else and for all money.
 - **Mark**: a serving dome cut like a gem, `src/ui/mark.tsx`. The favicon, app icons and share pictures use the same drawing.
 - **Dishes**: `src/ui/dishicon.tsx` picks a drawn picture and a tint from the dish or category name, on the till and on the guest's menu. It is decoration: the name is always written beside it.
 - **Figures**: cards with a gold top line; the first one on the dashboard is the large gold one.
 - **Kept from before**: working screens stay light, real `<table>` markup for lists (each row a card on a phone), and a real bottom bar on phones rather than a squeezed menu.
-- The website's screenshots (`apps/web/src/site/img`) and share pictures are taken from the running app with demo data. Take them again when the look changes.
+- The website's screenshots (`apps/web/src/site/img`) and share pictures are taken from the running app with demo data. Take them again when the look changes, then save the preview in BazaWeb again (`scripts/previews/README.md` there).
